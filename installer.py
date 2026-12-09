@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Idempotent installer, upgrader, rollback and uninstaller."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parent
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
+
+from t3maintenance import (  # noqa: E402
+    __version__,  # noqa: E402
+    config,
+    reporting,
+)
+from t3maintenance.util import (  # noqa: E402
+    MaintenanceError,
+    atomic_write_json,
+    atomic_write_text,
+    ensure_private_dir,
+    iso,
+    load_json,
+    utcnow,
+)
+
+MANAGED_FILES = (
+    "t3-maintenance.py",
+    "installer.py",
+    "install.sh",
+    "uninstall.sh",
+    "rollback.sh",
+    "README.md",
+    "LICENSE",
+    "config.example.json",
+)
+MANAGED_DIRS = ("t3maintenance",)
+MAX_BACKUPS = 5
+
+
+def _env_path(name: str, default: Path) -> Path:
+    return Path(os.environ.get(name, str(default)))
+
+
+def install_base() -> Path:
+    return _env_path("T3_MAINT_BASE", Path("/opt/t3-maintenance"))
+
+
+def install_bin() -> Path:
+    return _env_path("T3_MAINT_BIN", Path("/usr/local/bin"))
+
+
+def install_systemd() -> Path:
+    return _env_path("T3_MAINT_SYSTEMD_DIR", Path("/etc/systemd/system"))
+
+
+def systemctl() -> str:
+    return os.environ.get("T3_MAINT_SYSTEMCTL", "systemctl")
+
+
+def python_binary() -> str:
+    return os.environ.get("T3_MAINT_PYTHON", sys.executable or "/usr/bin/python3")
+
+
+def interval() -> str:
+    value = os.environ.get("T3_MAINT_INTERVAL", "5min")
+    if not re.fullmatch(r"[1-9][0-9]*(s|min|h)", value):
+        raise MaintenanceError("T3_MAINT_INTERVAL must look like 5min, 300s or 1h")
+    return value
+
+
+def require_root() -> None:
+    if os.geteuid() == 0:
+        return
+    if os.environ.get("T3_MAINT_ALLOW_NONROOT") == "1":
+        return
+    raise MaintenanceError("installation must run as root")
+
+
+def _safe_rmtree(path: Path) -> None:
+    path = Path(path)
+    if not path.exists():
+        return
+    if path.is_symlink():
+        raise MaintenanceError(f"refusing to remove symlinked path: {path}")
+    resolved = path.resolve()
+    forbidden = {
+        Path("/"),
+        Path("/opt"),
+        Path("/usr"),
+        Path("/etc"),
+        Path("/var"),
+        Path("/root"),
+        Path.home(),
+    }
+    protected_roots = {
+        config.project_root().resolve(),
+        config.scratch_root().resolve(),
+        Path("/var/lib/docker"),
+        Path("/var/lib/containerd"),
+    }
+    if resolved in forbidden or any(
+        resolved == root or root in resolved.parents for root in protected_roots
+    ):
+        raise MaintenanceError(f"refusing to remove protected path: {resolved}")
+    shutil.rmtree(resolved)
+
+
+def validate_destination(base: Path) -> Path:
+    if base.is_symlink():
+        raise MaintenanceError(f"refusing symlinked installation base: {base}")
+    resolved = base.resolve()
+    protected = {
+        Path("/"),
+        Path("/opt"),
+        Path("/usr"),
+        Path("/etc"),
+        Path("/var"),
+        Path("/root"),
+        Path.home(),
+    }
+    protected_roots = {
+        config.project_root().resolve(),
+        config.scratch_root().resolve(),
+        Path("/var/lib/docker"),
+        Path("/var/lib/containerd"),
+    }
+    if resolved in protected or any(
+        resolved == root or root in resolved.parents for root in protected_roots
+    ):
+        raise MaintenanceError(f"refusing protected installation base: {resolved}")
+    if len(resolved.parts) < 3:
+        raise MaintenanceError(f"installation base is too shallow: {resolved}")
+    return resolved
+
+
+def _run_systemctl(*args, check=False):
+    command = [systemctl(), *args]
+    try:
+        proc = subprocess.run(command, text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if check:
+            raise MaintenanceError(f"{' '.join(command)} failed: {exc}")
+        return None
+    if check and proc.returncode != 0:
+        raise MaintenanceError(
+            f"{' '.join(command)} failed: {(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc
+
+
+def _stop_units() -> None:
+    _run_systemctl("stop", "t3-maintenance.timer")
+    _run_systemctl("stop", "t3-maintenance.service")
+
+
+def _start_units() -> None:
+    _run_systemctl("daemon-reload", check=True)
+    _run_systemctl("enable", "--now", "t3-maintenance.timer", check=True)
+
+
+def _copy_file(source: Path, target: Path, mode: int) -> None:
+    data = source.read_bytes()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _copy_tree(source: Path, target: Path) -> None:
+    if target.exists():
+        if target.is_symlink():
+            raise MaintenanceError(f"refusing symlinked managed directory: {target}")
+        shutil.rmtree(target)
+    shutil.copytree(source, target, symlinks=True)
+
+
+def _backup(base: Path, preserve: Path | None = None) -> Path | None:
+    if not base.exists() or not any(base.iterdir()):
+        return None
+    backups = base / "backups"
+    backups = ensure_private_dir(backups)
+    stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
+    destination = backups / f"{stamp}-preinstall"
+    suffix = 1
+    while destination.exists():
+        destination = backups / f"{stamp}-preinstall-{suffix}"
+        suffix += 1
+    staging = Path(tempfile.mkdtemp(prefix=".backup-", dir=backups))
+    try:
+        os.chmod(staging, 0o700)
+        files = staging / "files"
+        files.mkdir(mode=0o700)
+        for child in base.iterdir():
+            if child.name in {"backups", "maintenance.lock"}:
+                continue
+            target = files / child.name
+            if child.is_symlink():
+                target.symlink_to(os.readlink(child))
+            elif child.is_dir():
+                shutil.copytree(child, target, symlinks=True)
+            else:
+                shutil.copy2(child, target)
+        systemd_dir = install_systemd()
+        units = staging / "systemd"
+        units.mkdir(mode=0o700)
+        for name in ("t3-maintenance.service", "t3-maintenance.timer"):
+            unit = systemd_dir / name
+            if unit.exists():
+                shutil.copy2(unit, units / name)
+        launcher = install_bin() / "t3-maintenance"
+        bin_dir = staging / "bin"
+        bin_dir.mkdir(mode=0o700)
+        if launcher.exists():
+            shutil.copy2(launcher, bin_dir / "t3-maintenance", follow_symlinks=False)
+        manifest = {
+            "schema": 1,
+            "created_at": iso(),
+            "version": _installed_version(files),
+            "source": str(SOURCE),
+            "base": str(base),
+            "systemd_dir": str(systemd_dir),
+            "bin": str(install_bin()),
+        }
+        atomic_write_json(staging / "manifest.json", manifest, mode=0o600)
+        staging.rename(destination)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _prune_backups(backups, destination, preserve)
+    return destination
+
+
+def _prune_backups(backups: Path, keep: Path, preserve: Path | None = None) -> None:
+    entries = sorted(
+        (
+            entry
+            for entry in backups.iterdir()
+            if entry.is_dir()
+            and not entry.name.startswith(".")
+            and entry != keep
+            and entry != preserve
+        ),
+        key=lambda entry: entry.name,
+    )
+    protected = 1 + (1 if preserve is not None and preserve.exists() else 0)
+    while len(entries) + protected > MAX_BACKUPS:
+        _safe_rmtree(entries.pop(0))
+
+
+def _installed_version(files: Path) -> str:
+    package = files / "t3maintenance" / "__init__.py"
+    try:
+        text = package.read_text(encoding="utf-8")
+    except OSError:
+        return "unknown"
+    match = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else "unknown"
+
+
+def _default_config() -> dict:
+    raw = load_json(SOURCE / "config.example.json")
+    cfg, _notes = config.validate_config(raw)
+    return cfg
+
+
+def _prepare_config(base: Path) -> tuple[dict, list[str], bool]:
+    target = base / "config.json"
+    if not target.exists():
+        cfg = _default_config()
+        atomic_write_json(target, cfg, mode=0o600)
+        return cfg, ["created config.json from conservative example"], True
+    raw = load_json(target)
+    cfg, notes = config.validate_config(raw)
+    atomic_write_json(target, cfg, mode=0o600)
+    return cfg, notes, False
+
+
+def _launcher() -> str:
+    return f'#!/bin/sh\nexec "{python_binary()}" "{install_base() / "t3-maintenance.py"}" "$@"\n'
+
+
+def _service_units() -> tuple[str, str]:
+    service = f"""[Unit]
+Description=T3 Code resource lifecycle maintenance
+
+[Service]
+Type=oneshot
+ExecStart={install_bin() / "t3-maintenance"} monitor
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=45min
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Run T3 Code resource lifecycle maintenance every {interval()}
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={interval()}
+Unit=t3-maintenance.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+def _install_files(base: Path, systemd_dir: Path, bin_dir: Path) -> None:
+    mode_map = {
+        "t3-maintenance.py": 0o755,
+        "installer.py": 0o755,
+        "install.sh": 0o755,
+        "uninstall.sh": 0o755,
+        "rollback.sh": 0o755,
+        "README.md": 0o644,
+        "LICENSE": 0o644,
+        "config.example.json": 0o644,
+    }
+    for name in MANAGED_FILES:
+        _copy_file(SOURCE / name, base / name, mode_map[name])
+    for name in MANAGED_DIRS:
+        staging = base / f".{name}.new"
+        if staging.exists():
+            shutil.rmtree(staging)
+        shutil.copytree(SOURCE / name, staging, symlinks=True)
+        target = base / name
+        if target.exists():
+            if target.is_symlink():
+                raise MaintenanceError(
+                    f"refusing symlinked package directory: {target}"
+                )
+            shutil.rmtree(target)
+        staging.rename(target)
+    service, timer = _service_units()
+    atomic_write_text(systemd_dir / "t3-maintenance.service", service, mode=0o644)
+    atomic_write_text(systemd_dir / "t3-maintenance.timer", timer, mode=0o644)
+    atomic_write_text(bin_dir / "t3-maintenance", _launcher(), mode=0o755)
+    reporting.ensure_state_ready()
+
+
+def _source_git_commit() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(SOURCE), "rev-parse", "HEAD"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def install() -> dict:
+    require_root()
+    interval()
+    base = validate_destination(install_base())
+    systemd_dir = install_systemd()
+    bin_dir = install_bin()
+    if SOURCE == base:
+        raise MaintenanceError(
+            "run installation from a trusted checkout, not from the installed directory"
+        )
+    for name in MANAGED_FILES:
+        if not (SOURCE / name).is_file():
+            raise MaintenanceError(f"trusted checkout is missing {name}")
+    handle = None
+    backup = None
+    base.mkdir(parents=True, exist_ok=True, mode=0o755)
+    was_empty = not any(base.iterdir())
+    handle = reporting.acquire_lock(base / "maintenance.lock")
+    try:
+        backup = _backup(base)
+        cfg, notes, created = _prepare_config(base)
+        _stop_units()
+        try:
+            _install_files(base, systemd_dir, bin_dir)
+            manifest = {
+                "schema": 1,
+                "version": __version__,
+                "installed_at": iso(),
+                "source": str(SOURCE),
+                "source_commit": _source_git_commit(),
+                "interval": interval(),
+                "config_created": created,
+                "migration_notes": notes,
+            }
+            atomic_write_json(base / "installed.json", manifest, mode=0o600)
+        except Exception:
+            if backup is not None:
+                _restore_backup(base, backup)
+                _start_units()
+            elif was_empty:
+                _remove_managed_artifacts(base)
+            raise
+        _start_units()
+        return {
+            "result": "installed",
+            "version": __version__,
+            "base": str(base),
+            "backup": str(backup) if backup else None,
+            "config_created": created,
+            "migration_notes": notes,
+            "interval": interval(),
+            "automatic_cleanup": cfg["automatic_cleanup"],
+            "lifecycle_dry_run": cfg["lifecycle_dry_run"],
+            "automatic_stages": cfg["automatic_stages"],
+        }
+    finally:
+        if handle is not None:
+            reporting.close_lock(handle)
+
+
+def _remove_managed_artifacts(base: Path) -> None:
+    for name in (*MANAGED_FILES, *MANAGED_DIRS, "installed.json", "config.json"):
+        target = base / name
+        if target.is_symlink():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    state = base / "state"
+    if state.exists() and not state.is_symlink():
+        shutil.rmtree(state)
+
+
+def _restore_backup(base: Path, backup: Path) -> None:
+    files = backup / "files"
+    if not files.is_dir():
+        raise MaintenanceError(f"backup is incomplete: {backup}")
+    backup_names = {child.name for child in files.iterdir()}
+    managed_names = (
+        set(MANAGED_FILES)
+        | set(MANAGED_DIRS)
+        | {"installed.json", "config.json", "state", f".{MANAGED_DIRS[0]}.new"}
+    )
+    for child in list(base.iterdir()):
+        if child.name in {"backups", "maintenance.lock"}:
+            continue
+        if child.name not in backup_names and child.name not in managed_names:
+            continue
+        if child.is_symlink():
+            child.unlink()
+        elif child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    for child in files.iterdir():
+        target = base / child.name
+        if target.exists() or target.is_symlink():
+            raise MaintenanceError(
+                f"refusing to overwrite unrecognized path during rollback: {target}"
+            )
+        if child.is_symlink():
+            target.symlink_to(os.readlink(child))
+        elif child.is_dir():
+            shutil.copytree(child, target, symlinks=True)
+        else:
+            shutil.copy2(child, target)
+    units = backup / "systemd"
+    if units.is_dir():
+        for unit in units.iterdir():
+            _copy_file(unit, install_systemd() / unit.name, 0o644)
+    launcher = backup / "bin" / "t3-maintenance"
+    if launcher.exists():
+        _copy_file(launcher, install_bin() / "t3-maintenance", 0o755)
+
+
+def _latest_backup(base: Path) -> Path:
+    backups = base / "backups"
+    if not backups.is_dir():
+        raise MaintenanceError(f"no backups found under {backups}")
+    entries = sorted(
+        (
+            entry
+            for entry in backups.iterdir()
+            if entry.is_dir() and not entry.name.startswith(".")
+        ),
+        key=lambda entry: entry.name,
+    )
+    if not entries:
+        raise MaintenanceError(f"no backups found under {backups}")
+    return entries[-1]
+
+
+def _remove_installation(base: Path) -> list[str]:
+    """Remove known maintenance artifacts but leave unrecognized files."""
+    for name in (
+        *MANAGED_FILES,
+        *MANAGED_DIRS,
+        "installed.json",
+        "config.json",
+        "state",
+        "backups",
+        "maintenance.lock",
+        f".{MANAGED_DIRS[0]}.new",
+        "__pycache__",
+    ):
+        target = base / name
+        if target.is_symlink():
+            target.unlink()
+        elif target.is_dir():
+            _safe_rmtree(target)
+        elif target.exists():
+            target.unlink()
+    try:
+        base.rmdir()
+    except OSError:
+        return sorted(child.name for child in base.iterdir())
+    return []
+
+
+def rollback(backup_id: str | None = None) -> dict:
+    require_root()
+    base = validate_destination(install_base())
+    if backup_id:
+        if (
+            not backup_id
+            or backup_id.startswith(".")
+            or "/" in backup_id
+            or "\\" in backup_id
+            or backup_id != Path(backup_id).name
+        ):
+            raise MaintenanceError("backup id must be a single directory name")
+        backup = base / "backups" / backup_id
+        if backup.parent.resolve() != (base / "backups").resolve():
+            raise MaintenanceError("backup id escapes the backup directory")
+    else:
+        backup = _latest_backup(base)
+    if backup.is_symlink() or not backup.is_dir():
+        raise MaintenanceError(f"invalid backup: {backup}")
+    handle = reporting.acquire_lock(base / "maintenance.lock")
+    try:
+        safety_backup = _backup(base, preserve=backup)
+        _stop_units()
+        _restore_backup(base, backup)
+        _start_units()
+        return {
+            "result": "rolled-back",
+            "backup": str(backup),
+            "safety_backup": str(safety_backup) if safety_backup else None,
+            "version": _installed_version(base),
+        }
+    finally:
+        reporting.close_lock(handle)
+
+
+def uninstall() -> dict:
+    require_root()
+    base = validate_destination(install_base())
+    if not base.exists():
+        return {"result": "not-installed", "base": str(base)}
+    if base.is_symlink():
+        raise MaintenanceError(f"refusing symlinked installation base: {base}")
+    handle = reporting.acquire_lock(base / "maintenance.lock")
+    try:
+        _run_systemctl("disable", "--now", "t3-maintenance.timer")
+        _run_systemctl("stop", "t3-maintenance.service")
+        for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
+            target = install_systemd() / unit
+            if target.exists():
+                if target.is_symlink():
+                    raise MaintenanceError(f"refusing symlinked unit: {target}")
+                target.unlink()
+        launcher = install_bin() / "t3-maintenance"
+        if launcher.exists():
+            if launcher.is_symlink():
+                raise MaintenanceError(
+                    f"refusing to remove symlinked launcher: {launcher}"
+                )
+            try:
+                launcher_text = launcher.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise MaintenanceError(f"could not verify launcher {launcher}: {exc}")
+            if str(base / "t3-maintenance.py") not in launcher_text:
+                raise MaintenanceError(
+                    f"refusing to remove launcher that does not reference {base}"
+                )
+            launcher.unlink()
+        _run_systemctl("daemon-reload")
+        _run_systemctl("reset-failed", "t3-maintenance.service")
+    finally:
+        reporting.close_lock(handle)
+    leftover = _remove_installation(base)
+    result = {"result": "uninstalled", "base": str(base)}
+    if leftover:
+        result["leftover"] = leftover
+        result["note"] = "unrecognized files were left untouched"
+    return result
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="t3-maintenance-installer")
+    parser.add_argument(
+        "action", choices=["install", "rollback", "uninstall", "validate"]
+    )
+    parser.add_argument("--backup", help="backup id for rollback")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "install":
+            result = install()
+        elif args.action == "rollback":
+            result = rollback(args.backup)
+        elif args.action == "uninstall":
+            result = uninstall()
+        else:
+            cfg, notes = config.load_config_with_notes()
+            result = {"result": "valid", "config": cfg, "migration_notes": notes}
+    except MaintenanceError as exc:
+        print(f"t3-maintenance-installer: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

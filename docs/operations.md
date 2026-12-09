@@ -1,0 +1,199 @@
+# Operations
+
+## First installation
+
+```sh
+git clone https://github.com/Skulldorom/t3-maintenance.git
+cd t3-maintenance
+sudo ./install.sh
+sudo t3-maintenance status
+sudo t3-maintenance audit
+```
+
+The default configuration is monitoring-only: automatic cleanup is off, all
+automatic stages are off and `lifecycle_dry_run` is on.
+
+## Enabling stages safely
+
+Validate the plan before enabling anything:
+
+```sh
+sudo t3-maintenance cleanup --dry-run
+sudo t3-maintenance resources
+```
+
+Enable one stage at a time. Start with the native uv cache:
+
+```json
+{
+  "automatic_cleanup": true,
+  "automatic_stages": {
+    "owned-containers": false,
+    "owned-networks": false,
+    "owned-images": false,
+    "docker-build-cache": false,
+    "uv-cache": true
+  }
+}
+```
+
+For Docker ownership stages:
+
+1. adopt or label one known disposable resource;
+2. run `cleanup --dry-run` and confirm it is planned, not protected;
+3. keep `lifecycle_dry_run=true` and observe the reports for at least one
+   retention period;
+4. only then set `lifecycle_dry_run=false` and enable the stage.
+
+The timer runs `monitor`, which invokes automatic cleanup only when pressure is
+active and `automatic_cleanup=true`.
+
+## Upgrading from v1
+
+```sh
+cd /path/to/trusted/checkout
+git fetch --tags
+git checkout <reviewed-commit-or-release>
+sudo ./install.sh
+```
+
+The v1 baseline is available for inspection as tag `v0.1.0`
+(`git show v0.1.0:t3-maintenance.py`). Do not check out v0.1.0 and then run its
+installer if you intend to upgrade; run the v2 installer from the v2 checkout.
+
+The installer backs up the live installation first, then migrates the v1 config.
+Expected migration notes:
+
+- `docker-images` becomes `owned-images`;
+- legacy `docker-build-cache` is disabled;
+- thresholds, `automatic_cleanup` and `uv-cache` are preserved;
+- `lifecycle_dry_run=true` and `min_free_gib=3.0` are added.
+
+Review `/opt/t3-maintenance/config.json` after upgrading. If you want a
+conservative live profile, leave only `uv-cache` enabled and keep ownership
+stages disabled until validated.
+
+## Rollback
+
+```sh
+sudo ./rollback.sh
+```
+
+The latest pre-install backup is restored. To choose:
+
+```sh
+ls /opt/t3-maintenance/backups
+sudo ./rollback.sh --backup 20261209T090000Z-preinstall
+```
+
+Backups are pruned to the five most recent entries.
+
+## Uninstall
+
+```sh
+sudo ./uninstall.sh
+```
+
+Removes the timer, service, launcher and known maintenance files. Unknown files
+are reported and left in place. T3 Code and Docker resources are untouched.
+
+## Monitoring
+
+```sh
+systemctl status t3-maintenance.timer
+systemctl list-timers t3-maintenance.timer
+journalctl -u t3-maintenance.service --since '1 hour ago'
+```
+
+`monitor` is quiet when healthy. It prints JSON when there are warnings, a
+critical condition, an inventory failure or a cleanup result. Exit code `1`
+means critical pressure, a Docker inventory failure or a failed cleanup.
+
+Critical warnings are rate-limited by `critical_cooldown_minutes`; the pressure
+condition is still evaluated every run.
+
+## Reports
+
+- `/opt/t3-maintenance/state/reports/audit.json`
+- `/opt/t3-maintenance/state/reports/cleanup.json`
+
+Both are written atomically. Each cleanup report records thresholds, the disk
+state before and after, pressure, planned/executed/protected/failed actions,
+ownership decisions, reclaimed space, recovery result and warnings.
+
+Useful fields:
+
+| Field | Meaning |
+| --- | --- |
+| `result` | `ok`, `partial`, `blocked`, `skipped`, `disabled` or `dry-run`. |
+| `command_result` | Whether issued commands succeeded. |
+| `recovery_result` | `target-met`, `insufficient`, `measurement-error` or `not-attempted`. |
+| `reclaimed_kib` | Positive available-space delta on shared filesystems. |
+| `ownership_decisions` | Why each owned resource was or was not eligible. |
+
+## Common failures
+
+### Owned resources are always protected
+
+Check, in order:
+
+1. the resource has valid labels or an `adopt` record;
+2. the record's task exists in T3 state;
+3. the task is deleted and past `retired_task_grace_hours`;
+4. the resource is disposable;
+5. its retention period has elapsed;
+6. no container references an image or attaches to a network.
+
+Run `t3-maintenance resources` and `t3-maintenance audit` for the exact reason.
+
+### Docker endpoint not verified
+
+```sh
+docker context show
+docker context inspect
+docker info --format '{{.DockerRootDir}}'
+```
+
+Ensure the socket path is listed in `docker.allowed_endpoints`. Do not set both
+`DOCKER_HOST` and `DOCKER_CONTEXT`.
+
+### Registry corrupt
+
+The registry is never overwritten when it cannot be loaded. Restore it from a
+backup or inspect it by hand:
+
+```sh
+sudo cp /opt/t3-maintenance/backups/<id>/files/state/ownership.json \
+  /opt/t3-maintenance/state/ownership.json
+sudo chmod 600 /opt/t3-maintenance/state/ownership.json
+```
+
+### T3 state unavailable
+
+Confirm the state database exists and the expected projection tables are
+present. Until then, owned-resource deletion remains blocked by design. Report
+inventory and uv-cache cleanup can still run.
+
+### Disk target never reached
+
+A cleanup can legitimately remove everything eligible and still not reach the
+target. The report says `recovery_result: insufficient` and lists which
+percentage or minimum-free requirement failed. The tool does not prune volumes,
+worktrees or unowned resources to compensate.
+
+## Local validation checklist
+
+Before enabling a new stage on a live host:
+
+```sh
+sudo t3-maintenance audit
+sudo t3-maintenance resources
+sudo t3-maintenance cleanup --dry-run
+systemctl is-active t3-maintenance.timer
+systemctl is-active t3code
+df -Pk /
+```
+
+Record disk before/after, the exact reviewed commit, the enabled stages and the
+retention values. Keep ownership stages dry-run until the dry-run plans match
+expectations across a full retention period.

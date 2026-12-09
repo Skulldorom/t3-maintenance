@@ -1,0 +1,738 @@
+"""Docker inventory, endpoint verification and ownership decisions."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .registry import Registry
+from .util import MaintenanceError, age_hours, failure, run, utcnow
+
+BUILTIN_NETWORKS = {"bridge", "host", "none"}
+PROTECTED_ROLES = {"database", "db", "postgres", "cache", "volume", "data"}
+
+
+class DockerError(MaintenanceError):
+    pass
+
+
+@dataclass
+class DockerSession:
+    cfg: dict
+    runner: object = None
+    endpoint: str | None = None
+    root_dir: str | None = None
+    verified: bool = False
+    errors: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.runner = self.runner or run
+
+    def verify(self) -> dict:
+        self.errors = []
+        self.endpoint = None
+        self.root_dir = None
+        self.verified = False
+        try:
+            endpoint = self._endpoint()
+        except DockerError as exc:
+            self.errors.append(str(exc))
+            return self.status()
+        allowed = self._allowed_endpoints()
+        if endpoint not in allowed:
+            self.errors.append(
+                f"Docker endpoint {endpoint} is not in the configured local allowlist"
+            )
+            return self.status()
+        proc = self.runner(["docker", "info", "--format", "{{.DockerRootDir}}"])
+        if proc.returncode != 0:
+            self.errors.append(f"docker info failed: {failure(proc)}")
+            return self.status()
+        root = (proc.stdout.strip().splitlines() or [""])[-1].strip()
+        if not root.startswith("/") or "\0" in root or "\n" in root:
+            self.errors.append("docker info returned an invalid DockerRootDir")
+            return self.status()
+        self.endpoint = endpoint
+        self.root_dir = root
+        self.verified = True
+        return self.status()
+
+    def _allowed_endpoints(self) -> set[str]:
+        result = set()
+        for item in self.cfg["docker"]["allowed_endpoints"]:
+            path = item[len("unix://") :]
+            try:
+                resolved = str(Path(path).resolve())
+            except (OSError, RuntimeError):
+                resolved = path
+            result.add("unix://" + resolved)
+        return result
+
+    def mutation_env(self) -> dict:
+        """Pin mutations to the endpoint that was verified for this run."""
+        if not self.verified or not self.endpoint:
+            raise DockerError("Docker endpoint is not verified")
+        env = os.environ.copy()
+        env.pop("DOCKER_CONTEXT", None)
+        env["DOCKER_HOST"] = self.endpoint
+        return env
+
+    def _endpoint(self) -> str:
+        docker_host = os.environ.get("DOCKER_HOST")
+        docker_context = os.environ.get("DOCKER_CONTEXT")
+        if docker_host and docker_context:
+            raise DockerError(
+                "both DOCKER_HOST and DOCKER_CONTEXT are set; refusing ambiguity"
+            )
+        if docker_host:
+            endpoint = docker_host
+        else:
+            args = [
+                "docker",
+                "context",
+                "inspect",
+                "--format",
+                '{{(index .Endpoints "docker").Host}}',
+            ]
+            if docker_context:
+                args.append(docker_context)
+            proc = self.runner(args)
+            if proc.returncode != 0:
+                raise DockerError(
+                    f"could not verify Docker context endpoint: {failure(proc)}"
+                )
+            endpoint = (proc.stdout.strip().splitlines() or [""])[-1].strip()
+        if not endpoint.startswith("unix:///"):
+            raise DockerError(
+                f"refusing non-local Docker endpoint: {endpoint or '<empty>'}"
+            )
+        if any(char in endpoint for char in "\0\r\n?#"):
+            raise DockerError("Docker endpoint contains unsafe characters")
+        path = endpoint[len("unix://") :]
+        try:
+            path = str(Path(path).resolve())
+        except (OSError, RuntimeError) as exc:
+            raise DockerError(f"could not resolve Docker socket: {exc}")
+        return "unix://" + path
+
+    def status(self) -> dict:
+        return {
+            "verified": self.verified,
+            "endpoint": self.endpoint,
+            "root_dir": self.root_dir,
+            "errors": list(self.errors),
+        }
+
+
+def _json_inspect(session: DockerSession, kind: str, ids: list[str]) -> list[dict]:
+    records = []
+    for offset in range(0, len(ids), 100):
+        chunk = ids[offset : offset + 100]
+        proc = session.runner(["docker", kind, "inspect", *chunk], timeout=120)
+        if proc.returncode != 0:
+            raise DockerError(f"docker {kind} inspect failed: {failure(proc)}")
+        try:
+            values = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise DockerError(f"docker {kind} inspect returned malformed JSON: {exc}")
+        if not isinstance(values, list) or len(values) != len(chunk):
+            raise DockerError(
+                f"docker {kind} inspect returned {len(values) if isinstance(values, list) else 0} "
+                f"of {len(chunk)} requested records"
+            )
+        for requested, value in zip(chunk, values):
+            if not isinstance(value, dict):
+                raise DockerError(f"docker {kind} inspect returned a non-object")
+            identity = value.get("Id") or value.get("Name") or value.get("ID")
+            if kind != "volume" and (
+                not isinstance(identity, str) or identity != requested
+            ):
+                raise DockerError(
+                    f"docker {kind} inspect returned an unexpected identity for {requested}"
+                )
+            records.append(value)
+    return records
+
+
+def _ids(session: DockerSession, args: list[str]) -> list[str]:
+    proc = session.runner(args, timeout=120)
+    if proc.returncode != 0:
+        raise DockerError(f"{' '.join(args)} failed: {failure(proc)}")
+    return sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
+
+
+def _labels(raw) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise DockerError("Docker labels are not an object")
+    result = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise DockerError("Docker label keys and values must be strings")
+        result[key] = value
+    return result
+
+
+@dataclass
+class Ownership:
+    owned: bool = False
+    source: str | None = None
+    task_id: str | None = None
+    role: str | None = None
+    disposable: bool = False
+    malformed: bool = False
+    conflict: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "owned": self.owned,
+            "source": self.source,
+            "task_id": self.task_id,
+            "role": self.role,
+            "disposable": self.disposable,
+            "malformed": self.malformed,
+            "conflict": self.conflict,
+            "reason": self.reason,
+        }
+
+
+def _label_ownership(kind: str, labels: dict[str, str], cfg: dict) -> Ownership:
+    prefix = cfg["ownership"]["label_prefix"]
+    managed = labels.get(f"{prefix}.managed")
+    if managed is None:
+        return Ownership(reason="unowned: no management label")
+    if managed != "true":
+        return Ownership(malformed=True, reason="malformed managed label")
+    required = {
+        "owner": labels.get(f"{prefix}.owner"),
+        "resource": labels.get(f"{prefix}.resource"),
+        "task": labels.get(f"{prefix}.task-id"),
+        "disposable": labels.get(f"{prefix}.disposable"),
+    }
+    if any(value is None for value in required.values()):
+        return Ownership(malformed=True, reason="incomplete ownership labels")
+    if required["owner"] != cfg["ownership"]["owner"]:
+        return Ownership(malformed=True, reason="ownership label owner does not match")
+    if required["resource"] != kind:
+        return Ownership(
+            malformed=True, reason="ownership label resource kind does not match"
+        )
+    if required["disposable"] not in {"true", "false"}:
+        return Ownership(
+            malformed=True, reason="disposable label must be true or false"
+        )
+    role = labels.get(f"{prefix}.role")
+    if role is not None:
+        if len(role) > 128 or any(char in role for char in "\0\r\n"):
+            return Ownership(malformed=True, reason="invalid ownership role label")
+    return Ownership(
+        owned=True,
+        source="labels",
+        task_id=required["task"],
+        role=role,
+        disposable=required["disposable"] == "true",
+        reason="verified ownership labels",
+    )
+
+
+def resolve_ownership(
+    kind: str,
+    resource_id: str,
+    labels: dict[str, str],
+    cfg: dict,
+    registry: Registry,
+) -> Ownership:
+    if registry.load_failed:
+        return Ownership(
+            malformed=True,
+            reason="ownership registry is unavailable or corrupt; deletion blocked",
+        )
+    by_label = _label_ownership(kind, labels, cfg)
+    record = registry.get(kind, resource_id)
+    if record is not None:
+        if record.kind != kind or record.id != resource_id:
+            return Ownership(malformed=True, reason="registry identity mismatch")
+        if record.owner != cfg["ownership"]["owner"]:
+            return Ownership(
+                conflict=True, reason="registry owner does not match configuration"
+            )
+        if by_label.owned and (
+            by_label.task_id != record.task_id
+            or (by_label.role or None) != (record.role or None)
+            or bool(by_label.disposable) != bool(record.disposable)
+        ):
+            return Ownership(
+                conflict=True, reason="ownership labels and registry record disagree"
+            )
+        if by_label.malformed:
+            return by_label
+        return Ownership(
+            owned=True,
+            source="registry",
+            task_id=record.task_id,
+            role=record.role,
+            disposable=record.disposable,
+            reason="verified registry adoption",
+        )
+    return by_label
+
+
+@dataclass
+class Container:
+    id: str
+    name: str
+    created: str
+    running: bool
+    status: str
+    finished_at: str | None
+    image_id: str
+    labels: dict[str, str]
+    mounts: list
+    ownership: Ownership | None = None
+    stopped_hours: float | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "created": self.created,
+            "running": self.running,
+            "status": self.status,
+            "finished_at": self.finished_at,
+            "image_id": self.image_id,
+            "labels": self.labels,
+            "mounts": self.mounts,
+            "ownership": self.ownership.to_dict() if self.ownership else None,
+            "stopped_hours": self.stopped_hours,
+        }
+
+
+@dataclass
+class Network:
+    id: str
+    name: str
+    driver: str
+    created: str
+    labels: dict[str, str]
+    attached: list
+    ownership: Ownership | None = None
+    age_hours: float | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "driver": self.driver,
+            "created": self.created,
+            "labels": self.labels,
+            "attached": self.attached,
+            "ownership": self.ownership.to_dict() if self.ownership else None,
+            "age_hours": self.age_hours,
+        }
+
+
+@dataclass
+class Image:
+    id: str
+    tags: list
+    created: str
+    size_bytes: int | None
+    labels: dict[str, str]
+    ownership: Ownership | None = None
+    age_hours: float | None = None
+    container_references: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "tags": self.tags,
+            "created": self.created,
+            "size_bytes": self.size_bytes,
+            "labels": self.labels,
+            "ownership": self.ownership.to_dict() if self.ownership else None,
+            "age_hours": self.age_hours,
+            "container_references": self.container_references,
+        }
+
+
+@dataclass
+class Volume:
+    name: str
+    driver: str
+    created: str | None
+    labels: dict[str, str]
+    attached: list
+    anonymous: bool
+    ownership: Ownership | None = None
+    age_hours: float | None = None
+    size_bytes: None = None
+    size_reason: str = "not measured: mountpoint probing is intentionally disabled"
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "driver": self.driver,
+            "created": self.created,
+            "age_hours": self.age_hours,
+            "labels": self.labels,
+            "attached": self.attached,
+            "anonymous": self.anonymous,
+            "unused": not self.attached,
+            "ownership": self.ownership.to_dict() if self.ownership else None,
+            "size_bytes": self.size_bytes,
+            "size_reason": self.size_reason,
+            "report_only": True,
+        }
+
+
+@dataclass
+class Inventory:
+    ok: bool = False
+    error: str | None = None
+    containers: list = field(default_factory=list)
+    networks: list = field(default_factory=list)
+    images: list = field(default_factory=list)
+    volumes: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "error": self.error,
+            "containers": [item.to_dict() for item in self.containers],
+            "networks": [item.to_dict() for item in self.networks],
+            "images": [item.to_dict() for item in self.images],
+            "volumes": [item.to_dict() for item in self.volumes],
+            "warnings": self.warnings,
+        }
+
+
+def inspect_containers(
+    session: DockerSession, registry: Registry, cfg: dict
+) -> list[Container]:
+    ids = _ids(
+        session,
+        ["docker", "ps", "-aq", "--no-trunc"],
+    )
+    result = []
+    now = utcnow()
+    for raw in _json_inspect(session, "container", ids) if ids else []:
+        state = raw.get("State") or {}
+        config_raw = raw.get("Config") or {}
+        if not isinstance(state, dict) or not isinstance(config_raw, dict):
+            raise DockerError(
+                "docker container inspect returned malformed State/Config"
+            )
+        running = state.get("Running")
+        if type(running) is not bool:
+            raise DockerError("docker container inspect returned malformed Running")
+        labels = _labels(config_raw.get("Labels"))
+        finished = state.get("FinishedAt")
+        item = Container(
+            id=raw["Id"],
+            name=str(raw.get("Name") or "").lstrip("/"),
+            created=str(raw.get("Created") or ""),
+            running=running,
+            status=str(state.get("Status") or ""),
+            finished_at=finished,
+            image_id=str(raw.get("Image") or ""),
+            labels=labels,
+            mounts=raw.get("Mounts") or [],
+        )
+        if not running and finished:
+            item.stopped_hours = age_hours(finished, now)
+        item.ownership = resolve_ownership("container", item.id, labels, cfg, registry)
+        result.append(item)
+    return result
+
+
+def inspect_networks(
+    session: DockerSession, registry: Registry, cfg: dict
+) -> list[Network]:
+    ids = _ids(session, ["docker", "network", "ls", "-q", "--no-trunc"])
+    result = []
+    for raw in _json_inspect(session, "network", ids) if ids else []:
+        labels = _labels(raw.get("Labels"))
+        attached = sorted((raw.get("Containers") or {}).keys())
+        item = Network(
+            id=raw["Id"],
+            name=str(raw.get("Name") or ""),
+            driver=str(raw.get("Driver") or ""),
+            created=str(raw.get("Created") or ""),
+            labels=labels,
+            attached=attached,
+        )
+        item.age_hours = age_hours(item.created)
+        item.ownership = resolve_ownership("network", item.id, labels, cfg, registry)
+        result.append(item)
+    return result
+
+
+def inspect_images(
+    session: DockerSession, registry: Registry, cfg: dict, containers: list[Container]
+) -> list[Image]:
+    ids = _ids(session, ["docker", "image", "ls", "-aq", "--no-trunc"])
+    used = {}
+    for container in containers:
+        used.setdefault(container.image_id, []).append(container.id)
+    result = []
+    for raw in _json_inspect(session, "image", ids) if ids else []:
+        config_raw = raw.get("Config") or {}
+        if not isinstance(config_raw, dict):
+            raise DockerError("docker image inspect returned malformed Config")
+        labels = _labels(config_raw.get("Labels"))
+        size = raw.get("Size")
+        item = Image(
+            id=raw["Id"],
+            tags=sorted(raw.get("RepoTags") or []),
+            created=str(raw.get("Created") or ""),
+            size_bytes=size if type(size) is int and size >= 0 else None,
+            labels=labels,
+            container_references=list(used.get(raw["Id"], [])),
+        )
+        item.age_hours = age_hours(item.created)
+        item.ownership = resolve_ownership("image", item.id, labels, cfg, registry)
+        result.append(item)
+    return result
+
+
+def inspect_volumes(
+    session: DockerSession, registry: Registry, cfg: dict, containers: list[Container]
+) -> list[Volume]:
+    names = _ids(session, ["docker", "volume", "ls", "-q"])
+    attached_by_volume: dict[str, list[str]] = {}
+    for container in containers:
+        for mount in container.mounts:
+            if not isinstance(mount, dict):
+                continue
+            name = mount.get("Name") or mount.get("Source")
+            if isinstance(name, str):
+                attached_by_volume.setdefault(name, []).append(container.id)
+    result = []
+    for raw in _json_inspect(session, "volume", names) if names else []:
+        name = raw.get("Name")
+        if not isinstance(name, str) or not name:
+            raise DockerError("docker volume inspect returned malformed Name")
+        labels = _labels(raw.get("Labels"))
+        item = Volume(
+            name=name,
+            driver=str(raw.get("Driver") or ""),
+            created=raw.get("CreatedAt"),
+            labels=labels,
+            attached=sorted(set(attached_by_volume.get(name, []))),
+            anonymous=labels.get("com.docker.volume.anonymous") is not None,
+        )
+        item.age_hours = age_hours(item.created)
+        item.ownership = resolve_ownership("volume", name, labels, cfg, registry)
+        result.append(item)
+    return result
+
+
+def inventory(session: DockerSession, registry: Registry, cfg: dict) -> Inventory:
+    if not session.verified:
+        return Inventory(
+            ok=False,
+            error="; ".join(session.errors) or "Docker endpoint is not verified",
+        )
+    try:
+        containers = inspect_containers(session, registry, cfg)
+        networks = inspect_networks(session, registry, cfg)
+        images = inspect_images(session, registry, cfg, containers)
+        volumes = inspect_volumes(session, registry, cfg, containers)
+    except DockerError as exc:
+        return Inventory(ok=False, error=str(exc))
+    return Inventory(
+        ok=True,
+        containers=containers,
+        networks=networks,
+        images=images,
+        volumes=volumes,
+    )
+
+
+def recheck_container(
+    session: DockerSession, registry: Registry, cfg: dict, identity: str
+) -> Container:
+    values = inspect_containers(session, registry, cfg)
+    for item in values:
+        if item.id == identity:
+            return item
+    raise DockerError(f"container {identity} disappeared after inventory")
+
+
+def recheck_network(
+    session: DockerSession, registry: Registry, cfg: dict, identity: str
+) -> Network:
+    values = inspect_networks(session, registry, cfg)
+    for item in values:
+        if item.id == identity:
+            return item
+    raise DockerError(f"network {identity} disappeared after inventory")
+
+
+def recheck_image(
+    session: DockerSession, registry: Registry, cfg: dict, identity: str
+) -> tuple[Image, list[Container]]:
+    containers = inspect_containers(session, registry, cfg)
+    values = inspect_images(session, registry, cfg, containers)
+    for item in values:
+        if item.id == identity:
+            return item, containers
+    raise DockerError(f"image {identity} disappeared after inventory")
+
+
+def protected_reasons(
+    kind: str,
+    item,
+    cfg: dict,
+    snapshot,
+    now=None,
+) -> tuple[bool, list[str]]:
+    ownership = item.ownership
+    reasons = []
+    if ownership is None or not ownership.owned:
+        reasons.append(
+            ownership.reason if ownership else "ownership could not be determined"
+        )
+        return True, reasons
+    if ownership.malformed:
+        reasons.append(ownership.reason or "malformed ownership")
+        return True, reasons
+    if ownership.conflict:
+        reasons.append(ownership.reason or "conflicting ownership")
+        return True, reasons
+    if not ownership.task_id:
+        reasons.append("owned resource has no task reference")
+        return True, reasons
+    if not ownership.disposable:
+        reasons.append("ownership record is not marked disposable")
+        return True, reasons
+    if ownership.role and ownership.role.lower() in PROTECTED_ROLES:
+        reasons.append(f"protected resource role: {ownership.role}")
+        return True, reasons
+    if snapshot is None or not snapshot.verified:
+        reasons.append("T3 state unavailable; ownership-sensitive deletion blocked")
+        return True, reasons
+    retired, retirement_reason = snapshot.task_retired(ownership.task_id)
+    if not retired:
+        reasons.append(f"T3 task protection: {retirement_reason}")
+        return True, reasons
+    if kind == "container":
+        if item.running:
+            reasons.append("running containers are never stopped or removed")
+            return True, reasons
+        if item.stopped_hours is None:
+            reasons.append("container stopped time is unknown")
+            return True, reasons
+        if item.stopped_hours < cfg["retention_hours"]["containers"]:
+            reasons.append(
+                f"stopped for {item.stopped_hours:.1f}h, below "
+                f"{cfg['retention_hours']['containers']}h retention"
+            )
+            return True, reasons
+    if kind == "network":
+        if item.attached:
+            reasons.append("network still has attached containers")
+            return True, reasons
+        if not item.name or item.name in BUILTIN_NETWORKS:
+            reasons.append("built-in Docker network")
+            return True, reasons
+        if item.age_hours is None:
+            reasons.append("network creation time is unknown")
+            return True, reasons
+        if item.age_hours < cfg["retention_hours"]["networks"]:
+            reasons.append(
+                f"network age {item.age_hours:.1f}h is below "
+                f"{cfg['retention_hours']['networks']}h retention"
+            )
+            return True, reasons
+    if kind == "image":
+        if item.container_references:
+            reasons.append("image is referenced by a container")
+            return True, reasons
+        if item.age_hours is None:
+            reasons.append("image creation time is unknown")
+            return True, reasons
+        if item.age_hours < cfg["retention_hours"]["images"]:
+            reasons.append(
+                f"image age {item.age_hours:.1f}h is below "
+                f"{cfg['retention_hours']['images']}h retention"
+            )
+            return True, reasons
+    if kind == "volume":
+        reasons.append("volumes are report-only and never removed")
+        return True, reasons
+    return False, reasons
+
+
+def remove_container(session: DockerSession, identity: str) -> tuple[bool, str]:
+    if not session.verified:
+        return False, "Docker endpoint is not verified"
+    proc = session.runner(
+        ["docker", "rm", identity], timeout=120, env=session.mutation_env()
+    )
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def remove_network(session: DockerSession, identity: str) -> tuple[bool, str]:
+    if not session.verified:
+        return False, "Docker endpoint is not verified"
+    proc = session.runner(
+        ["docker", "network", "rm", identity],
+        timeout=120,
+        env=session.mutation_env(),
+    )
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def remove_image(session: DockerSession, identity: str) -> tuple[bool, str]:
+    if not session.verified:
+        return False, "Docker endpoint is not verified"
+    if not identity.startswith("sha256:"):
+        return False, "refusing to remove an image by tag or short id"
+    proc = session.runner(
+        ["docker", "image", "rm", identity],
+        timeout=120,
+        env=session.mutation_env(),
+    )
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
+    proc = session.runner(
+        ["docker", "buildx", "prune", "--help"],
+        timeout=30,
+        env=session.mutation_env(),
+    )
+    if proc.returncode != 0:
+        return False, f"could not inspect docker buildx prune: {failure(proc)}"
+    help_text = proc.stdout
+    if "--filter" not in help_text or "--max-used-space" not in help_text:
+        return False, "installed Docker/BuildKit lacks required prune options"
+    return True, ""
+
+
+def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, list]:
+    if not session.verified:
+        return False, "Docker endpoint is not verified", []
+    if not cfg["allow_host_buildkit_prune"]:
+        return False, "host-wide BuildKit pruning is not explicitly enabled", []
+    ok, reason = buildx_prune_supported(session)
+    if not ok:
+        return False, reason, []
+    command = [
+        "docker",
+        "buildx",
+        "prune",
+        "--force",
+        "--filter",
+        f"until={cfg['retention_hours']['build_cache']}h",
+        "--max-used-space",
+        f"{cfg['build_cache_keep_mib']}MiB",
+    ]
+    proc = session.runner(command, timeout=1800, env=session.mutation_env())
+    return proc.returncode == 0, failure(proc) if proc.returncode else "", command
