@@ -1002,6 +1002,39 @@ class DockerOwnershipTests(BaseCase):
         finally:
             server.close()
         self.assertFalse(ok)
+        self.assertTrue(
+            "not the native dockerd binary" in reason or "not owned by root" in reason,
+            reason,
+        )
+
+    def test_verify_local_daemon_rejects_non_dockerd_process(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        binary = Path("/usr/bin/false")
+        other = Path("/usr/bin/env")
+        if not (binary.exists() and other.exists()):
+            self.skipTest("system binaries for the mismatch fixture are unavailable")
+        proc = self.tmp / "proc"
+        self_proc = self.tmp / "selfproc"
+        pid = 5151
+        proc_pid = proc / str(pid)
+        (proc_pid / "ns").mkdir(parents=True)
+        (self_proc / "ns").mkdir(parents=True)
+        (proc_pid / "ns" / "mnt").write_text("")
+        (self_proc / "ns" / "mnt").write_text("")
+        self_root = self_proc / "root"
+        self_root.mkdir()
+        (proc_pid / "root").symlink_to(self_root)
+        (proc_pid / "exe").symlink_to(other)
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self_proc,
+            peer_factory=lambda _path: (pid, 0, 0),
+            net_unix="",
+        )
+        self.assertFalse(ok)
         self.assertIn("not the native dockerd binary", reason)
 
     @unittest.skipUnless(os.geteuid() == 0, "requires root-owned fixture files")
