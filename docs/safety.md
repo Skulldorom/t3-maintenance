@@ -33,7 +33,8 @@ The implementation enforces these rules in code, not documentation alone:
 | `DOCKER_HOST` and `DOCKER_CONTEXT` both set | Docker verification fails. |
 | Endpoint is TCP, SSH or an unlisted socket | Docker verification fails. |
 | Socket peer is a proxy or not the native `dockerd` | Metadata-only; no Docker mutation. |
-| A stale dockerd holds the same socket path but the connected peer is different | Metadata-only; only the connected peer or, for PID 1 socket activation, its socket owner is trusted. |
+| A stale dockerd holds the same socket path but the connected peer is different | Metadata-only; only the connected peer or, for PID 1 socket activation, the single listening socket owner is trusted. |
+| More than one listening inode is advertised for the Docker socket path | Metadata-only; the accepted listener is ambiguous. |
 | Peer is in a different mount or root namespace | Metadata-only; no Docker mutation. |
 | `docker info` fails, or root dir or daemon identity is malformed | Docker verification fails. |
 | Daemon identity or socket locality changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
@@ -48,6 +49,7 @@ The implementation enforces these rules in code, not documentation alone:
 | Registry record has no live resource | Reported stale; never deleted automatically. |
 | T3 database missing or schema incomplete | Snapshot unverified; owned resources protected. |
 | Thread payload malformed | Snapshot unverified; fail closed. |
+| Thread column and payload disagree on archive or deletion state | Snapshot unverified; fail closed. |
 | Task unknown, active, recent, archived, or not deleted long enough | Resource protected. |
 | Container running or stop time unknown | Resource protected. |
 | Network attached to a container or built-in | Resource protected. |
@@ -107,7 +109,8 @@ The target requires both:
 
 Reclaimed space is the positive available-space delta per shared filesystem.
 It is a measurement, not a promise. Concurrent activity can make it inaccurate;
-the report says so.
+the report says so. If either the pre- or post-action measurement is incomplete,
+`reclaimed_complete` is `false` and no recovery number is claimed.
 
 ## Docker endpoint verification
 

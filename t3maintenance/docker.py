@@ -40,11 +40,11 @@ def _peer_credentials(peer: socket.socket):
 
 
 def _socket_inodes(path: str, net_unix: str | None = None) -> set[str]:
-    """Return every inode advertised for a Unix socket path.
+    """Return every listening inode advertised for a Unix socket path.
 
-    A replaced or stale listener can leave more than one entry with the same
-    pathname in ``/proc/net/unix``. Considering all of them avoids trusting a
-    single stale lead.
+    A replaced or stale listener can leave more than one listening entry with
+    the same pathname in ``/proc/net/unix``. Callers must treat more than one
+    inode as ambiguous rather than trusting any single owner.
     """
     if net_unix is None:
         try:
@@ -55,7 +55,8 @@ def _socket_inodes(path: str, net_unix: str | None = None) -> set[str]:
     inodes = set()
     for line in net_unix.splitlines():
         fields = line.split()
-        if len(fields) >= 8 and fields[7] == path:
+        # fields[5] is the socket state: 01 is LISTENING.
+        if len(fields) >= 8 and fields[7] == path and fields[5] == "01":
             inodes.add(fields[6])
     return inodes
 
@@ -209,6 +210,17 @@ def verify_local_daemon(
         reasons.append(reason)
         if pid != 1:
             return False, reason
+    listening = _socket_inodes(path, net_unix=net_unix)
+    if len(listening) != 1:
+        detail = (
+            "no listening socket inode"
+            if not listening
+            else f"{len(listening)} competing listening inodes for one path"
+        )
+        return False, (
+            "cannot prove which Docker socket listener accepted this connection: "
+            + detail
+        )
     candidates = _socket_owner_pids(path, proc_root=proc_root, net_unix=net_unix)
     candidates.discard(pid)
     if not candidates:

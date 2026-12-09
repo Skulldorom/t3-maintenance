@@ -169,7 +169,8 @@ Useful fields:
 | `trigger_pressure` | Why cleanup was triggered (cleanup threshold or minimum free space). |
 | `recovery_target` | Whether the target threshold and minimum free space are satisfied. |
 | `recovery_result` | `target-met`, `insufficient`, `measurement-error` or `not-attempted`. |
-| `reclaimed_kib` | Positive available-space delta on shared filesystems. |
+| `reclaimed_kib` | Positive available-space delta on shared filesystems, or 0 when either measurement was incomplete. |
+| `reclaimed_complete` | Whether both disk measurements were complete; `false` means no recovery number is claimed. |
 | `ownership_decisions` | Why each owned resource was or was not eligible. |
 | `failed` | Revalidation, recheck or command failures; Docker sweep blocking is called out. |
 

@@ -84,7 +84,10 @@ lock.
 
 The snapshot opens the state database with `mode=ro` and `PRAGMA query_only=ON`.
 It requires the four projection tables used by the installed version. A missing
-table or column makes the snapshot incomplete rather than guessed.
+table or column makes the snapshot incomplete rather than guessed. The indexed
+`archived_at` and `deleted_at` columns are canonical; when the JSON payload
+carries a different value the snapshot is incomplete and fails closed instead of
+choosing a side.
 
 A task is retired when:
 

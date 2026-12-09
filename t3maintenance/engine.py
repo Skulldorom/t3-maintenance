@@ -461,6 +461,7 @@ def _new_report(cfg: dict, dry_run: bool, automatic: bool) -> dict:
         "failed": [],
         "reclaimed_kib": 0,
         "reclaimed_human": "0 KiB",
+        "reclaimed_complete": False,
         "reclaimed_measurement": "df available-space delta on monitored filesystems; may include concurrent activity",
         "manual_only": [dict(item) for item in MANUAL_ONLY],
     }
@@ -492,9 +493,19 @@ def _finish(
     report["disk_after"] = _summary(after)
     report["target"] = target
     report["target_reached"] = target["reached"]
-    reclaimed = storage.reclaimed_kib(before, after)
-    report["reclaimed_kib"] = reclaimed
-    report["reclaimed_human"] = human_kib(reclaimed)
+    measurement_complete = bool(before.get("complete", False)) and bool(
+        after.get("complete", False)
+    )
+    report["reclaimed_complete"] = measurement_complete
+    if measurement_complete:
+        reclaimed = storage.reclaimed_kib(before, after)
+        report["reclaimed_kib"] = reclaimed
+        report["reclaimed_human"] = human_kib(reclaimed)
+    else:
+        # A partial post-measurement can silently drop filesystems from the
+        # delta. Never report invented recovery from an incomplete measurement.
+        report["reclaimed_kib"] = 0
+        report["reclaimed_human"] = "not measured (incomplete disk measurement)"
     if dry_run:
         report["command_result"] = "dry-run"
         report["recovery_result"] = "not-attempted"

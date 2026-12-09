@@ -200,12 +200,27 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             worktree_path = row["worktree_path"]
             if worktree_path is not None and not isinstance(worktree_path, str):
                 raise ValueError("thread worktreePath must be a string or null")
+            # The indexed columns are canonical. A payload that disagrees may be
+            # stale or written out of order; picking either side could authorize
+            # cleanup for a restored thread, so fail the snapshot closed.
             deleted_payload = parse_timestamp(row["payload_deleted"])
+            archived_column = parse_timestamp(row["archived_at"])
+            archived_payload = parse_timestamp(row["payload_archived"])
+            if deleted != deleted_payload:
+                raise ValueError(
+                    f"thread {row['thread_id']} deletion state disagrees between "
+                    "column and payload"
+                )
+            if archived_column != archived_payload:
+                raise ValueError(
+                    f"thread {row['thread_id']} archive state disagrees between "
+                    "column and payload"
+                )
             threads[row["thread_id"]] = ThreadState(
                 id=row["thread_id"],
                 updated_at=updated,
-                deleted_at=deleted_payload or deleted,
-                archived=bool(row["archived_at"]) or bool(row["payload_archived"]),
+                deleted_at=deleted,
+                archived=archived_column is not None,
                 worktree_path=worktree_path or None,
             )
         latest = {}

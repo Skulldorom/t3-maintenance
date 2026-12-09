@@ -951,13 +951,14 @@ class DockerOwnershipTests(BaseCase):
         finally:
             server.close()
 
-    def test_socket_inodes_considers_every_duplicate_entry(self):
+    def test_socket_inodes_only_counts_duplicate_listening_entries(self):
         from t3maintenance.docker import _socket_inodes
 
         net_unix = (
             "Num       RefCount Protocol Flags    Type St Inode Path\n"
             "0000: 00000002 00000000 00010000 0001 01 11111 /run/docker.sock\n"
             "0000: 00000002 00000000 00010000 0001 01 22222 /run/docker.sock\n"
+            "0000: 00000002 00000000 00000000 0001 03 33333 /run/docker.sock\n"
         )
         self.assertEqual(
             _socket_inodes("/run/docker.sock", net_unix=net_unix),
@@ -1113,6 +1114,68 @@ class DockerOwnershipTests(BaseCase):
         )
         self.assertFalse(ok)
         self.assertIn("not the native dockerd binary", reason)
+
+    def test_verify_local_daemon_rejects_ambiguous_pid1_socket_owners(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        proc = self.tmp / "proc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 1111 /run/docker.sock\n"
+            "0000: 00000002 00000000 00010000 0001 01 2222 /run/docker.sock\n"
+        )
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self.tmp / "selfproc",
+            peer_factory=lambda _path: (1, os.geteuid(), 0),
+            net_unix=net_unix,
+            expected_uid=os.geteuid(),
+        )
+        self.assertFalse(ok)
+        self.assertIn("competing listening inodes", reason)
+
+    def test_verify_local_daemon_ignores_connected_socket_entries(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        proc = self.tmp / "proc"
+        self_proc = self.tmp / "selfproc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        pid = 333
+        proc_pid = proc / str(pid)
+        (proc_pid / "ns").mkdir(parents=True)
+        (self_proc / "ns").mkdir(parents=True)
+        self_mount = self_proc / "ns" / "mnt"
+        self_mount.write_text("")
+        os.link(self_mount, proc_pid / "ns" / "mnt")
+        self_root = self_proc / "root"
+        self_root.mkdir()
+        (proc_pid / "root").symlink_to(self_root)
+        (proc_pid / "exe").symlink_to(binary)
+        (proc_pid / "fd").mkdir()
+        (proc_pid / "fd" / "0").symlink_to("socket:[3333]")
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 3333 /run/docker.sock\n"
+            "0000: 00000002 00000000 00000000 0001 03 4444 /run/docker.sock\n"
+        )
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self_proc,
+            peer_factory=lambda _path: (1, os.geteuid(), 0),
+            net_unix=net_unix,
+            expected_uid=os.geteuid(),
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn(f"process {pid}", reason)
 
     def test_verify_local_daemon_resolves_systemd_socket_activation(self):
         verify_local_daemon = self.real_verify_local_daemon()
@@ -1622,6 +1685,9 @@ class CleanupTests(BaseCase):
         self.assertFalse(report["target_reached"])
         self.assertEqual(report["recovery_result"], "measurement-error")
         self.assertTrue(report["failures"])
+        self.assertFalse(report["reclaimed_complete"])
+        self.assertEqual(report["reclaimed_kib"], 0)
+        self.assertIn("not measured", report["reclaimed_human"])
 
     def test_no_space_recovered_is_reported_honestly(self):
         cfg = self.write_config(lifecycle_dry_run=False)
@@ -1635,6 +1701,7 @@ class CleanupTests(BaseCase):
             disk_fn=disk_values(disk, disk, disk, disk),
         )
         self.assertEqual(report["reclaimed_kib"], 0)
+        self.assertTrue(report["reclaimed_complete"])
         self.assertFalse(report["target_reached"])
         self.assertEqual(report["recovery_result"], "insufficient")
         self.assertIn("minimum free-space target not met", report["recovery_reasons"])
@@ -2261,7 +2328,7 @@ class T3StateTests(BaseCase):
                 updated,
                 None,
                 deleted_at,
-                json.dumps({"worktreePath": "/tmp/worktree"}),
+                json.dumps({"worktreePath": "/tmp/worktree", "deletedAt": deleted_at}),
             ),
         )
         if active:
@@ -2282,6 +2349,61 @@ class T3StateTests(BaseCase):
         self.assertIn("task-retired", snapshot.threads)
         self.assertTrue(snapshot.task_retired("task-retired")[0])
         self.assertEqual(snapshot.worktree_paths(), {"/tmp/worktree"})
+
+    def test_deleted_state_must_agree_between_column_and_payload(self):
+        db = self.make_db()
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads "
+            "SET payload_json = ? WHERE thread_id = 'task-retired'",
+            (json.dumps({"worktreePath": "/tmp/worktree"}),),
+        )
+        conn.commit()
+        conn.close()
+        from t3maintenance.t3state import load_t3_snapshot
+
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.verified)
+        self.assertTrue(
+            any("deletion state disagrees" in warning for warning in snapshot.warnings)
+        )
+        self.assertFalse(snapshot.task_retired("task-retired")[0])
+
+    def test_payload_only_deletion_does_not_authorize_retirement(self):
+        db = self.make_db()
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads "
+            "SET deleted_at = NULL, payload_json = ? WHERE thread_id = 'task-retired'",
+            (json.dumps({"worktreePath": "/tmp/worktree", "deletedAt": iso()}),),
+        )
+        conn.commit()
+        conn.close()
+        from t3maintenance.t3state import load_t3_snapshot
+
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.verified)
+        self.assertTrue(
+            any("deletion state disagrees" in warning for warning in snapshot.warnings)
+        )
+
+    def test_archive_state_must_agree_between_column_and_payload(self):
+        db = self.make_db()
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads "
+            "SET archived_at = ? WHERE thread_id = 'task-retired'",
+            (iso(),),
+        )
+        conn.commit()
+        conn.close()
+        from t3maintenance.t3state import load_t3_snapshot
+
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.verified)
+        self.assertTrue(
+            any("archive state disagrees" in warning for warning in snapshot.warnings)
+        )
 
     def test_active_session_protects_task(self):
         self.make_db(active=True)
