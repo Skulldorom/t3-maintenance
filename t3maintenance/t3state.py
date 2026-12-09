@@ -94,6 +94,56 @@ class T3Snapshot:
             return False, "task was deleted recently"
         return True, "task is deleted and past the retirement grace period"
 
+    def task_completed(self, task_id: str) -> tuple[bool, str]:
+        """Prove a task finished while preserving its thread history.
+
+        Completing a run is not deletion authorisation by itself; this is used
+        only by the explicit, auditable, revocable release command.
+        """
+        if not self.verified:
+            return False, "T3 state is unavailable or incomplete"
+        thread = self.threads.get(task_id)
+        if thread is None:
+            return False, "task is not present in T3 state"
+        if thread.live_activity:
+            return False, "task still has live activity"
+        status = (thread.latest_run_status or "").lower()
+        if not status or status not in TERMINAL_RUN_STATES:
+            return False, "task has no terminal run state"
+        if thread.updated_at is None:
+            return False, "task has no verified update time"
+        now = utcnow()
+        if now - thread.updated_at < timedelta(hours=self.retired_task_grace_hours):
+            return False, "task finished recently"
+        return True, "task has a terminal run and preserved history"
+
+    def classification(self) -> dict:
+        """Explain the active-thread count by lifecycle category."""
+        counts = {
+            "total": len(self.threads),
+            "active": len(self.active_thread_ids),
+            "running": 0,
+            "deleted": 0,
+            "archived": 0,
+            "recently_updated": 0,
+            "resumable": 0,
+        }
+        now = utcnow()
+        for thread in self.threads.values():
+            if thread.live_activity:
+                counts["running"] += 1
+            elif thread.deleted_at is not None:
+                counts["deleted"] += 1
+            elif thread.archived:
+                counts["archived"] += 1
+            elif thread.updated_at is not None and now - thread.updated_at < timedelta(
+                hours=self.recent_protection_hours
+            ):
+                counts["recently_updated"] += 1
+            else:
+                counts["resumable"] += 1
+        return counts
+
     def worktree_paths(self) -> set[str]:
         return {
             thread.worktree_path

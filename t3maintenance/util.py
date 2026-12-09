@@ -123,10 +123,32 @@ def load_json(path: Path, *, missing_ok: bool = False):
         raise MaintenanceError(f"invalid JSON in {path}: {exc}")
 
 
+def assert_no_symlink_ancestors(path: Path, *, include_leaf: bool = True) -> None:
+    """Reject a path whose own or parent components are symbolic links.
+
+    Private state, backups and reports must not be redirected through a
+    symlink planted in any ancestor directory. ``Path.resolve`` is deliberately
+    not used here because it would silently follow the link we want to reject.
+    """
+    absolute = Path(path).absolute()
+    parts = absolute.parts
+    if not parts:
+        raise MaintenanceError(f"invalid path: {path}")
+    current = Path(parts[0])
+    limit = len(parts) if include_leaf else len(parts) - 1
+    for part in parts[1:limit]:
+        current = current / part
+        try:
+            linked = current.is_symlink()
+        except OSError as exc:
+            raise MaintenanceError(f"could not inspect path component {current}: {exc}")
+        if linked:
+            raise MaintenanceError(f"refusing symlinked path component: {current}")
+
+
 def ensure_private_dir(path: Path) -> Path:
     path = Path(path)
-    if path.is_symlink():
-        raise MaintenanceError(f"refusing symlinked state directory: {path}")
+    assert_no_symlink_ancestors(path)
     try:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
@@ -137,19 +159,27 @@ def ensure_private_dir(path: Path) -> Path:
         os.chmod(path, 0o700)
     except OSError as exc:
         raise MaintenanceError(f"could not secure state directory {path}: {exc}")
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError as exc:
+        raise MaintenanceError(f"could not verify state directory {path}: {exc}")
+    if mode & 0o077:
+        raise MaintenanceError(
+            f"state directory {path} is accessible by group or others ({mode:o})"
+        )
     return path
 
 
 def atomic_write_json(path: Path, payload, mode: int = 0o600) -> None:
     """Atomically replace a JSON file without following an existing symlink."""
     path = Path(path)
-    if path.is_symlink():
-        raise MaintenanceError(f"refusing symlinked output file: {path}")
-    if path.parent.is_symlink():
-        raise MaintenanceError(f"refusing symlinked output directory: {path.parent}")
-    ensure_private_dir(
-        path.parent
-    ) if path.parent.name == "state" else path.parent.mkdir(parents=True, exist_ok=True)
+    assert_no_symlink_ancestors(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MaintenanceError(
+            f"could not create output directory {path.parent}: {exc}"
+        )
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -176,11 +206,13 @@ def atomic_write_json(path: Path, payload, mode: int = 0o600) -> None:
 
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     path = Path(path)
-    if path.is_symlink():
-        raise MaintenanceError(f"refusing symlinked output file: {path}")
-    if path.parent.is_symlink():
-        raise MaintenanceError(f"refusing symlinked output directory: {path.parent}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    assert_no_symlink_ancestors(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MaintenanceError(
+            f"could not create output directory {path.parent}: {exc}"
+        )
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

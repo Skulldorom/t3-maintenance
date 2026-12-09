@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from .docker import DockerSession, _labels, resolve_ownership
-from .registry import OwnershipRecord, Registry
+from .registry import OwnershipRecord, Registry, ReleaseRecord, validate_identity
 from .util import MaintenanceError, failure, iso, utcnow
 
 KINDS = {"container", "network", "image", "volume"}
@@ -16,7 +16,7 @@ def _inspect_one(session: DockerSession, kind: str, reference: str) -> dict:
         raise MaintenanceError(f"unsupported resource kind: {kind}")
     if not reference or any(char in reference for char in "\0\r\n"):
         raise MaintenanceError("resource reference contains unsafe characters")
-    proc = session.runner(["docker", kind, "inspect", reference], timeout=120)
+    proc = session.call(["docker", kind, "inspect", reference], timeout=120)
     if proc.returncode != 0:
         raise MaintenanceError(f"docker {kind} inspect failed: {failure(proc)}")
     try:
@@ -39,14 +39,18 @@ def _identity(kind: str, raw: dict) -> tuple[str, str]:
         name = raw.get("Name")
         if not isinstance(name, str) or not name:
             raise MaintenanceError("docker volume inspect returned no name")
+        try:
+            validate_identity("volume", name)
+        except ValueError as exc:
+            raise MaintenanceError(str(exc))
         return name, name
     identity = raw.get("Id") or raw.get("ID")
     if not isinstance(identity, str) or not identity:
         raise MaintenanceError(f"docker {kind} inspect returned no immutable id")
-    if kind == "image" and not identity.startswith("sha256:"):
-        raise MaintenanceError("image identity is not an immutable sha256 id")
-    if kind in {"container", "network"} and len(identity) < 12:
-        raise MaintenanceError(f"docker {kind} returned an implausibly short id")
+    try:
+        validate_identity(kind, identity)
+    except ValueError as exc:
+        raise MaintenanceError(str(exc))
     name = ""
     if kind == "container":
         name = str(raw.get("Name") or "").lstrip("/")
@@ -71,7 +75,7 @@ def adopt(
     runner=None,
 ) -> dict:
     if not session.verified:
-        raise MaintenanceError("Docker endpoint is not verified; adoption refused")
+        raise MaintenanceError("Docker daemon locality is unverified; adoption refused")
     if registry.load_failed:
         raise MaintenanceError(
             "ownership registry is unavailable; repair it before adopting resources"
@@ -104,7 +108,9 @@ def adopt(
         if kind in {"container", "image"}
         else raw.get("Labels")
     )
-    ownership = resolve_ownership(kind, identity, labels, cfg, registry)
+    ownership = resolve_ownership(
+        kind, identity, labels, cfg, registry, session.daemon_id
+    )
     if ownership.conflict or ownership.malformed:
         raise MaintenanceError(
             f"resource has conflicting ownership: {ownership.reason}"
@@ -133,6 +139,7 @@ def adopt(
         owner=cfg["ownership"]["owner"],
         adopted_at=iso(utcnow()),
         disposable=True,
+        daemon_id=session.daemon_id,
     )
     result = {
         "result": "planned" if not apply else "adopted",
@@ -146,6 +153,162 @@ def adopt(
     }
     if apply:
         registry.put(record)
+        registry.save()
+        result["applied"] = True
+        result["registry"] = str(registry.path)
+    return result
+
+
+def _exact_reference(kind: str, reference: str, identity: str, live_name: str) -> None:
+    if kind == "volume":
+        if reference != identity:
+            raise MaintenanceError("volume release requires the exact volume name")
+        return
+    if reference not in {identity, live_name}:
+        raise MaintenanceError(
+            "reference is not an exact name or full immutable id; prefix release is refused"
+        )
+
+
+def release(
+    kind: str,
+    reference: str,
+    task_id: str,
+    reason: str,
+    cfg: dict,
+    registry: Registry,
+    session: DockerSession,
+    snapshot,
+    apply: bool,
+    actor: str = "operator",
+) -> dict:
+    """Revocably release an adopted resource from a completed task.
+
+    This never deletes the resource or T3 history. It removes the registry
+    record so the resource becomes unowned/report-only, and records an
+    auditable ledger entry that can be revoked to restore ownership.
+    """
+    if not session.verified:
+        raise MaintenanceError("Docker daemon locality is unverified; release refused")
+    if registry.load_failed:
+        raise MaintenanceError(
+            "ownership registry is unavailable; repair it before releasing resources"
+        )
+    if not task_id or any(char in task_id for char in "\0\r\n"):
+        raise MaintenanceError("a valid T3 task id is required")
+    if not reason or any(char in reason for char in "\0\r\n"):
+        raise MaintenanceError("a non-empty release reason is required")
+    if not actor or any(char in actor for char in "\0\r\n") or len(actor) > 128:
+        raise MaintenanceError("a valid operator identity is required")
+    if snapshot is None or not snapshot.verified:
+        raise MaintenanceError("T3 state is unavailable; release cannot be verified")
+    raw = _inspect_one(session, kind, reference)
+    identity, live_name = _identity(kind, raw)
+    _exact_reference(kind, reference, identity, live_name)
+    existing = registry.active_release(kind, identity, task_id)
+    if existing is not None:
+        return {
+            "result": "already-released",
+            "applied": False,
+            "release_id": existing.release_id,
+            "kind": kind,
+            "id": identity,
+            "task_id": task_id,
+        }
+    record = registry.get(kind, identity)
+    if record is None:
+        raise MaintenanceError(
+            "only an explicitly adopted registry resource can be released"
+        )
+    if record.task_id != task_id:
+        raise MaintenanceError("resource is adopted by a different task")
+    labels = _labels(
+        (raw.get("Config") or {}).get("Labels")
+        if kind in {"container", "image"}
+        else raw.get("Labels")
+    )
+    ownership = resolve_ownership(
+        kind,
+        identity,
+        labels,
+        cfg,
+        registry,
+        session.daemon_id,
+        require_daemon_binding=False,
+    )
+    if ownership.conflict or ownership.malformed or not ownership.owned:
+        raise MaintenanceError(
+            f"resource ownership could not be verified for release: {ownership.reason}"
+        )
+    completed, completion_reason = snapshot.task_completed(task_id)
+    if not completed:
+        raise MaintenanceError(
+            f"refusing to release a task that is not completed: {completion_reason}"
+        )
+    entry = ReleaseRecord(
+        release_id=Registry.new_release_id(),
+        kind=kind,
+        resource_id=identity,
+        task_id=task_id,
+        released_at=iso(utcnow()),
+        released_by=actor,
+        reason=reason,
+        previous=record.to_dict(),
+    )
+    result = {
+        "result": "planned" if not apply else "released",
+        "applied": False,
+        "release_id": entry.release_id,
+        "kind": kind,
+        "id": identity,
+        "name": live_name,
+        "task_id": task_id,
+        "reason": reason,
+        "released_by": actor,
+        "completion": completion_reason,
+        "revocable": True,
+        "deletion": "none; ownership was released, the resource is not removed",
+    }
+    if apply:
+        registry.add_release(entry)
+        registry.remove(kind, identity)
+        registry.save()
+        result["applied"] = True
+        result["registry"] = str(registry.path)
+    return result
+
+
+def revoke(
+    release_id: str,
+    registry: Registry,
+    apply: bool,
+    actor: str = "operator",
+) -> dict:
+    """Revoke a release and restore the prior ownership record."""
+    if registry.load_failed:
+        raise MaintenanceError(
+            "ownership registry is unavailable; repair it before revoking a release"
+        )
+    if not release_id or not release_id.strip():
+        raise MaintenanceError("a release id is required")
+    if not actor or any(char in actor for char in "\0\r\n") or len(actor) > 128:
+        raise MaintenanceError("a valid operator identity is required")
+    entry = registry.releases.get(release_id)
+    if entry is None:
+        raise MaintenanceError(f"unknown release id: {release_id}")
+    if not entry.active:
+        raise MaintenanceError(f"release {release_id} is already revoked")
+    result = {
+        "result": "planned" if not apply else "revoked",
+        "applied": False,
+        "release_id": release_id,
+        "kind": entry.kind,
+        "id": entry.resource_id,
+        "task_id": entry.task_id,
+        "from_previous_record": entry.previous is not None,
+    }
+    if apply:
+        registry.revoke_release(release_id, actor)
         registry.save()
         result["applied"] = True
         result["registry"] = str(registry.path)

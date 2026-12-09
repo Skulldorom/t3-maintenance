@@ -50,7 +50,62 @@ def _parser() -> argparse.ArgumentParser:
     )
     adopt_parser.add_argument("--task-id", help="T3 task id that owns the resource")
     adopt_parser.add_argument("--role", default="test", help="resource role")
+    release_parser = sub.add_parser("release")
+    release_parser.add_argument("--dry-run", action="store_true")
+    release_parser.add_argument("--apply", action="store_true")
+    release_parser.add_argument("--revoke", help="release id to revoke")
+    release_parser.add_argument(
+        "--kind", choices=sorted(adoption.KINDS), help="Docker resource kind"
+    )
+    release_parser.add_argument("--name", help="exact live resource name")
+    release_parser.add_argument(
+        "--id", dest="resource_id", help="exact immutable resource id"
+    )
+    release_parser.add_argument("--task-id", help="T3 task id that owns the resource")
+    release_parser.add_argument(
+        "--reason", default="", help="audited reason for releasing the resource"
+    )
+    release_parser.add_argument(
+        "--by", default="operator", help="audited operator identity"
+    )
     return parser
+
+
+def _locked_release(args, cfg) -> dict:
+    with reporting.maintenance_lock():
+        registry = Registry.load()
+        if args.revoke:
+            result = adoption.revoke(
+                args.revoke,
+                registry,
+                apply=bool(args.apply),
+                actor=args.by,
+            )
+        else:
+            reference = args.name or args.resource_id
+            if reference is None or not args.kind or not args.task_id:
+                raise MaintenanceError(
+                    "release requires --kind, an exact --name or --id, --task-id "
+                    "and --reason (or --revoke RELEASE_ID)"
+                )
+            if not args.reason.strip():
+                raise MaintenanceError("release requires a non-empty --reason")
+            session = DockerSession(cfg)
+            session.verify()
+            snapshot = load_t3_snapshot(cfg=cfg)
+            result = adoption.release(
+                args.kind,
+                reference,
+                args.task_id,
+                args.reason,
+                cfg,
+                registry,
+                session,
+                snapshot,
+                apply=bool(args.apply),
+                actor=args.by,
+            )
+        return result
 
 
 def main(argv=None) -> int:
@@ -61,17 +116,20 @@ def main(argv=None) -> int:
             return 0
         cfg = config.load_config()
         if args.command == "status":
-            _print(engine.status_report(cfg))
+            with reporting.maintenance_lock():
+                _print(engine.status_report(cfg))
             return 0
         if args.command == "audit":
-            report = engine.audit_report(cfg)
+            with reporting.maintenance_lock():
+                report = engine.audit_report(cfg)
             _print(report)
             inventory = report["docker"].get("inventory") or {}
             return 0 if inventory.get("ok", False) else 1
         if args.command == "monitor":
             return engine.monitor(cfg)
         if args.command == "resources":
-            _print(engine.resources_report(cfg))
+            with reporting.maintenance_lock():
+                _print(engine.resources_report(cfg))
             return 0
         if args.command == "cleanup":
             report = engine.cleanup(
@@ -90,42 +148,27 @@ def main(argv=None) -> int:
             reference = args.name or args.resource_id
             apply = bool(args.apply)
             if reference is None:
-                _print(
-                    {
-                        "result": "inventory-only",
-                        "note": (
-                            "adoption requires --kind and an exact --name or --id, "
-                            "plus --task-id; nothing was changed"
-                        ),
-                        "resources": engine.resources_report(cfg),
-                    }
-                )
+                with reporting.maintenance_lock():
+                    _print(
+                        {
+                            "result": "inventory-only",
+                            "note": (
+                                "adoption requires --kind and an exact --name or --id, "
+                                "plus --task-id; nothing was changed"
+                            ),
+                            "resources": engine.resources_report(cfg),
+                        }
+                    )
                 return 0
             if not args.kind or not args.task_id:
                 raise MaintenanceError(
                     "adoption requires --kind, an exact --name or --id, and --task-id"
                 )
-            session = DockerSession(cfg)
-            session.verify()
-            registry = Registry.load()
-            snapshot = load_t3_snapshot(cfg=cfg)
-            if apply:
-                handle = reporting.acquire_lock()
-                try:
-                    result = adoption.adopt(
-                        args.kind,
-                        reference,
-                        args.task_id,
-                        args.role,
-                        cfg,
-                        registry,
-                        session,
-                        snapshot,
-                        apply=True,
-                    )
-                finally:
-                    reporting.close_lock(handle)
-            else:
+            with reporting.maintenance_lock():
+                session = DockerSession(cfg)
+                session.verify()
+                registry = Registry.load()
+                snapshot = load_t3_snapshot(cfg=cfg)
                 result = adoption.adopt(
                     args.kind,
                     reference,
@@ -135,9 +178,14 @@ def main(argv=None) -> int:
                     registry,
                     session,
                     snapshot,
-                    apply=False,
+                    apply=apply,
                 )
             _print(result)
+            return 0
+        if args.command == "release":
+            if args.dry_run and args.apply:
+                raise MaintenanceError("--dry-run and --apply are mutually exclusive")
+            _print(_locked_release(args, cfg))
             return 0
     except MaintenanceError as exc:
         print(f"t3-maintenance: {exc}", file=sys.stderr)

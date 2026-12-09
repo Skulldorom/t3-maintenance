@@ -18,19 +18,94 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from t3maintenance import caches, config, engine, reporting, storage  # noqa: E402
-from t3maintenance.adoption import adopt  # noqa: E402
+from t3maintenance.adoption import adopt, release, revoke  # noqa: E402
 from t3maintenance.docker import (  # noqa: E402
     DockerSession,
     protected_reasons,
     resolve_ownership,
 )
-from t3maintenance.registry import OwnershipRecord, Registry  # noqa: E402
+from t3maintenance.registry import (  # noqa: E402
+    OwnershipRecord,
+    Registry,
+    ReleaseRecord,
+)
 from t3maintenance.t3state import T3Snapshot, ThreadState  # noqa: E402
 from t3maintenance.util import MaintenanceError, iso, utcnow  # noqa: E402
 
 
 def proc(args, rc=0, out="", err=""):
     return subprocess.CompletedProcess(args, rc, out, err)
+
+
+FAKE_SYSTEMCTL = """#!/usr/bin/env python3
+import os
+import pathlib
+import sys
+
+state = pathlib.Path(os.environ["T3_FAKE_SYSTEMCTL_STATE"])
+state.mkdir(parents=True, exist_ok=True)
+args = list(sys.argv[1:])
+
+
+def active(name):
+    return (state / f"{name}.active").exists()
+
+
+def enabled(name):
+    return (state / f"{name}.enabled").exists()
+
+
+def setflag(name, value):
+    target = state / ("timer.active" if name == "timer" else "service.active")
+    if value:
+        target.write_text("1")
+    elif target.exists():
+        target.unlink()
+
+
+def setenabled(value):
+    target = state / "timer.enabled"
+    if value:
+        target.write_text("1")
+    elif target.exists():
+        target.unlink()
+
+
+cmd = args[0] if args else ""
+if cmd == "is-active":
+    unit = args[1] if len(args) > 1 else ""
+    key = "timer" if "timer" in unit else "service"
+    if active(key):
+        print("active")
+        sys.exit(0)
+    print("inactive")
+    sys.exit(3)
+if cmd == "is-enabled":
+    if enabled("timer"):
+        print("enabled")
+        sys.exit(0)
+    print("disabled")
+    sys.exit(1)
+if cmd == "enable":
+    setenabled(True)
+    if "--now" in args:
+        setflag("timer", True)
+    sys.exit(0)
+if cmd == "disable":
+    setenabled(False)
+    if "--now" in args:
+        setflag("timer", False)
+    sys.exit(0)
+if cmd == "start":
+    unit = args[1] if len(args) > 1 else ""
+    setflag("timer" if "timer" in unit else "service", True)
+    sys.exit(0)
+if cmd == "stop":
+    unit = args[1] if len(args) > 1 else ""
+    setflag("timer" if "timer" in unit else "service", False)
+    sys.exit(0)
+sys.exit(0)
+"""
 
 
 class FakeRunner:
@@ -57,6 +132,11 @@ class FakeRunner:
         self.npm_global = self.tmp / "npm-global"
         self.command_failures = set()
         self.help_filter = True
+        self.daemon_id = "test-daemon-id"
+        self.daemon_name = "test-daemon"
+        self.server_version = "29.0.0"
+        self.buildx_driver = "docker"
+        self.buildx_endpoint = "default"
 
     def set_disk(self, percent=80, available_kib=4 * 1024 * 1024, path="/"):
         self.df[str(Path(path))] = (percent, available_kib)
@@ -144,6 +224,14 @@ class FakeRunner:
         if args[:2] == ["docker", "info"]:
             if not self.docker_ok:
                 return proc(args, 1, "", "docker unavailable")
+            if any("{{json .}}" in arg for arg in args):
+                payload = {
+                    "DockerRootDir": str(self.docker_root),
+                    "ID": self.daemon_id,
+                    "Name": self.daemon_name,
+                    "ServerVersion": self.server_version,
+                }
+                return proc(args, 0, json.dumps(payload))
             return proc(args, 0, f"{self.docker_root}\n")
         if args[:3] == ["docker", "ps", "-aq"]:
             return proc(
@@ -213,6 +301,16 @@ class FakeRunner:
             before = len(self.images)
             self.images = [item for item in self.images if item["Id"] != identity]
             return proc(args, 0 if len(self.images) < before else 1)
+        if args[:3] == ["docker", "buildx", "inspect"]:
+            text = (
+                "Name:   default\n"
+                f"Driver: {self.buildx_driver}\n\n"
+                "Nodes:\n"
+                "Name:      default\n"
+                f"Endpoint:  {self.buildx_endpoint}\n"
+                "Status:    running\n"
+            )
+            return proc(args, 0, text)
         if args[:4] == ["docker", "buildx", "prune", "--help"]:
             text = (
                 "Options:\n--filter filter\n--max-used-space bytes\n--force\n"
@@ -344,6 +442,11 @@ class BaseCase(unittest.TestCase):
         )
         conn.commit()
         conn.close()
+        self.systemctl_state = self.tmp / "systemctl-state"
+        self.systemctl_state.mkdir(parents=True, exist_ok=True)
+        self.systemctl = self.tmp / "fake-systemctl"
+        self.systemctl.write_text(FAKE_SYSTEMCTL)
+        self.systemctl.chmod(0o755)
         self.env = mock.patch.dict(
             os.environ,
             {
@@ -356,13 +459,20 @@ class BaseCase(unittest.TestCase):
                 "T3_MAINT_T3_BASE": str(self.tmp / "t3"),
                 "T3_MAINT_BIN": str(self.bin),
                 "T3_MAINT_SYSTEMD_DIR": str(self.systemd),
-                "T3_MAINT_SYSTEMCTL": "true",
+                "T3_MAINT_SYSTEMCTL": str(self.systemctl),
+                "T3_FAKE_SYSTEMCTL_STATE": str(self.systemctl_state),
                 "T3_MAINT_ALLOW_NONROOT": "1",
                 "T3_MAINT_PYTHON": sys.executable,
             },
             clear=False,
         )
         self.env.start()
+        self.peer_patch = mock.patch(
+            "t3maintenance.docker.verify_local_daemon",
+            return_value=(True, "test local daemon peer"),
+        )
+        self.peer_patch.start()
+        self.addCleanup(self.peer_patch.stop)
         for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
             os.environ.pop(key, None)
         self.runner = FakeRunner(self.tmp)
@@ -422,12 +532,22 @@ class BaseCase(unittest.TestCase):
         return snapshot
 
     def ctx(self, cfg, records=None, snapshot=None):
+        fixed_snapshot = snapshot or self.snapshot()
+
+        def load_snapshot():
+            return fixed_snapshot
+
+        def load_registry():
+            return Registry.load(self.state / "ownership.json")
+
         return engine.Context(
             cfg=cfg,
             runner=self.runner,
             session=self.session(cfg),
             registry=self.registry(records) if records is not None else Registry.load(),
-            snapshot=snapshot or self.snapshot(),
+            snapshot=fixed_snapshot,
+            registry_loader=load_registry,
+            snapshot_loader=load_snapshot,
         )
 
 
@@ -607,6 +727,7 @@ class RegistryTests(BaseCase):
             role="test",
             owner="t3code",
             adopted_at=iso(),
+            daemon_id="test-daemon-id",
         )
 
     def test_valid_registry_roundtrip_and_private_mode(self):
@@ -657,6 +778,89 @@ class RegistryTests(BaseCase):
         with self.assertRaises(ValueError):
             OwnershipRecord.from_dict(record)
 
+    def test_short_prefix_and_arbitrary_identities_rejected(self):
+        from t3maintenance.registry import validate_identity
+
+        for kind, identity in (
+            ("container", "c" * 12),
+            ("container", "old"),
+            ("network", "n" * 63),
+            ("image", "sha256:" + "a" * 12),
+            ("image", "example:latest"),
+            ("volume", "../escape"),
+            ("volume", ""),
+        ):
+            with self.assertRaises(ValueError):
+                validate_identity(kind, identity)
+        validate_identity("container", "c" * 64)
+        validate_identity("image", "sha256:" + "a" * 64)
+        validate_identity("volume", "named_volume.v1")
+
+    def test_daemon_binding_roundtrip_and_release_ledger(self):
+        record = self.record()
+        record.daemon_id = "df325199-97e7-4507-8428-8ac1e9589200"
+        registry = self.registry([record])
+        release_id = Registry.new_release_id()
+        registry.add_release(
+            ReleaseRecord(
+                release_id=release_id,
+                kind="container",
+                resource_id="c" * 64,
+                task_id="task-retired",
+                released_at=iso(),
+                released_by="operator",
+                reason="task completed; keep history",
+                previous=record.to_dict(),
+            )
+        )
+        registry.save()
+        loaded = Registry.load(registry.path)
+        self.assertFalse(loaded.load_failed)
+        self.assertEqual(
+            loaded.get("container", "c" * 64).daemon_id,
+            "df325199-97e7-4507-8428-8ac1e9589200",
+        )
+        self.assertTrue(loaded.releases[release_id].active)
+
+    def test_relocated_registry_daemon_binding_is_reported(self):
+        record = self.record()
+        record.daemon_id = "other-daemon"
+        registry = self.registry([record])
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64,
+            "demo",
+            labels=owned_labels(),
+        )
+        loaded = Registry.load(registry.path)
+        ownership = resolve_ownership(
+            "container",
+            "c" * 64,
+            owned_labels(),
+            cfg,
+            loaded,
+            "test-daemon-id",
+        )
+        self.assertTrue(ownership.conflict)
+        self.assertIn("different Docker daemon", ownership.reason)
+
+    def test_unbound_registry_record_is_not_trusted_for_cleanup(self):
+        record = self.record()
+        record.daemon_id = None
+        registry = self.registry([record])
+        cfg = self.write_config()
+        ownership = resolve_ownership(
+            "container",
+            "c" * 64,
+            owned_labels(),
+            cfg,
+            registry,
+            "test-daemon-id",
+        )
+        self.assertTrue(ownership.malformed)
+        self.assertFalse(ownership.owned)
+        self.assertIn("no Docker daemon binding", ownership.reason)
+
     def test_registry_symlink_write_refused(self):
         target = self.state / "real.json"
         target.write_text("{}")
@@ -703,6 +907,62 @@ class DockerOwnershipTests(BaseCase):
         self.assertTrue(result["verified"])
         self.assertTrue(result["endpoint"].startswith("unix://"))
 
+    def test_unverified_peer_falls_back_to_metadata_only(self):
+        cfg = self.write_config()
+        with mock.patch(
+            "t3maintenance.docker.verify_local_daemon",
+            return_value=(False, "socket is a forwarded proxy"),
+        ):
+            session = DockerSession(cfg, self.runner)
+            result = session.verify()
+        self.assertTrue(result["readable"])
+        self.assertFalse(result["verified"])
+        self.assertTrue(result["metadata_only"])
+        self.assertIn("metadata-only", result["errors"][0])
+        with self.assertRaises(MaintenanceError):
+            session.mutation_env()
+
+    def test_daemon_identity_drift_refuses_mutation(self):
+        session = self.session()
+        self.runner.daemon_id = "swapped-daemon"
+        with self.assertRaises(MaintenanceError):
+            session.assert_daemon_identity()
+        self.runner.daemon_id = "test-daemon-id"
+        self.assertIsInstance(session.assert_daemon_identity(), dict)
+
+    def test_socket_owner_resolution_finds_listening_process(self):
+        import socket as socket_module
+
+        from t3maintenance.docker import _socket_owner_pids
+
+        path = self.tmp / "owner.sock"
+        server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        try:
+            server.bind(str(path))
+            server.listen(1)
+            self.assertIn(os.getpid(), _socket_owner_pids(str(path)))
+        finally:
+            server.close()
+
+    def test_buildx_builder_must_be_local_docker_driver(self):
+        from t3maintenance.docker import verify_buildx_builder
+
+        session = self.session()
+        ok, reason, details = verify_buildx_builder(session)
+        self.assertTrue(ok, reason)
+        self.assertEqual(details["driver"], "docker")
+
+        self.runner.buildx_driver = "remote"
+        ok, reason, _details = verify_buildx_builder(session)
+        self.assertFalse(ok)
+        self.assertIn("not the local docker driver", reason)
+
+        self.runner.buildx_driver = "docker"
+        self.runner.buildx_endpoint = f"unix://{self.tmp / 'other.sock'}"
+        ok, reason, _details = verify_buildx_builder(session)
+        self.assertFalse(ok)
+        self.assertIn("not the verified daemon", reason)
+
     def test_unowned_and_malformed_resources_are_never_owned(self):
         cfg = self.write_config()
         registry = self.registry()
@@ -724,10 +984,16 @@ class DockerOwnershipTests(BaseCase):
             role="test",
             owner="t3code",
             adopted_at=iso(),
+            daemon_id="test-daemon-id",
         )
         registry = self.registry([record])
         ownership = resolve_ownership(
-            "container", "c" * 64, owned_labels(), cfg, registry
+            "container",
+            "c" * 64,
+            owned_labels(),
+            cfg,
+            registry,
+            "test-daemon-id",
         )
         self.assertTrue(ownership.conflict)
         self.assertFalse(ownership.owned)
@@ -826,6 +1092,7 @@ class DockerOwnershipTests(BaseCase):
             owner="t3code",
             adopted_at=iso(),
             disposable=True,
+            daemon_id="test-daemon-id",
         )
         session = self.session(cfg)
         inv = __import__("t3maintenance.docker", fromlist=["inventory"]).inventory(
@@ -1373,6 +1640,128 @@ class CleanupTests(BaseCase):
         self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(report_file.parent.glob("*.tmp")))
 
+    def test_metadata_only_allows_cache_but_blocks_owned_docker(self):
+        cfg = self.write_config(
+            lifecycle_dry_run=False,
+            automatic_cleanup=True,
+            automatic_stages={"owned-containers": True, "uv-cache": True},
+        )
+        self.base_container()
+        with mock.patch(
+            "t3maintenance.docker.verify_local_daemon",
+            return_value=(False, "socket peer is unverifiable"),
+        ):
+            session = DockerSession(cfg, self.runner)
+            session.verify()
+        self.assertFalse(session.verified)
+        self.assertTrue(session.readable)
+        ctx = engine.Context(
+            cfg=cfg,
+            runner=self.runner,
+            session=session,
+            registry=Registry.load(),
+            snapshot=self.snapshot(),
+            registry_loader=lambda: Registry.load(self.state / "ownership.json"),
+            snapshot_loader=lambda: self.snapshot(),
+        )
+        report = engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertTrue(
+            any(
+                action["stage"] == "owned-containers" and action["status"] == "skipped"
+                for action in report["skipped"]
+            )
+        )
+        self.assertTrue(
+            any("metadata-only" in warning for warning in report["warnings"])
+        )
+
+    def test_daemon_identity_drift_blocks_remaining_docker_but_not_uv(self):
+        cfg = self.write_config(
+            lifecycle_dry_run=False,
+            automatic_cleanup=True,
+            automatic_stages={
+                "owned-containers": True,
+                "owned-networks": True,
+                "owned-images": True,
+                "uv-cache": True,
+            },
+        )
+        self.base_container()
+        self.runner.add_network(
+            "n" * 64, "old-net", labels=owned_labels(kind="network")
+        )
+        self.runner.add_image("sha256:" + "a" * 64, labels=owned_labels(kind="image"))
+        ctx = self.ctx(cfg)
+        self.runner.daemon_id = "swapped-daemon"
+        report = engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        for call in self.runner.calls:
+            self.assertNotEqual(call[:2], ["docker", "rm"])
+            self.assertNotEqual(call[:3], ["docker", "network", "rm"])
+            self.assertNotEqual(call[:3], ["docker", "image", "rm"])
+            self.assertNotEqual(call[:3], ["docker", "buildx", "prune"])
+        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertTrue(report["failed"])
+        self.assertTrue(
+            any(
+                "Docker revalidation failed during this sweep" in warning
+                for warning in report["warnings"]
+            )
+        )
+        self.assertTrue(
+            any("Docker revalidation failed" in item for item in report["failures"])
+        )
+
+    def test_fresh_snapshot_reactivation_blocks_planned_deletion(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.base_container()
+        ctx = self.ctx(cfg)
+        ctx.snapshot_loader = lambda: self.snapshot(active=True)
+        report = engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_trigger_pressure_and_recovery_target_are_reported_separately(self):
+        cfg = self.write_config()
+        self.runner.set_disk(55, 8 * 1024 * 1024)
+        ctx = self.ctx(cfg)
+        report = engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(55, 8 * 1024 * 1024)),
+        )
+        self.assertEqual(report["result"], "skipped")
+        self.assertFalse(report["trigger_pressure"]["active"])
+        self.assertTrue(report["recovery_target"]["reached"])
+        self.assertIn("reasons", report["trigger_pressure"])
+        self.assertIn("percent_failures", report["recovery_target"])
+        self.assertEqual(report["recovery_target"]["percent_failures"], [])
+
     def test_never_uses_forbidden_docker_commands(self):
         cfg = self.write_config(lifecycle_dry_run=False)
         self.base_container()
@@ -1740,6 +2129,255 @@ class AdoptionTests(BaseCase):
             )
 
 
+class ReleaseTests(BaseCase):
+    def completed_snapshot(self, task="task-done", *, status="completed", hours=48):
+        now = utcnow()
+        thread = ThreadState(
+            id=task,
+            updated_at=now - timedelta(hours=hours),
+            archived=True,
+            latest_run_status=status,
+        )
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            threads={task: thread},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        return snapshot
+
+    def adopted(self, task="task-done"):
+        record = OwnershipRecord(
+            kind="container",
+            id="c" * 64,
+            name="release-me",
+            task_id=task,
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+        )
+        return self.registry([record])
+
+    def test_release_requires_completed_non_live_task(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.adopted()
+        with self.assertRaises(MaintenanceError):
+            release(
+                "container",
+                "release-me",
+                "task-done",
+                "cleanup",
+                cfg,
+                registry,
+                session,
+                self.completed_snapshot(status="running"),
+                apply=False,
+            )
+        with self.assertRaises(MaintenanceError):
+            release(
+                "container",
+                "release-me",
+                "task-done",
+                "cleanup",
+                cfg,
+                registry,
+                session,
+                self.completed_snapshot(hours=1),
+                apply=True,
+            )
+        self.assertTrue(Registry.load(registry.path).get("container", "c" * 64))
+
+    def test_release_refuses_unadopted_and_prefix_references(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        with self.assertRaises(MaintenanceError):
+            release(
+                "container",
+                "release-me",
+                "task-done",
+                "cleanup",
+                cfg,
+                self.registry(),
+                session,
+                self.completed_snapshot(),
+                apply=False,
+            )
+        with self.assertRaises(MaintenanceError):
+            release(
+                "container",
+                "c" * 12,
+                "task-done",
+                "cleanup",
+                cfg,
+                self.adopted(),
+                session,
+                self.completed_snapshot(),
+                apply=False,
+            )
+
+    def test_release_is_audited_revocable_and_never_deletes(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.adopted()
+        result = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+            actor="operator@example",
+        )
+        self.assertEqual(result["result"], "released")
+        self.assertTrue(result["applied"])
+        self.assertIn("not removed", result["deletion"])
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        loaded = Registry.load(registry.path)
+        self.assertFalse(loaded.load_failed)
+        self.assertIsNone(loaded.get("container", "c" * 64))
+        entry = loaded.releases[result["release_id"]]
+        self.assertTrue(entry.active)
+        self.assertEqual(entry.released_by, "operator@example")
+        self.assertEqual(entry.reason, "task finished; history kept")
+        self.assertEqual(entry.previous["task_id"], "task-done")
+
+        again = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            loaded,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        self.assertEqual(again["result"], "already-released")
+
+        revoked = revoke(result["release_id"], loaded, apply=True, actor="auditor")
+        self.assertTrue(revoked["applied"])
+        restored = Registry.load(registry.path)
+        record = restored.get("container", "c" * 64)
+        self.assertIsNotNone(record)
+        self.assertEqual(record.task_id, "task-done")
+        self.assertFalse(restored.releases[result["release_id"]].active)
+        self.assertEqual(restored.releases[result["release_id"]].revoked_by, "auditor")
+        with self.assertRaises(MaintenanceError):
+            revoke(result["release_id"], restored, apply=True)
+
+    def test_release_repairs_legacy_record_without_daemon_binding(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        record = OwnershipRecord(
+            kind="container",
+            id="c" * 64,
+            name="release-me",
+            task_id="task-done",
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+        )
+        registry = self.registry([record])
+        session = self.session(cfg)
+        result = release(
+            "container",
+            "release-me",
+            "task-done",
+            "legacy record repair",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        self.assertTrue(result["applied"])
+        self.assertEqual(
+            Registry.load(registry.path)
+            .releases[result["release_id"]]
+            .previous["daemon_id"],
+            None,
+        )
+
+    def test_archived_thread_without_deletion_is_not_deletion_authorization(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        ctx = self.ctx(cfg, snapshot=self.completed_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_classification_explains_active_threads(self):
+        now = utcnow()
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            recent_protection_hours=24,
+        )
+        snapshot.threads = {
+            "running": ThreadState(id="running", latest_run_status="running"),
+            "deleted": ThreadState(
+                id="deleted",
+                updated_at=now - timedelta(days=3),
+                deleted_at=now - timedelta(days=3),
+            ),
+            "archived": ThreadState(
+                id="archived",
+                updated_at=now - timedelta(days=3),
+                archived=True,
+            ),
+            "recent": ThreadState(
+                id="recent",
+                updated_at=now - timedelta(hours=1),
+            ),
+            "resumable": ThreadState(
+                id="resumable",
+                updated_at=now - timedelta(days=5),
+            ),
+        }
+        for thread in snapshot.threads.values():
+            if snapshot.is_active(thread):
+                snapshot.active_thread_ids.add(thread.id)
+        counts = snapshot.classification()
+        self.assertEqual(counts["total"], 5)
+        self.assertEqual(counts["active"], 3)
+        self.assertEqual(counts["running"], 1)
+        self.assertEqual(counts["deleted"], 1)
+        self.assertEqual(counts["archived"], 1)
+        self.assertEqual(counts["recently_updated"], 1)
+        self.assertEqual(counts["resumable"], 1)
+
+
 class InstallationTests(BaseCase):
     def source(self):
         source = self.tmp / "checkout"
@@ -1766,7 +2404,8 @@ class InstallationTests(BaseCase):
                 "T3_MAINT_BIN": str(self.bin),
                 "T3_MAINT_SYSTEMD_DIR": str(self.systemd),
                 "T3_MAINT_STATE": str(self.state),
-                "T3_MAINT_SYSTEMCTL": "true",
+                "T3_MAINT_SYSTEMCTL": str(self.systemctl),
+                "T3_FAKE_SYSTEMCTL_STATE": str(self.systemctl_state),
                 "T3_MAINT_ALLOW_NONROOT": "1",
                 "T3_MAINT_PYTHON": sys.executable,
                 "T3_MAINT_PROJECT_ROOT": str(self.project),
@@ -1806,6 +2445,65 @@ class InstallationTests(BaseCase):
         self.assertFalse((self.systemd / "t3-maintenance.timer").exists())
         self.assertTrue(self.project.exists())
         self.assertTrue(self.scratch.exists())
+
+    def test_failed_activation_restores_prior_files_and_service_state(self):
+        import installer
+
+        source = self.source()
+        self.assertEqual(self.run_script(source, "install.sh").returncode, 0)
+        (self.base / "t3-maintenance.py").write_text("# prior package\n")
+        cfg = json.loads((self.base / "config.json").read_text())
+        cfg["target_threshold"] = 55
+        (self.base / "config.json").write_text(json.dumps(cfg))
+        (self.systemctl_state / "timer.active").write_text("1")
+        (self.systemctl_state / "timer.enabled").write_text("1")
+
+        with mock.patch.object(
+            installer, "_start_units", side_effect=MaintenanceError("no activation")
+        ):
+            with self.assertRaises(MaintenanceError):
+                installer.install()
+
+        self.assertIn("# prior package", (self.base / "t3-maintenance.py").read_text())
+        self.assertEqual(
+            json.loads((self.base / "config.json").read_text())["target_threshold"], 55
+        )
+        self.assertTrue((self.systemctl_state / "timer.active").exists())
+        self.assertTrue((self.systemctl_state / "timer.enabled").exists())
+        self.assertTrue((self.base / "backups").is_dir())
+
+    def test_failed_health_check_restores_prior_installation(self):
+        import installer
+
+        source = self.source()
+        self.assertEqual(self.run_script(source, "install.sh").returncode, 0)
+        (self.base / "README.md").write_text("operator readme\n")
+
+        with mock.patch.object(
+            installer, "_health_check", side_effect=MaintenanceError("unhealthy")
+        ):
+            with self.assertRaises(MaintenanceError):
+                installer.install()
+
+        self.assertEqual((self.base / "README.md").read_text(), "operator readme\n")
+        self.assertTrue((self.base / "installer.py").exists())
+
+    def test_failed_fresh_install_removes_partial_artifacts(self):
+        import installer
+
+        shutil.rmtree(self.base)
+        self.assertFalse(self.base.exists())
+
+        with mock.patch.object(
+            installer, "_health_check", side_effect=MaintenanceError("unhealthy")
+        ):
+            with self.assertRaises(MaintenanceError):
+                installer.install()
+
+        self.assertFalse(self.base.exists())
+        self.assertFalse((self.bin / "t3-maintenance").exists())
+        self.assertFalse((self.systemd / "t3-maintenance.timer").exists())
+        self.assertFalse((self.systemd / "t3-maintenance.service").exists())
 
     def test_upgrade_migrates_v1_config_and_preserves_live_config(self):
         source = self.source()
@@ -1968,6 +2666,18 @@ class CliTests(BaseCase):
         result = self.run_cli("resources")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("registry", json.loads(result.stdout))
+
+    def test_registry_reading_commands_hold_the_lock(self):
+        cfg = self.write_config()
+        (self.base / "config.json").write_text(json.dumps(cfg))
+        handle = reporting.acquire_lock()
+        try:
+            for command in ("status", "audit", "resources", "monitor"):
+                result = self.run_cli(command)
+                self.assertEqual(result.returncode, 2, command)
+                self.assertIn("holds the lock", result.stderr, command)
+        finally:
+            reporting.close_lock(handle)
 
 
 class PrivacyTests(unittest.TestCase):

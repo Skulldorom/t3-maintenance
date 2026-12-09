@@ -15,16 +15,16 @@ Everything else is inventory.
 | `t3maintenance/util.py` | JSON, timestamps, atomic writes, subprocess runner. |
 | `t3maintenance/config.py` | Schema validation, conservative defaults, v1 migration. |
 | `t3maintenance/storage.py` | `df` measurement, pressure, target and reclaimed-space calculations. |
-| `t3maintenance/registry.py` | Atomic ownership registry keyed by `kind:immutable-id`. |
-| `t3maintenance/t3state.py` | Read-only T3 SQLite snapshot and task-retirement decision. |
-| `t3maintenance/docker.py` | Endpoint verification, Docker inventory, ownership decisions, exact-ID mutations. |
+| `t3maintenance/registry.py` | Atomic ownership registry, daemon binding, release ledger and strict IDs. |
+| `t3maintenance/t3state.py` | Read-only T3 SQLite snapshot, retirement/completion proofs and thread classification. |
+| `t3maintenance/docker.py` | Endpoint and daemon-peer verification, inventory, ownership decisions, exact-ID mutations and builder checks. |
 | `t3maintenance/caches.py` | Cache, Playwright and global-package reporting. |
 | `t3maintenance/worktrees.py` | Worktree, scratch and build-output reporting. |
-| `t3maintenance/adoption.py` | Explicit adoption of pre-existing resources. |
+| `t3maintenance/adoption.py` | Explicit adoption, audited release and revocation. |
 | `t3maintenance/reporting.py` | Private state, atomic reports, lock and alert cooldown. |
-| `t3maintenance/engine.py` | Status, audit, planning, execution and monitoring. |
+| `t3maintenance/engine.py` | Status, audit, planning, revalidation, execution and monitoring. |
 | `t3maintenance/cli.py` | Command-line surface. |
-| `installer.py` | Install, upgrade, rollback and uninstall. |
+| `installer.py` | Transactional install, upgrade, rollback and uninstall. |
 
 `t3-maintenance.py` is a thin executable wrapper that adds the checkout or
 installation directory to `sys.path` and calls the CLI. The systemd units call
@@ -39,6 +39,8 @@ T3 state (read-only) ──> snapshot ─┤        │
 ownership.json ──> registry ───────┤        ├──> plan actions
 Docker (local socket) ──> inventory┘        │
                                             ├──> re-measure pressure
+                                            ├──> re-read daemon identity
+                                            ├──> re-read registry + T3 state
                                             ├──> re-inspect each resource
                                             ├──> exact-ID removal
                                             └──> measure, persist report
@@ -46,7 +48,9 @@ Docker (local socket) ──> inventory┘        │
 
 Planning is separated from execution. A complete plan is built before any
 mutation, which makes `--dry-run` a true simulation and gives the persisted
-report a stable record of what was considered, protected and skipped.
+report a stable record of what was considered, protected and skipped. One
+daemon/state revalidation failure during execution blocks every remaining Docker
+and BuildKit action for that sweep.
 
 ## Ownership resolution
 
@@ -63,8 +67,16 @@ For each Docker resource:
    - neither: unowned, protected, never selected.
 
 A registry record stores the immutable ID, the live name (for operators), the
-owning task, the role, the owner, adoption time and the disposable flag. Saving
-is atomic, mode `0600`, and refuses to overwrite a registry that failed to load.
+owning task, the role, the owner, adoption time, the disposable flag and the
+verified Docker `daemon_id`. Saving is atomic, mode `0600`, and refuses to
+overwrite a registry that failed to load. IDs are validated strictly by kind;
+short prefixes and tag-based image references are rejected. A record adopted
+from a different daemon is a conflict, not ownership.
+
+Release and revocation live in a separate `releases` map. A release removes the
+ownership record, preserves the prior record in the ledger and never deletes the
+Docker resource. Revocation restores the prior record. All registry
+read-modify-write operations run under the maintenance lock.
 
 ## T3 state snapshot
 
@@ -81,7 +93,13 @@ A task is retired when:
 - an explicit deletion timestamp exists and is older than the grace period.
 
 Archived-but-not-deleted threads are not retired because they can be restored.
-Unknown task IDs are never retired.
+Unknown task IDs are never retired. The snapshot also exposes a classification
+breakdown (running, deleted, archived, recently updated, resumable) so an active
+count can be explained rather than treated as a deletion list.
+
+`release` uses a separate completion proof: the task has a terminal latest run,
+no live activity and has been settled beyond the grace period. That proof allows
+ownership release only; deletion still requires the retirement proof above.
 
 ## State directory
 

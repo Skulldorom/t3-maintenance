@@ -36,6 +36,21 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
 - **Honest reporting.** Reclaimed space is an available-space delta, not a sum
   of estimated resource sizes. Incomplete measurements never produce a
   "recovered" result.
+- **Verified daemon locality.** Linux peer credentials plus the listening
+  socket's owning process, executable and mount/root namespace must prove the
+  native local `dockerd`. Proxied, forwarded, rootless or unverifiable daemons
+  fall back to metadata-only reads and cannot mutate Docker resources.
+- **State refreshed before every Docker mutation.** The daemon identity,
+  ownership registry and T3 snapshot are re-read immediately before each
+  destructive action. One revalidation failure blocks every remaining Docker
+  and BuildKit action for that sweep; independent cache stages may continue.
+- **Auditable, revocable release.** A completed task can be explicitly released
+  from a specific adopted resource without deleting the resource or T3
+  history. Releases are recorded and can be revoked.
+- **Transactional installation.** Shutdown is verified, activation and a health
+  check must pass, and the prior files and service state are restored on any
+  failure. The installed `rollback.sh` and backups make recovery independent of
+  the checkout used for installation.
 
 ## Requirements
 
@@ -63,8 +78,11 @@ The installer:
 1. validates the destination and the installed configuration;
 2. backs up the current installation, state and systemd units under
    `/opt/t3-maintenance/backups/`;
-3. stops the timer, installs the package and rewrites the units;
-4. starts and enables the timer again.
+3. stops the timer and service and verifies both are inactive;
+4. installs the package and rewrites the units;
+5. starts and enables the timer, then runs an installed-entrypoint health check;
+6. on any failure, restores the prior files and the recorded timer/service state,
+   and reports where the backup was preserved.
 
 It is idempotent. An existing `config.json`, ownership registry and report
 history are preserved.
@@ -91,7 +109,15 @@ sudo ./rollback.sh --backup <id>   # a specific backup directory name
 ```
 
 A rollback restores the previous package, configuration, state, units and
-launcher from `backups/<id>/`.
+launcher from `backups/<id>/`, restores the timer/service state recorded in the
+backup manifest, and health-checks the restored entrypoint. `rollback.sh` and
+`installer.py` are installed under `/opt/t3-maintenance`, so rollback does not
+depend on the checkout that performed the installation. Keep the backup
+directory if the original checkout disappears.
+
+Installation is transactional. If activation or the health check fails, the
+installer restores the prior files and service state automatically and leaves
+the backup in place for a manual retry.
 
 ### Uninstall
 
@@ -182,8 +208,18 @@ sudo t3-maintenance monitor                # timer entry point; quiet when healt
 t3-maintenance version                     # package version
 ```
 
-`status`, `audit`, `resources`, `cleanup` and `adopt` print JSON. Reports are
-written atomically with mode `0600` under
+Ownership release is explicit and never deletes the resource:
+
+```sh
+t3-maintenance release --kind container --name old-test-container \
+  --task-id <completed-task-id> --reason "task completed; keep history" --dry-run
+t3-maintenance release --kind container --id <full-immutable-id> \
+  --task-id <completed-task-id> --reason "task completed; keep history" --apply
+t3-maintenance release --revoke <release-id> --by operator --apply
+```
+
+`status`, `audit`, `resources`, `cleanup`, `adopt` and `release` print JSON.
+Reports are written atomically with mode `0600` under
 `/opt/t3-maintenance/state/reports/`.
 
 Exit codes:
@@ -202,7 +238,9 @@ A Docker resource is eligible only if **all** of these are true:
 4. the role is not a protected data role;
 5. the owning task exists in T3 state and is deleted past the grace period;
 6. retention, attachment, running-state and reference checks pass;
-7. a just-in-time recheck immediately before the operation still passes.
+7. a just-in-time recheck immediately before the operation still passes;
+8. the registry record, when present, is bound to the same verified Docker
+   daemon and its immutable ID still exists.
 
 Containers must be stopped for the configured retention period. Running
 containers are never stopped or removed. Networks with attached containers and
@@ -223,7 +261,27 @@ t3-maintenance adopt --kind container --id <full-immutable-id> \
 ```
 
 Conflicting labels, conflicting registry records, short IDs, tag-based image IDs
-and active tasks are refused.
+and active tasks are refused. Registry records are bound to the verified Docker
+daemon (`daemon_id`); a record adopted from another daemon is a conflict, a
+record without a daemon binding is untrusted for cleanup, and a registry entry
+whose live resource disappeared is reported as stale and left untouched. An
+unbound legacy record can be repaired by releasing it (release never deletes)
+and adopting the resource again on the verified daemon.
+
+### Releasing a completed task
+
+`release` is separate from adoption and deletion. It requires an explicitly
+adopted registry resource, an exact name or full immutable ID, the same task ID,
+a non-empty reason and a verified terminal, non-live T3 task. Releasing:
+
+- removes only the ownership registry record, so the resource becomes unowned
+  and report-only;
+- never deletes the Docker resource and never deletes T3 history;
+- writes an auditable ledger entry with the prior record, actor and reason;
+- is idempotent and can be revoked to restore the prior ownership record.
+
+Archived, old or inactive threads alone are not deletion authorization. Cleanup
+still requires a verified deletion time plus the retirement grace period.
 
 ## T3 Code integration
 
@@ -235,6 +293,11 @@ Conversation content, titles and credentials are never selected or reported.
 If the database is missing, incomplete, malformed or unreadable, ownership
 checks fail closed and owned-resource deletion is blocked. Report-only
 inventory continues.
+
+Status and audit summaries explain the active-thread count by category:
+running live activity, deleted, archived, recently updated and resumable. Only a
+thread with a verified deletion timestamp past the retirement grace period
+authorizes cleanup; the other categories remain protected.
 
 The state database location defaults to
 `/opt/t3code/userdata/statev2.sqlite` and can be overridden with
@@ -257,19 +320,38 @@ The following are measured and reported but never removed automatically:
 
 - Docker is contacted only through a verified local Unix socket. `DOCKER_HOST`
   and `DOCKER_CONTEXT` ambiguity, non-local endpoints, unlisted sockets and
-  failed `docker info` block Docker operations. Every mutation pins
-  `DOCKER_HOST` to the endpoint that was verified for that run.
+  failed `docker info` block Docker operations. Every Docker call is pinned to
+  the endpoint verified for that run.
+- Locality is proven on Linux with `SO_PEERCRED` plus resolution of the
+  listening socket's owning process. The process must be a root-owned,
+  non-group/other-writable native `dockerd` in the same mount and root
+  namespaces. This also handles systemd socket activation. Anything else runs
+  metadata-only: reads and reports continue, but no Docker or BuildKit mutation
+  is allowed.
 - All Docker reads parse structured JSON; malformed output fails closed.
+  Immutable IDs are validated strictly: 64-hex container/network IDs,
+  `sha256:` image IDs and exact volume names. Short prefixes and arbitrary
+  strings are rejected in the registry and on the command line.
 - Mutations use exact immutable IDs, never pass `--force` to `rm`, and never use
   `--all`, `prune -a` or a remote endpoint. The only `--force` is BuildKit's
   non-interactive confirmation on the opt-in host-wide cache stage.
-- Every planned action is re-inspected immediately before it runs. A resource
-  that started, gained an attachment, gained a container reference or changed
-  ownership is protected.
-- Disk pressure and the recovery target are re-measured before each operation.
-  A failed or incomplete measurement stops the run.
-- A single maintenance lock prevents concurrent cleanup. A corrupted ownership
-  registry or unavailable T3 state blocks ownership-sensitive deletion.
+- Immediately before each destructive Docker action, the daemon identity,
+  ownership registry and T3 snapshot are re-read. The action's resource is then
+  re-inspected. A failed revalidation or resource recheck blocks every remaining
+  Docker and BuildKit action for that sweep. Independent stages such as
+  `uv-cache` may still run.
+- Host-wide BuildKit pruning additionally requires a verified local Docker
+  driver builder whose endpoint is the verified daemon, a healthy registry and
+  T3 snapshot, a successful fresh inventory and
+  `allow_host_buildkit_prune=true`. Any missing safeguard disables the stage.
+- Registry reads and every read-modify-write (adopt, release, revoke) happen
+  while holding the single maintenance `flock`. Commands that read the registry
+  also hold the lock, so a concurrent adoption or release cannot be missed.
+- Disk pressure that triggers cleanup and the recovery target are evaluated
+  separately and re-measured before each operation. A failed or incomplete
+  measurement stops the run.
+- A corrupted ownership registry or unavailable T3 state blocks
+  ownership-sensitive deletion.
 - Any command failure is reported separately from "not enough space was
   recovered". The tool never claims success it cannot measure.
 
@@ -277,12 +359,22 @@ The following are measured and reported but never removed automatically:
 
 - T3 Code task retirement is inferred from the installed SQLite schema. A
   future schema change causes a closed failure, not silent deletion.
+- Peer verification is Linux-specific. Rootless, user-namespaced, containerized
+  or proxied Docker daemons may be readable but remain metadata-only until their
+  locality can be proven. Systemd socket activation is supported.
+- A registry `daemon_id` protects against reusing records after the socket points
+  at another daemon. Moving `state/ownership.json` between hosts deliberately
+  produces conflicts and requires explicit repair.
+- There is an unavoidable tiny window between the final recheck and a Docker
+  mutation. The daemon's own refusal rules are the last guard; failures are
+  reported, never retried with force.
 - BuildKit pruning is host-wide and therefore disabled by default.
 - Volume sizes are not measured; mount-point probing is intentionally disabled.
 - Caches owned by other users, hidden registries and non-Docker runtimes are out
   of scope.
 - The `df` available-space delta can include unrelated concurrent activity.
-- This project does not replace upstream lifecycle management.
+- This project does not replace upstream lifecycle management. It is not a
+  stable release.
 
 ## Troubleshooting
 
@@ -290,6 +382,8 @@ The following are measured and reported but never removed automatically:
 | --- | --- |
 | `Docker endpoint ... is not in the configured local allowlist` | Add the local socket to `docker.allowed_endpoints`. |
 | `ownership registry is unavailable or corrupt` | Restore `state/ownership.json` from a backup before cleanup. |
+| `registry record was adopted from a different Docker daemon` | Do not reuse another daemon's registry; repair or re-adopt explicitly. |
+| `Docker daemon locality is unverified` | The socket is proxied, rootless, containerized or in another namespace. Reads continue; mutations are metadata-only. |
 | `T3 state unavailable; ownership-sensitive deletion is blocked` | Check the state database path and schema. |
 | `lifecycle_dry_run blocks this destructive stage` | Intended default. Validate with dry runs first. |
 | `disk measurements are incomplete` | Fix the failing `df` path before cleanup. |
@@ -305,12 +399,13 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q t3maintenance installer.py t3-maintenance.py tests
 ruff check .
 ruff format --check .
-sh -n install.sh uninstall.sh rollback.sh
+shellcheck install.sh uninstall.sh rollback.sh
 python3 scripts/scan_secrets.py
 ```
 
-Tests use temporary directories, fake Docker/git/cache commands and isolated
-SQLite fixtures. They never contact the live Docker daemon destructively.
+CI runs the suite on Python 3.9 through 3.13. Tests use temporary directories,
+fake Docker/git/cache commands and isolated SQLite fixtures. They never contact
+the live Docker daemon destructively.
 
 See [`docs/architecture.md`](docs/architecture.md),
 [`docs/safety.md`](docs/safety.md) and [`docs/operations.md`](docs/operations.md)

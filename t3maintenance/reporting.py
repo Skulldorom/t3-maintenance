@@ -10,6 +10,7 @@ from pathlib import Path
 from . import config
 from .util import (
     MaintenanceError,
+    assert_no_symlink_ancestors,
     atomic_write_json,
     ensure_private_dir,
     iso,
@@ -47,6 +48,7 @@ def ensure_state_ready() -> None:
 
 def acquire_lock(path: Path | None = None, timeout: bool = False):
     target = Path(path) if path else config.lock_path()
+    assert_no_symlink_ancestors(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
         raise MaintenanceError(f"refusing symlinked lock file: {target}")

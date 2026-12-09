@@ -62,6 +62,9 @@ The v1 baseline is available for inspection as tag `v0.1.0`
 installer if you intend to upgrade; run the v2 installer from the v2 checkout.
 
 The installer backs up the live installation first, then migrates the v1 config.
+Shutdown is verified, activation and a health check must pass, and any failure
+restores the prior files and timer/service state automatically. The backup path
+is reported if manual recovery is needed.
 Expected migration notes:
 
 - `docker-images` becomes `owned-images`;
@@ -86,7 +89,33 @@ ls /opt/t3-maintenance/backups
 sudo ./rollback.sh --backup 20261209T090000Z-preinstall
 ```
 
-Backups are pruned to the five most recent entries.
+Backups are pruned to the five most recent entries. `rollback.sh`,
+`installer.py` and the backup directories live under `/opt/t3-maintenance`, so
+permanent rollback does not depend on the checkout that performed the install.
+
+## Release a completed task's resource
+
+Use this when a task is finished and its thread history should be preserved, but
+the adopted resource no longer needs ownership:
+
+```sh
+sudo t3-maintenance release --kind container --name <exact-name> \
+  --task-id <completed-task-id> --reason "task completed; keep history" --dry-run
+sudo t3-maintenance release --kind container --id <full-immutable-id> \
+  --task-id <completed-task-id> --reason "task completed; keep history" --apply
+```
+
+Release requires an adopted registry record, an exact resource identity, a
+terminal non-live task and a non-empty reason. It removes ownership only; it
+never deletes the Docker resource or T3 history. Inspect the ledger with
+`t3-maintenance resources`. Revoke a mistake:
+
+```sh
+sudo t3-maintenance release --revoke <release-id> --by operator --apply
+```
+
+Release does not authorize deletion. Cleanup still requires a verified deletion
+timestamp and the retirement grace period.
 
 ## Uninstall
 
@@ -127,9 +156,12 @@ Useful fields:
 | --- | --- |
 | `result` | `ok`, `partial`, `blocked`, `skipped`, `disabled` or `dry-run`. |
 | `command_result` | Whether issued commands succeeded. |
+| `trigger_pressure` | Why cleanup was triggered (cleanup threshold or minimum free space). |
+| `recovery_target` | Whether the target threshold and minimum free space are satisfied. |
 | `recovery_result` | `target-met`, `insufficient`, `measurement-error` or `not-attempted`. |
 | `reclaimed_kib` | Positive available-space delta on shared filesystems. |
 | `ownership_decisions` | Why each owned resource was or was not eligible. |
+| `failed` | Revalidation, recheck or command failures; Docker sweep blocking is called out. |
 
 ## Common failures
 
@@ -139,10 +171,12 @@ Check, in order:
 
 1. the resource has valid labels or an `adopt` record;
 2. the record's task exists in T3 state;
-3. the task is deleted and past `retired_task_grace_hours`;
+3. the task is deleted and past `retired_task_grace_hours`; archived or merely
+   inactive threads are not enough;
 4. the resource is disposable;
 5. its retention period has elapsed;
-6. no container references an image or attaches to a network.
+6. no container references an image or attaches to a network;
+7. the registry record is bound to the currently verified daemon.
 
 Run `t3-maintenance resources` and `t3-maintenance audit` for the exact reason.
 
@@ -156,6 +190,21 @@ docker info --format '{{.DockerRootDir}}'
 
 Ensure the socket path is listed in `docker.allowed_endpoints`. Do not set both
 `DOCKER_HOST` and `DOCKER_CONTEXT`.
+
+### Docker runs metadata-only
+
+`Docker daemon locality is unverified` means the socket is readable but the peer
+could not be proven to be the native local `dockerd`. Reads and reports still
+work; Docker mutations are refused. Common causes:
+
+- a TCP/SSH proxy or forwarded socket in front of the daemon;
+- a rootless or user-namespaced daemon outside the service's mount namespace;
+- a containerized daemon whose root filesystem is not the host root;
+- a replaced `dockerd` binary that no longer matches `/proc/<pid>/exe` (restart
+  the daemon after a package upgrade).
+
+Systemd socket activation is supported: verification resolves the listening
+socket inode to the process that holds it.
 
 ### Registry corrupt
 

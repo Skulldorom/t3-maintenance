@@ -24,6 +24,7 @@ from t3maintenance import (  # noqa: E402
 )
 from t3maintenance.util import (  # noqa: E402
     MaintenanceError,
+    assert_no_symlink_ancestors,
     atomic_write_json,
     atomic_write_text,
     ensure_private_dir,
@@ -115,8 +116,8 @@ def _safe_rmtree(path: Path) -> None:
 
 
 def validate_destination(base: Path) -> Path:
-    if base.is_symlink():
-        raise MaintenanceError(f"refusing symlinked installation base: {base}")
+    base = Path(base)
+    assert_no_symlink_ancestors(base)
     resolved = base.resolve()
     protected = {
         Path("/"),
@@ -157,18 +158,78 @@ def _run_systemctl(*args, check=False):
     return proc
 
 
+def _unit_state(name: str) -> tuple[bool, bool]:
+    active_proc = _run_systemctl("is-active", name)
+    enabled_proc = _run_systemctl("is-enabled", name)
+    active = bool(active_proc and active_proc.stdout.strip() == "active")
+    enabled = bool(enabled_proc and enabled_proc.stdout.strip() == "enabled")
+    return active, enabled
+
+
 def _stop_units() -> None:
     _run_systemctl("stop", "t3-maintenance.timer")
     _run_systemctl("stop", "t3-maintenance.service")
+    timer_active, _ = _unit_state("t3-maintenance.timer")
+    service_active, _ = _unit_state("t3-maintenance.service")
+    if timer_active or service_active:
+        raise MaintenanceError(
+            "could not verify that the maintenance timer and service stopped"
+        )
 
 
 def _start_units() -> None:
     _run_systemctl("daemon-reload", check=True)
     _run_systemctl("enable", "--now", "t3-maintenance.timer", check=True)
+    timer_active, timer_enabled = _unit_state("t3-maintenance.timer")
+    if not timer_active or not timer_enabled:
+        raise MaintenanceError(
+            "maintenance timer did not become active and enabled after install"
+        )
+
+
+def _restore_service_state(active: bool, enabled: bool) -> None:
+    """Best-effort restore of the pre-install unit activation state."""
+    _run_systemctl("stop", "t3-maintenance.timer")
+    _run_systemctl("stop", "t3-maintenance.service")
+    _run_systemctl("daemon-reload")
+    if enabled:
+        _run_systemctl("enable", "t3-maintenance.timer", check=True)
+    else:
+        _run_systemctl("disable", "t3-maintenance.timer", check=True)
+    if active:
+        _run_systemctl("start", "t3-maintenance.timer", check=True)
+    now_active, now_enabled = _unit_state("t3-maintenance.timer")
+    if now_active != active or now_enabled != enabled:
+        raise MaintenanceError(
+            "could not restore the previous maintenance timer state "
+            f"(wanted active={active} enabled={enabled}, "
+            f"got active={now_active} enabled={now_enabled})"
+        )
+
+
+def _health_check(base: Path, bin_dir: Path, expected: str | None = None) -> None:
+    command = [python_binary(), str(base / "t3-maintenance.py"), "version"]
+    try:
+        proc = subprocess.run(command, text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MaintenanceError(f"installed maintenance entrypoint failed: {exc}")
+    if proc.returncode != 0:
+        raise MaintenanceError(
+            "installed maintenance entrypoint is not healthy: "
+            + (proc.stderr or proc.stdout).strip()
+        )
+    if expected is not None and proc.stdout.strip() != expected:
+        raise MaintenanceError(
+            f"installed version {proc.stdout.strip()!r} does not match {expected!r}"
+        )
+    launcher = bin_dir / "t3-maintenance"
+    if expected is not None and (not launcher.exists() or launcher.is_symlink()):
+        raise MaintenanceError(f"installed launcher is missing or unsafe: {launcher}")
 
 
 def _copy_file(source: Path, target: Path, mode: int) -> None:
     data = source.read_bytes()
+    assert_no_symlink_ancestors(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
@@ -194,7 +255,14 @@ def _copy_tree(source: Path, target: Path) -> None:
 
 
 def _backup(base: Path, preserve: Path | None = None) -> Path | None:
-    if not base.exists() or not any(base.iterdir()):
+    if not base.exists():
+        return None
+    meaningful = [
+        child
+        for child in base.iterdir()
+        if child.name not in {"backups", "maintenance.lock"}
+    ]
+    if not meaningful:
         return None
     backups = base / "backups"
     backups = ensure_private_dir(backups)
@@ -239,6 +307,9 @@ def _backup(base: Path, preserve: Path | None = None) -> Path | None:
             "base": str(base),
             "systemd_dir": str(systemd_dir),
             "bin": str(install_bin()),
+            "service_state": dict(
+                zip(("active", "enabled"), _unit_state("t3-maintenance.timer"))
+            ),
         }
         atomic_write_json(staging / "manifest.json", manifest, mode=0o600)
         staging.rename(destination)
@@ -371,6 +442,24 @@ def _source_git_commit() -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+def _remove_fresh_service_artifacts(base: Path) -> None:
+    _run_systemctl("disable", "--now", "t3-maintenance.timer")
+    _run_systemctl("stop", "t3-maintenance.service")
+    for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
+        target = install_systemd() / unit
+        if target.exists() and not target.is_symlink():
+            target.unlink()
+    launcher = install_bin() / "t3-maintenance"
+    if launcher.exists() and not launcher.is_symlink():
+        try:
+            text = launcher.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        if str(base / "t3-maintenance.py") in text:
+            launcher.unlink()
+    _run_systemctl("daemon-reload")
+
+
 def install() -> dict:
     require_root()
     interval()
@@ -386,14 +475,19 @@ def install() -> dict:
             raise MaintenanceError(f"trusted checkout is missing {name}")
     handle = None
     backup = None
+    cfg = None
+    notes = []
+    created = False
+    failed_fresh = False
     base.mkdir(parents=True, exist_ok=True, mode=0o755)
     was_empty = not any(base.iterdir())
+    previous_active, previous_enabled = _unit_state("t3-maintenance.timer")
     handle = reporting.acquire_lock(base / "maintenance.lock")
     try:
         backup = _backup(base)
-        cfg, notes, created = _prepare_config(base)
-        _stop_units()
         try:
+            _stop_units()
+            cfg, notes, created = _prepare_config(base)
             _install_files(base, systemd_dir, bin_dir)
             manifest = {
                 "schema": 1,
@@ -404,16 +498,43 @@ def install() -> dict:
                 "interval": interval(),
                 "config_created": created,
                 "migration_notes": notes,
+                "previous_service_state": {
+                    "active": previous_active,
+                    "enabled": previous_enabled,
+                },
             }
             atomic_write_json(base / "installed.json", manifest, mode=0o600)
-        except Exception:
+            _start_units()
+            _health_check(base, bin_dir)
+        except Exception as exc:
+            restore_error = None
+            service_error = None
+            try:
+                if backup is not None:
+                    _restore_backup(base, backup)
+                elif was_empty:
+                    failed_fresh = True
+                    _remove_fresh_service_artifacts(base)
+                    _remove_managed_artifacts(base)
+            except Exception as restore_exc:  # noqa: BLE001 - report every failure
+                restore_error = restore_exc
+            try:
+                _restore_service_state(previous_active, previous_enabled)
+            except MaintenanceError as service_exc:
+                service_error = service_exc
+            details = f"installation failed: {exc}"
+            if restore_error is not None:
+                details += f"; automatic file restore failed: {restore_error}"
+            if service_error is not None:
+                details += f"; automatic service restore failed: {service_error}"
             if backup is not None:
-                _restore_backup(base, backup)
-                _start_units()
-            elif was_empty:
-                _remove_managed_artifacts(base)
+                details += (
+                    f"; prior files are preserved at {backup}; after resolving "
+                    f"the failure run {base / 'rollback.sh'} --backup {backup.name}"
+                )
+            if restore_error is not None or service_error is not None:
+                raise MaintenanceError(details)
             raise
-        _start_units()
         return {
             "result": "installed",
             "version": __version__,
@@ -425,10 +546,23 @@ def install() -> dict:
             "automatic_cleanup": cfg["automatic_cleanup"],
             "lifecycle_dry_run": cfg["lifecycle_dry_run"],
             "automatic_stages": cfg["automatic_stages"],
+            "previous_service_state": {
+                "active": previous_active,
+                "enabled": previous_enabled,
+            },
         }
     finally:
         if handle is not None:
             reporting.close_lock(handle)
+        if failed_fresh:
+            try:
+                (base / "maintenance.lock").unlink()
+            except OSError:
+                pass
+            try:
+                base.rmdir()
+            except OSError:
+                pass
 
 
 def _remove_managed_artifacts(base: Path) -> None:
@@ -479,12 +613,33 @@ def _restore_backup(base: Path, backup: Path) -> None:
         else:
             shutil.copy2(child, target)
     units = backup / "systemd"
+    backup_units = (
+        {entry.name for entry in units.iterdir()} if units.is_dir() else set()
+    )
     if units.is_dir():
         for unit in units.iterdir():
             _copy_file(unit, install_systemd() / unit.name, 0o644)
+    for name in ("t3-maintenance.service", "t3-maintenance.timer"):
+        if name in backup_units:
+            continue
+        target = install_systemd() / name
+        if target.exists() and not target.is_symlink():
+            target.unlink()
     launcher = backup / "bin" / "t3-maintenance"
+    restored_launcher = False
     if launcher.exists():
         _copy_file(launcher, install_bin() / "t3-maintenance", 0o755)
+        restored_launcher = True
+    if not restored_launcher:
+        target = install_bin() / "t3-maintenance"
+        if target.exists() and not target.is_symlink():
+            try:
+                text = target.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            if str(base / "t3-maintenance.py") in text:
+                target.unlink()
+    _run_systemctl("daemon-reload")
 
 
 def _latest_backup(base: Path) -> Path:
@@ -552,15 +707,56 @@ def rollback(backup_id: str | None = None) -> dict:
         raise MaintenanceError(f"invalid backup: {backup}")
     handle = reporting.acquire_lock(base / "maintenance.lock")
     try:
+        previous_active, previous_enabled = _unit_state("t3-maintenance.timer")
         safety_backup = _backup(base, preserve=backup)
-        _stop_units()
-        _restore_backup(base, backup)
-        _start_units()
+        manifest = load_json(backup / "manifest.json", missing_ok=True) or {}
+        files_dir = backup / "files"
+        prior_installed = files_dir.is_dir() and any(files_dir.iterdir())
+        recorded = manifest.get("service_state") if isinstance(manifest, dict) else None
+        if prior_installed:
+            target_active = bool(
+                recorded.get("active", previous_active)
+                if isinstance(recorded, dict)
+                else previous_active
+            )
+            target_enabled = bool(
+                recorded.get("enabled", previous_enabled)
+                if isinstance(recorded, dict)
+                else previous_enabled
+            )
+        else:
+            target_active = False
+            target_enabled = False
+        try:
+            _stop_units()
+            _restore_backup(base, backup)
+            _restore_service_state(target_active, target_enabled)
+            if prior_installed and (base / "t3-maintenance.py").exists():
+                _health_check(base, install_bin())
+        except Exception as exc:
+            service_error = None
+            try:
+                _restore_service_state(previous_active, previous_enabled)
+            except MaintenanceError as service_exc:
+                service_error = service_exc
+            details = f"rollback failed: {exc}"
+            if service_error is not None:
+                details += f"; service restore also failed: {service_error}"
+            details += (
+                f"; the requested backup is still at {backup} and the safety "
+                f"backup is at {safety_backup}; retry with "
+                f"{base / 'rollback.sh'} --backup {backup.name}"
+            )
+            raise MaintenanceError(details)
         return {
             "result": "rolled-back",
             "backup": str(backup),
             "safety_backup": str(safety_backup) if safety_backup else None,
-            "version": _installed_version(base),
+            "version": _installed_version(base) if prior_installed else "not-installed",
+            "service_state": {
+                "active": target_active,
+                "enabled": target_enabled,
+            },
         }
     finally:
         reporting.close_lock(handle)

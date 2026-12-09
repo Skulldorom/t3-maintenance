@@ -16,6 +16,7 @@ from .docker import (
     remove_container,
     remove_image,
     remove_network,
+    verify_buildx_builder,
 )
 from .docker import (
     inventory as docker_inventory,
@@ -31,6 +32,12 @@ STAGE_ORDER = (
     "docker-build-cache",
     "uv-cache",
 )
+DOCKER_STAGES = {
+    "owned-containers",
+    "owned-networks",
+    "owned-images",
+    "docker-build-cache",
+}
 # uv-cache is the only destructive stage inherited from the validated v1
 # implementation. Every other destructive stage must be explicitly validated by
 # turning lifecycle_dry_run off.
@@ -71,6 +78,8 @@ class Context:
     session: DockerSession
     registry: Registry
     snapshot: T3Snapshot
+    registry_loader: object = None
+    snapshot_loader: object = None
 
     @classmethod
     def build(cls, cfg: dict, runner=None, session=None, registry=None, snapshot=None):
@@ -87,10 +96,46 @@ class Context:
             snapshot=snapshot,
         )
 
+    def refresh_state(self) -> tuple[Registry, T3Snapshot]:
+        """Re-read ownership and T3 state from authoritative sources.
+
+        Called immediately before every destructive Docker operation so a
+        concurrent adoption, release or task lifecycle change cannot be
+        missed between planning and execution. Any inability to re-verify
+        fails closed.
+        """
+        registry_loader = self.registry_loader or (
+            lambda: Registry.load(self.registry.path)
+        )
+        snapshot_loader = self.snapshot_loader or (
+            lambda: load_t3_snapshot(cfg=self.cfg)
+        )
+        try:
+            registry = registry_loader()
+            snapshot = snapshot_loader()
+        except (MaintenanceError, OSError, ValueError) as exc:
+            raise MaintenanceError(f"could not re-verify T3/ownership state: {exc}")
+        if registry is None or getattr(registry, "load_failed", True):
+            raise MaintenanceError(
+                "ownership registry could not be re-verified before mutation"
+            )
+        if snapshot is None or not snapshot.verified:
+            raise MaintenanceError("T3 state could not be re-verified before mutation")
+        self.registry = registry
+        self.snapshot = snapshot
+        return registry, snapshot
+
+    def revalidate_docker(self) -> None:
+        if not self.session.verified:
+            raise MaintenanceError(
+                "Docker daemon is not verified; destructive operation refused"
+            )
+        self.session.assert_daemon_identity()
+
     def measure(self) -> dict:
         extra = (
             [self.session.root_dir]
-            if self.session.verified and self.session.root_dir
+            if self.session.readable and self.session.root_dir
             else []
         )
         return storage.disk_state(runner=self.runner, extra_paths=extra)
@@ -112,11 +157,13 @@ def lifecycle_blocks(cfg: dict, stage: str) -> bool:
 
 
 def _snapshot_summary(snapshot: T3Snapshot) -> dict:
+    classification = snapshot.classification() if snapshot.verified else {}
     return {
         "verified": snapshot.verified,
         "database": snapshot.database,
         "threads": len(snapshot.threads),
         "active_threads": len(snapshot.active_thread_ids),
+        "classification": classification,
         "warnings": list(snapshot.warnings),
     }
 
@@ -148,9 +195,19 @@ def warnings_for(ctx: Context, disk: dict) -> list[str]:
         warnings.append(
             "disk measurements are incomplete; destructive cleanup is blocked"
         )
-    if not ctx.session.verified:
+    if not ctx.session.readable:
         warnings.append(
-            "Docker endpoint is not verified: " + "; ".join(ctx.session.errors)
+            "Docker endpoint is not verified or readable: "
+            + "; ".join(ctx.session.errors)
+        )
+    elif ctx.session.metadata_only:
+        warnings.append(
+            "Docker daemon locality is unverified; metadata-only mode means "
+            "owned Docker and BuildKit stages are disabled"
+        )
+    elif not ctx.session.verified:
+        warnings.append(
+            "Docker daemon is not verified: " + "; ".join(ctx.session.errors)
         )
     if ctx.registry.load_failed:
         warnings.extend(ctx.registry.warnings)
@@ -171,7 +228,7 @@ def warnings_for(ctx: Context, disk: dict) -> list[str]:
 
 
 def _ownership_summary(ctx: Context) -> dict:
-    if not ctx.session.verified:
+    if not ctx.session.readable:
         return {"available": False, "error": "; ".join(ctx.session.errors)}
     inv = docker_inventory(ctx.session, ctx.registry, ctx.cfg)
     return {
@@ -213,7 +270,7 @@ def status_report(cfg: dict, runner=None) -> dict:
     disk = ctx.measure()
     inv = (
         docker_inventory(ctx.session, ctx.registry, ctx.cfg)
-        if ctx.session.verified
+        if ctx.session.readable
         else None
     )
     cache_data = caches.cache_inventory(ctx.runner, cfg)
@@ -280,7 +337,7 @@ def audit_report(cfg: dict, runner=None) -> dict:
     disk = ctx.measure()
     inv = (
         docker_inventory(ctx.session, ctx.registry, ctx.cfg)
-        if ctx.session.verified
+        if ctx.session.readable
         else None
     )
     cache_data = caches.cache_inventory(ctx.runner, cfg)
@@ -326,20 +383,54 @@ def audit_report(cfg: dict, runner=None) -> dict:
     return report
 
 
-def resources_report(cfg: dict, runner=None) -> dict:
-    ctx = Context.build(cfg, runner)
-    registry = ctx.registry
-    return {
-        "generated_at": iso(),
-        "registry": {
-            "path": str(registry.path),
-            "ok": not registry.load_failed,
-            "warnings": list(registry.warnings),
-            "resources": registry.to_dict()["resources"],
-        },
-        "docker": _ownership_summary(ctx),
-        "t3": _snapshot_summary(ctx.snapshot),
-    }
+def resources_report(cfg: dict, runner=None, use_lock: bool = False) -> dict:
+    handle = reporting.acquire_lock() if use_lock else None
+    try:
+        ctx = Context.build(cfg, runner)
+        registry = ctx.registry
+        registry_data = registry.to_dict()
+        stale = []
+        available = ctx.session.readable
+        if available:
+            inv = docker_inventory(ctx.session, ctx.registry, cfg)
+            existing = {
+                "container": {item.id for item in inv.containers},
+                "network": {item.id for item in inv.networks},
+                "image": {item.id for item in inv.images},
+                "volume": {item.name for item in inv.volumes},
+            }
+            for record in registry.resources.values():
+                if record.id not in existing.get(record.kind, set()):
+                    stale.append(
+                        {
+                            "kind": record.kind,
+                            "id": record.id,
+                            "name": record.name,
+                            "task_id": record.task_id,
+                            "reason": "registry record has no matching live resource",
+                            "action": "report-only; stale records are never deleted automatically",
+                        }
+                    )
+            registry_error = inv.error
+        else:
+            registry_error = "; ".join(ctx.session.errors)
+        return {
+            "generated_at": iso(),
+            "registry": {
+                "path": str(registry.path),
+                "ok": not registry.load_failed,
+                "warnings": list(registry.warnings),
+                "resources": registry_data["resources"],
+                "releases": registry_data["releases"],
+                "stale_resources": stale,
+            },
+            "docker": _ownership_summary(ctx),
+            "docker_error": registry_error,
+            "t3": _snapshot_summary(ctx.snapshot),
+        }
+    finally:
+        if handle is not None:
+            reporting.close_lock(handle)
 
 
 def _new_report(cfg: dict, dry_run: bool, automatic: bool) -> dict:
@@ -360,6 +451,8 @@ def _new_report(cfg: dict, dry_run: bool, automatic: bool) -> dict:
         "retention_hours": copy.deepcopy(cfg["retention_hours"]),
         "actions": [],
         "ownership_decisions": [],
+        "trigger_pressure": None,
+        "recovery_target": None,
         "warnings": [],
         "failures": [],
         "planned": [],
@@ -540,6 +633,26 @@ def _eligible_owned_actions(ctx: Context, report: dict, inv, stage: str) -> None
             )
 
 
+def _buildkit_gate(ctx: Context, inv) -> tuple[bool, list[str], dict]:
+    reasons = []
+    if not ctx.session.verified:
+        reasons.append("Docker daemon locality is unverified; BuildKit pruning blocked")
+    if inv is None or not inv.ok:
+        reasons.append("Docker inventory failed; host BuildKit pruning blocked")
+    if not ctx.snapshot.verified:
+        reasons.append("T3 state is unavailable; BuildKit pruning blocked")
+    if ctx.registry.load_failed:
+        reasons.append("ownership registry is unavailable; BuildKit pruning blocked")
+    if not ctx.cfg["allow_host_buildkit_prune"]:
+        reasons.append("host-wide BuildKit pruning is not explicitly enabled")
+    details = {}
+    if ctx.session.verified:
+        ok, reason, details = verify_buildx_builder(ctx.session)
+        if not ok:
+            reasons.append(reason)
+    return not reasons, reasons, details
+
+
 def cleanup(
     cfg: dict,
     dry_run: bool = False,
@@ -583,6 +696,8 @@ def cleanup(
             return report
         report["warnings"] = warnings_for(ctx, before)
         report["pressure"] = storage.pressure_status(before, cfg)
+        report["trigger_pressure"] = storage.pressure_status(before, cfg)
+        report["recovery_target"] = storage.target_status(before, cfg)
         if not before.get("complete", False):
             report["disk_before"] = _summary(before)
             report["disk_after"] = _summary(before)
@@ -650,7 +765,7 @@ def cleanup(
 
         inv = (
             docker_inventory(ctx.session, ctx.registry, cfg)
-            if ctx.session.verified
+            if ctx.session.readable
             else None
         )
         if inv is not None and not inv.ok:
@@ -672,32 +787,33 @@ def cleanup(
                 )
                 break
             if stage.startswith("owned-"):
+                if not ctx.session.verified:
+                    _append_action(
+                        report,
+                        {
+                            "stage": stage,
+                            "status": "skipped",
+                            "reasons": [
+                                "Docker daemon locality is unverified; "
+                                "destructive Docker stages are blocked"
+                            ],
+                        },
+                    )
+                    continue
                 if inv is None:
                     report["failures"].append(f"{stage}: Docker endpoint not verified")
                     continue
                 _eligible_owned_actions(ctx, report, inv, stage)
             elif stage == "docker-build-cache":
-                if inv is None or not inv.ok:
+                allowed, reasons, details = _buildkit_gate(ctx, inv)
+                if not allowed:
                     _append_action(
                         report,
                         {
                             "stage": stage,
                             "status": "skipped",
-                            "reasons": [
-                                "Docker inventory failed; host BuildKit pruning blocked"
-                            ],
-                        },
-                    )
-                    continue
-                if not cfg["allow_host_buildkit_prune"]:
-                    _append_action(
-                        report,
-                        {
-                            "stage": stage,
-                            "status": "skipped",
-                            "reasons": [
-                                "host-wide BuildKit pruning is not explicitly enabled"
-                            ],
+                            "reasons": reasons,
+                            "builder": details,
                         },
                     )
                     continue
@@ -709,6 +825,7 @@ def cleanup(
                         "command": f"docker buildx prune --force --filter until={cfg['retention_hours']['build_cache']}h --max-used-space {cfg['build_cache_keep_mib']}MiB",
                         "host_wide": True,
                         "ownership_scoped": False,
+                        "builder": details,
                     },
                 )
             elif stage == "uv-cache":
@@ -735,6 +852,7 @@ def cleanup(
 
         # Execute only after the complete plan exists. This keeps dry-run
         # strictly non-mutating and gives the report a stable plan.
+        docker_blocked = False
         for action in list(report["planned"]):
             if action["status"] != "planned":
                 continue
@@ -751,6 +869,40 @@ def cleanup(
                         "lifecycle_dry_run blocks this destructive stage"
                     ]
                 continue
+            if docker_blocked and stage in DOCKER_STAGES:
+                action["status"] = "skipped"
+                action["reasons"] = [
+                    "an earlier Docker revalidation failure blocked destructive "
+                    "Docker actions for this sweep"
+                ]
+                report["planned"].remove(action)
+                report["skipped"].append(action)
+                continue
+
+            if stage in DOCKER_STAGES:
+                try:
+                    # Re-prove the daemon and re-read T3/ownership state right
+                    # before the destructive operation. A concurrent change or
+                    # a replaced socket must abort the whole Docker sweep.
+                    ctx.revalidate_docker()
+                    ctx.refresh_state()
+                    if stage == "docker-build-cache":
+                        fresh_inv = docker_inventory(ctx.session, ctx.registry, cfg)
+                        allowed, reasons, _details = _buildkit_gate(ctx, fresh_inv)
+                        if not allowed:
+                            raise MaintenanceError(
+                                "BuildKit safeguards failed: " + "; ".join(reasons)
+                            )
+                except MaintenanceError as exc:
+                    docker_blocked = True
+                    action["status"] = "failed"
+                    action["error"] = f"Docker revalidation failed: {exc}"
+                    report["failures"].append(
+                        f"{stage}: Docker revalidation failed: {exc}"
+                    )
+                    report["planned"].remove(action)
+                    report["failed"].append(action)
+                    continue
 
             current, stop = _measure_or_stop(ctx, report, measure)
             if stop:
@@ -833,6 +985,12 @@ def cleanup(
                 action["status"] = "failed"
                 action["error"] = f"resource recheck failed: {exc}"
                 report["failures"].append(f"{stage}: resource recheck failed: {exc}")
+                if stage in DOCKER_STAGES:
+                    docker_blocked = True
+                    action["error"] = (
+                        "resource recheck failed; remaining Docker actions blocked: "
+                        f"{exc}"
+                    )
                 report["planned"].remove(action)
                 report["failed"].append(action)
                 continue
@@ -879,6 +1037,11 @@ def cleanup(
             report["warnings"].append(
                 "cleanup stopped after an incomplete disk measurement"
             )
+        if docker_blocked:
+            report["warnings"].append(
+                "Docker revalidation failed during this sweep; all remaining "
+                "destructive Docker and BuildKit actions were blocked"
+            )
         if not dry_run:
             for action in list(report["planned"]):
                 action["status"] = "skipped"
@@ -908,12 +1071,21 @@ def cleanup(
             reporting.close_lock(handle)
 
 
-def monitor(cfg: dict, runner=None) -> int:
+def monitor(cfg: dict, runner=None, use_lock: bool = True) -> int:
+    handle = reporting.acquire_lock() if use_lock else None
+    try:
+        return _monitor(cfg, runner)
+    finally:
+        if handle is not None:
+            reporting.close_lock(handle)
+
+
+def _monitor(cfg: dict, runner=None) -> int:
     ctx = Context.build(cfg, runner)
     disk = ctx.measure()
     inv = (
         docker_inventory(ctx.session, ctx.registry, cfg)
-        if ctx.session.verified
+        if ctx.session.readable
         else None
     )
     warnings = warnings_for(ctx, disk)
@@ -935,7 +1107,13 @@ def monitor(cfg: dict, runner=None) -> int:
     post_disk = disk
     if storage.pressure_status(disk, cfg)["active"] and cfg["automatic_cleanup"]:
         try:
-            result = cleanup(cfg, automatic=True, runner=ctx.runner, ctx=ctx)
+            result = cleanup(
+                cfg,
+                automatic=True,
+                runner=ctx.runner,
+                ctx=ctx,
+                use_lock=False,
+            )
         except MaintenanceError as exc:
             output["cleanup"] = {
                 "result": "skipped",
@@ -960,7 +1138,7 @@ def monitor(cfg: dict, runner=None) -> int:
                     for action in result.get("actions", [])
                     if action.get("status") in {"failed", "protected"}
                 ][:20]
-    inventory_failed = (not ctx.session.verified) or (inv is not None and not inv.ok)
+    inventory_failed = (not ctx.session.readable) or (inv is not None and not inv.ok)
     critical = storage.pressure_status(post_disk, cfg)["critical"]
     if warnings or output.get("cleanup"):
         print(__import__("json").dumps(output, indent=2))

@@ -17,6 +17,12 @@ The implementation enforces these rules in code, not documentation alone:
 8. Never continue after a failed or incomplete disk measurement.
 9. Never treat "command succeeded" as "space was recovered".
 10. Never delete a resource when Docker, the registry or T3 state is uncertain.
+11. Never mutate Docker when the socket peer cannot be proven to be the native
+    local daemon; fall back to metadata-only reads.
+12. Never continue a Docker sweep after a daemon/state revalidation failure.
+13. Never treat an archived, old or inactive thread alone as deletion
+    authorization.
+14. Never treat a release as a deletion: release removes ownership only.
 
 ## Fail-closed matrix
 
@@ -24,28 +30,44 @@ The implementation enforces these rules in code, not documentation alone:
 | --- | --- |
 | `DOCKER_HOST` and `DOCKER_CONTEXT` both set | Docker verification fails. |
 | Endpoint is TCP, SSH or an unlisted socket | Docker verification fails. |
-| `docker info` fails or root dir is malformed | Docker verification fails. |
+| Socket peer is a proxy or not the native `dockerd` | Metadata-only; no Docker mutation. |
+| Peer is in a different mount or root namespace | Metadata-only; no Docker mutation. |
+| `docker info` fails, or root dir or daemon identity is malformed | Docker verification fails. |
+| Daemon identity changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
 | Docker inspect output is malformed or short | Inventory fails; no mutation. |
 | Registry JSON is corrupt, duplicate-keyed or schema-mismatched | Load fails; ownership-sensitive deletion blocked. |
 | Registry key and immutable ID disagree | Load fails; deletion blocked. |
+| Registry ID is a short prefix or arbitrary string | Load or command rejected. |
+| Registry record belongs to another daemon | Conflict; resource protected. |
+| Registry record has no daemon binding | Untrusted for cleanup; release and re-adopt. |
+| Registry record has no live resource | Reported stale; never deleted automatically. |
 | T3 database missing or schema incomplete | Snapshot unverified; owned resources protected. |
 | Thread payload malformed | Snapshot unverified; fail closed. |
-| Task unknown, active, recent or not deleted long enough | Resource protected. |
+| Task unknown, active, recent, archived, or not deleted long enough | Resource protected. |
 | Container running or stop time unknown | Resource protected. |
 | Network attached to a container or built-in | Resource protected. |
 | Image referenced by a container | Resource protected. |
+| BuildKit builder driver or endpoint is not the verified local daemon | Host BuildKit pruning blocked. |
 | `df` fails or is internally inconsistent | Cleanup blocked before mutation. |
 | Disk recheck fails before an action | Action marked failed; run stops. |
 | Post-action measurement fails | Never reports target reached. |
 
 ## Race handling
 
-Inventory is a snapshot, so every action performs a just-in-time recheck:
+Inventory is a snapshot, so every action performs a just-in-time recheck. For
+Docker resources, immediately before the action:
 
-- containers are re-inspected and re-evaluated for running state, stop time,
-  ownership and task retirement;
-- networks are re-inspected for attachments and ownership;
-- images are re-inspected together with current containers for references.
+1. the daemon identity is re-read and compared with the verified daemon;
+2. the ownership registry and T3 snapshot are re-read from authoritative
+   sources and any inability to verify them fails closed;
+3. containers are re-inspected and re-evaluated for running state, stop time,
+   ownership and task retirement;
+4. networks are re-inspected for attachments and ownership;
+5. images are re-inspected together with current containers for references.
+
+One revalidation or resource-recheck failure blocks all remaining Docker and
+BuildKit actions for that sweep. Independent stages such as `uv-cache` may
+still run.
 
 Between the recheck and the removal there is still a tiny unavoidable window.
 The Docker daemon itself provides the final guard:
@@ -57,6 +79,10 @@ The Docker daemon itself provides the final guard:
   only place BuildKit's non-interactive confirmation flag is used.
 
 A failure in that window is reported as a failed action, not retried with force.
+
+The ownership registry has the same protection: every read-modify-write
+(adoption, release and revocation) and every command that reads it runs while
+holding the single maintenance lock.
 
 ## Disk measurement
 
@@ -85,11 +111,46 @@ Accepted endpoints are local Unix sockets only:
 2. otherwise inspect the selected Docker context;
 3. reject non-`unix:///` endpoints;
 4. resolve the socket path and require it in `docker.allowed_endpoints`;
-5. run `docker info` and require a valid absolute `DockerRootDir`.
+5. run `docker info` and require a valid absolute `DockerRootDir`, `ID` and
+   daemon name;
+6. prove locality: the socket peer, and the process holding the listening
+   socket inode, must include a root-owned, non-group/other-writable native
+   `dockerd` in the same mount and root namespaces.
 
 Setting both `DOCKER_HOST` and `DOCKER_CONTEXT` is rejected as ambiguous.
-Every mutation then runs with `DOCKER_HOST` set to the verified endpoint and
+Every Docker call then runs with `DOCKER_HOST` set to the verified endpoint and
 `DOCKER_CONTEXT` removed, so a later context switch cannot redirect a removal.
+The daemon identity is re-read before every mutation; a changed `ID`, name or
+root directory blocks the sweep.
+
+If locality cannot be proven, the session is **metadata-only**: `docker info`
+and read-only inventories/reports remain available, while every Docker and
+BuildKit mutation is refused. This is deliberately conservative for proxies,
+forwarded sockets, rootless daemons and containerized daemons.
+
+## Release ledger
+
+`release` is an explicit ownership operation for a completed, non-live task. It
+validates exact resource identity, registry adoption, task match, fresh T3 state
+and a non-empty reason. It removes the ownership record, never deletes the
+resource or T3 history, writes an auditable ledger entry with the prior record,
+and is revocable. A release does not make an archived or completed thread
+eligible for cleanup; deletion still requires a verified deletion timestamp and
+the retirement grace period.
+
+## BuildKit gate
+
+Host-wide BuildKit pruning requires all of:
+
+- `allow_host_buildkit_prune=true` and the `docker-build-cache` stage enabled;
+- a verified local Docker daemon;
+- a successful fresh Docker inventory;
+- a verified T3 snapshot and loadable ownership registry;
+- `buildx inspect` showing the local `docker` driver and only endpoints that
+  resolve to the verified daemon;
+- BuildKit support for `--filter` and `--max-used-space`.
+
+Any failure disables the stage. Broad `docker system prune` is never used.
 
 ## Privacy
 
@@ -110,7 +171,12 @@ tests assert that runtime files are ignored.
   runs.
 - Host-wide BuildKit pruning requires both a stage flag and
   `allow_host_buildkit_prune=true`.
-- A single `flock`-based lock prevents concurrent runs.
-- Installation is idempotent and backs up before replacing files.
+- A single `flock`-based lock prevents concurrent runs and covers registry
+  reads, adoption, release and revocation.
+- Installation is transactional: shutdown is verified, activation and a health
+  check must pass, and prior files plus the recorded service state are restored
+  on failure.
+- `rollback.sh`, `installer.py` and backups live under the installation base, so
+  permanent rollback does not depend on the installation checkout.
 - Uninstall refuses symlinked or unexpected destinations and leaves unknown
   files untouched.

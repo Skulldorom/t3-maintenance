@@ -1,21 +1,162 @@
-"""Docker inventory, endpoint verification and ownership decisions."""
+"""Docker inventory, endpoint/peer verification and ownership decisions."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import socket
+import stat
+import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .registry import Registry
+from .registry import Registry, validate_identity
 from .util import MaintenanceError, age_hours, failure, run, utcnow
 
 BUILTIN_NETWORKS = {"bridge", "host", "none"}
 PROTECTED_ROLES = {"database", "db", "postgres", "cache", "volume", "data"}
+DOCKERD_BINARY = Path("/usr/bin/dockerd")
+SAFE_DAEMON_ID = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 
 
 class DockerError(MaintenanceError):
     pass
+
+
+def _resolve_endpoint_path(path: str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except (OSError, RuntimeError) as exc:
+        raise DockerError(f"could not resolve Docker socket: {exc}")
+
+
+def _peer_credentials(peer: socket.socket):
+    layout = struct.Struct("3i")
+    return layout.unpack(
+        peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, layout.size)
+    )
+
+
+def _socket_owner_pids(path: str) -> set[int]:
+    """Find processes holding the listening socket for a Unix socket path.
+
+    systemd socket activation makes ``SO_PEERCRED`` report PID 1 even though
+    dockerd is the process that accepts and serves the connection. Resolving
+    the socket inode back to its file descriptors lets us verify the real
+    daemon instead of trusting the inherited-socket peer id alone.
+    """
+    inode = None
+    try:
+        with open("/proc/net/unix", encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) >= 8 and fields[7] == path:
+                    inode = fields[6]
+                    break
+    except OSError:
+        return set()
+    if not inode:
+        return set()
+    marker = f"socket:[{inode}]"
+    owners = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            descriptors = list((entry / "fd").iterdir())
+        except OSError:
+            continue
+        for descriptor in descriptors:
+            try:
+                if os.readlink(descriptor) == marker:
+                    owners.add(int(entry.name))
+                    break
+            except OSError:
+                continue
+    return owners
+
+
+def _daemon_process_reason(pid: int, binary: Path, binary_info) -> tuple[bool, str]:
+    try:
+        peer_exe = os.stat(f"/proc/{pid}/exe")
+        peer_binary = Path(os.readlink(f"/proc/{pid}/exe"))
+        peer_mount = os.stat(f"/proc/{pid}/ns/mnt")
+        self_mount = os.stat("/proc/self/ns/mnt")
+        peer_root = os.stat(f"/proc/{pid}/root")
+        self_root = os.stat("/proc/self/root")
+    except OSError as exc:
+        return False, f"could not inspect candidate daemon pid {pid}: {exc}"
+    same_file = False
+    try:
+        same_file = os.path.samestat(binary_info, peer_exe)
+    except OSError:
+        same_file = False
+    if not same_file and peer_binary != binary:
+        return False, "Docker socket peer is not the native dockerd binary"
+    if not stat.S_ISREG(peer_exe.st_mode) or peer_exe.st_uid != 0:
+        return False, f"candidate daemon pid {pid} is not a root-owned regular file"
+    if peer_exe.st_mode & 0o022:
+        return False, f"candidate daemon pid {pid} is writable by group or others"
+    try:
+        if not os.path.samestat(peer_mount, self_mount):
+            return False, "Docker daemon is in a different mount namespace"
+        if not os.path.samestat(peer_root, self_root):
+            return False, "Docker daemon is in a different root filesystem"
+    except OSError as exc:
+        return False, f"could not compare daemon namespaces: {exc}"
+    return True, f"verified native local dockerd process {pid}"
+
+
+def verify_local_daemon(
+    endpoint: str, expected_binary: Path | None = None
+) -> tuple[bool, str]:
+    """Verify the Unix socket peer is the native root-owned dockerd.
+
+    A local socket pathname alone does not prove locality: it can be a proxy
+    or a forwarded remote socket. Linux ``SO_PEERCRED`` combined with the
+    peer's executable and mount namespace proves the process answering us is
+    the distribution's dockerd on this host. Socket-activated listeners report
+    the socket manager as the peer, so the listening socket inode is resolved
+    to the real daemon process. Anything unverifiable is treated as
+    metadata-only.
+    """
+    if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
+        return False, "peer credential verification is unavailable on this platform"
+    if not endpoint.startswith("unix:///"):
+        return False, "peer verification only supports local unix sockets"
+    path = endpoint[len("unix://") :]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(5)
+            peer.connect(path)
+            pid, uid, _gid = _peer_credentials(peer)
+    except (OSError, struct.error) as exc:
+        return False, f"could not inspect Docker socket peer: {exc}"
+    if uid != 0:
+        return False, "Docker socket peer is not owned by root"
+    binary = Path(expected_binary or DOCKERD_BINARY)
+    try:
+        binary_info = binary.stat(follow_symlinks=False)
+    except OSError as exc:
+        return False, f"could not stat native dockerd binary {binary}: {exc}"
+    if not stat.S_ISREG(binary_info.st_mode) or binary_info.st_uid != 0:
+        return False, f"{binary} is not a root-owned regular file"
+    if binary_info.st_mode & 0o022:
+        return False, f"{binary} is writable by group or others"
+    candidates = _socket_owner_pids(path)
+    if pid > 0:
+        candidates.add(pid)
+    if not candidates:
+        return False, "Docker socket peer reported no inspectable process"
+    reasons = []
+    for candidate in sorted(candidates):
+        ok, reason = _daemon_process_reason(candidate, binary, binary_info)
+        if ok:
+            return True, reason
+        reasons.append(reason)
+    return False, reasons[0] if reasons else "no native dockerd candidate verified"
 
 
 @dataclass
@@ -25,16 +166,28 @@ class DockerSession:
     endpoint: str | None = None
     root_dir: str | None = None
     verified: bool = False
+    readable: bool = False
+    metadata_only: bool = False
+    daemon_id: str | None = None
+    daemon_name: str | None = None
+    server_version: str | None = None
+    peer_reason: str = ""
     errors: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.runner = self.runner or run
 
-    def verify(self) -> dict:
+    def verify(self, peer_checker=None) -> dict:
         self.errors = []
         self.endpoint = None
         self.root_dir = None
         self.verified = False
+        self.readable = False
+        self.metadata_only = False
+        self.daemon_id = None
+        self.daemon_name = None
+        self.server_version = None
+        self.peer_reason = ""
         try:
             endpoint = self._endpoint()
         except DockerError as exc:
@@ -46,16 +199,24 @@ class DockerSession:
                 f"Docker endpoint {endpoint} is not in the configured local allowlist"
             )
             return self.status()
-        proc = self.runner(["docker", "info", "--format", "{{.DockerRootDir}}"])
-        if proc.returncode != 0:
-            self.errors.append(f"docker info failed: {failure(proc)}")
-            return self.status()
-        root = (proc.stdout.strip().splitlines() or [""])[-1].strip()
-        if not root.startswith("/") or "\0" in root or "\n" in root:
-            self.errors.append("docker info returned an invalid DockerRootDir")
-            return self.status()
         self.endpoint = endpoint
-        self.root_dir = root
+        info = self._info()
+        if info is None:
+            return self.status()
+        self.readable = True
+        checker = peer_checker or verify_local_daemon
+        try:
+            local, reason = checker(endpoint)
+        except Exception as exc:  # fail closed on any verifier defect
+            local, reason = False, f"peer verifier failed: {exc}"
+        self.peer_reason = reason
+        if not local:
+            self.metadata_only = True
+            self.errors.append(
+                "Docker daemon locality could not be verified; running in "
+                f"metadata-only mode: {reason}"
+            )
+            return self.status()
         self.verified = True
         return self.status()
 
@@ -63,21 +224,81 @@ class DockerSession:
         result = set()
         for item in self.cfg["docker"]["allowed_endpoints"]:
             path = item[len("unix://") :]
-            try:
-                resolved = str(Path(path).resolve())
-            except (OSError, RuntimeError):
-                resolved = path
-            result.add("unix://" + resolved)
+            result.add("unix://" + _resolve_endpoint_path(path))
         return result
 
-    def mutation_env(self) -> dict:
-        """Pin mutations to the endpoint that was verified for this run."""
-        if not self.verified or not self.endpoint:
-            raise DockerError("Docker endpoint is not verified")
+    def docker_env(self) -> dict:
+        """Environment pinned to the endpoint verified for this run."""
+        if not self.endpoint:
+            raise DockerError("Docker endpoint is not known")
         env = os.environ.copy()
         env.pop("DOCKER_CONTEXT", None)
         env["DOCKER_HOST"] = self.endpoint
         return env
+
+    # Kept for callers that explicitly mean a mutating command.
+    def mutation_env(self) -> dict:
+        if not self.verified:
+            raise DockerError("Docker endpoint is not verified")
+        return self.docker_env()
+
+    def call(self, args, timeout: int = 60, mutating: bool = False):
+        env = self.mutation_env() if mutating else self.docker_env()
+        return self.runner(list(args), timeout=timeout, env=env)
+
+    def _info(self) -> dict | None:
+        proc = self.call(["docker", "info", "--format", "{{json .}}"], timeout=60)
+        if proc.returncode != 0:
+            self.errors.append(f"docker info failed: {failure(proc)}")
+            return None
+        try:
+            raw = json.loads(proc.stdout)
+        except ValueError as exc:
+            self.errors.append(f"docker info returned malformed JSON: {exc}")
+            return None
+        if not isinstance(raw, dict):
+            self.errors.append("docker info returned a non-object")
+            return None
+        root = raw.get("DockerRootDir")
+        if not isinstance(root, str):
+            self.errors.append("docker info returned an invalid DockerRootDir")
+            return None
+        root = root.strip()
+        if not root.startswith("/") or any(char in root for char in "\0\r\n"):
+            self.errors.append("docker info returned an invalid DockerRootDir")
+            return None
+        daemon_id = raw.get("ID")
+        if not isinstance(daemon_id, str) or not SAFE_DAEMON_ID.match(daemon_id):
+            self.errors.append("docker info returned no usable daemon identity")
+            return None
+        name = raw.get("Name")
+        if not isinstance(name, str) or any(char in name for char in "\0\r\n"):
+            self.errors.append("docker info returned an invalid daemon name")
+            return None
+        version = raw.get("ServerVersion")
+        self.root_dir = root
+        self.daemon_id = daemon_id
+        self.daemon_name = name
+        self.server_version = version if isinstance(version, str) else None
+        return raw
+
+    def assert_daemon_identity(self) -> dict:
+        """Re-read daemon info and prove it is still the verified daemon."""
+        if not self.verified or not self.endpoint:
+            raise DockerError("Docker daemon is not verified for destructive work")
+        previous = (self.daemon_id, self.daemon_name, self.root_dir)
+        info = self._info()
+        if info is None:
+            raise DockerError("could not re-read Docker daemon identity")
+        current = (info.get("ID"), info.get("Name"), info.get("DockerRootDir"))
+        if previous != current:
+            # Never let a failed revalidation silently rebind the session to a
+            # different daemon; restore the verified identity before refusing.
+            self.daemon_id, self.daemon_name, self.root_dir = previous
+            raise DockerError(
+                "Docker daemon identity changed since verification; refusing to mutate"
+            )
+        return info
 
     def _endpoint(self) -> str:
         docker_host = os.environ.get("DOCKER_HOST")
@@ -110,18 +331,19 @@ class DockerSession:
             )
         if any(char in endpoint for char in "\0\r\n?#"):
             raise DockerError("Docker endpoint contains unsafe characters")
-        path = endpoint[len("unix://") :]
-        try:
-            path = str(Path(path).resolve())
-        except (OSError, RuntimeError) as exc:
-            raise DockerError(f"could not resolve Docker socket: {exc}")
-        return "unix://" + path
+        return "unix://" + _resolve_endpoint_path(endpoint[len("unix://") :])
 
     def status(self) -> dict:
         return {
             "verified": self.verified,
+            "readable": self.readable,
+            "metadata_only": self.metadata_only,
             "endpoint": self.endpoint,
             "root_dir": self.root_dir,
+            "daemon_id": self.daemon_id,
+            "daemon_name": self.daemon_name,
+            "server_version": self.server_version,
+            "peer_verification": self.peer_reason,
             "errors": list(self.errors),
         }
 
@@ -130,7 +352,7 @@ def _json_inspect(session: DockerSession, kind: str, ids: list[str]) -> list[dic
     records = []
     for offset in range(0, len(ids), 100):
         chunk = ids[offset : offset + 100]
-        proc = session.runner(["docker", kind, "inspect", *chunk], timeout=120)
+        proc = session.call(["docker", kind, "inspect", *chunk], timeout=120)
         if proc.returncode != 0:
             raise DockerError(f"docker {kind} inspect failed: {failure(proc)}")
         try:
@@ -157,7 +379,7 @@ def _json_inspect(session: DockerSession, kind: str, ids: list[str]) -> list[dic
 
 
 def _ids(session: DockerSession, args: list[str]) -> list[str]:
-    proc = session.runner(args, timeout=120)
+    proc = session.call(args, timeout=120)
     if proc.returncode != 0:
         raise DockerError(f"{' '.join(args)} failed: {failure(proc)}")
     return sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
@@ -245,6 +467,8 @@ def resolve_ownership(
     labels: dict[str, str],
     cfg: dict,
     registry: Registry,
+    daemon_id: str | None = None,
+    require_daemon_binding: bool = True,
 ) -> Ownership:
     if registry.load_failed:
         return Ownership(
@@ -259,6 +483,24 @@ def resolve_ownership(
         if record.owner != cfg["ownership"]["owner"]:
             return Ownership(
                 conflict=True, reason="registry owner does not match configuration"
+            )
+        if not record.daemon_id:
+            if require_daemon_binding:
+                return Ownership(
+                    malformed=True,
+                    reason=(
+                        "registry record has no Docker daemon binding; release and "
+                        "re-adopt it explicitly"
+                    ),
+                )
+        elif not daemon_id:
+            return Ownership(
+                malformed=True, reason="cannot verify registry daemon binding"
+            )
+        elif record.daemon_id != daemon_id:
+            return Ownership(
+                conflict=True,
+                reason="registry record was adopted from a different Docker daemon",
             )
         if by_label.owned and (
             by_label.task_id != record.task_id
@@ -445,7 +687,9 @@ def inspect_containers(
         )
         if not running and finished:
             item.stopped_hours = age_hours(finished, now)
-        item.ownership = resolve_ownership("container", item.id, labels, cfg, registry)
+        item.ownership = resolve_ownership(
+            "container", item.id, labels, cfg, registry, session.daemon_id
+        )
         result.append(item)
     return result
 
@@ -467,7 +711,9 @@ def inspect_networks(
             attached=attached,
         )
         item.age_hours = age_hours(item.created)
-        item.ownership = resolve_ownership("network", item.id, labels, cfg, registry)
+        item.ownership = resolve_ownership(
+            "network", item.id, labels, cfg, registry, session.daemon_id
+        )
         result.append(item)
     return result
 
@@ -495,7 +741,9 @@ def inspect_images(
             container_references=list(used.get(raw["Id"], [])),
         )
         item.age_hours = age_hours(item.created)
-        item.ownership = resolve_ownership("image", item.id, labels, cfg, registry)
+        item.ownership = resolve_ownership(
+            "image", item.id, labels, cfg, registry, session.daemon_id
+        )
         result.append(item)
     return result
 
@@ -527,16 +775,18 @@ def inspect_volumes(
             anonymous=labels.get("com.docker.volume.anonymous") is not None,
         )
         item.age_hours = age_hours(item.created)
-        item.ownership = resolve_ownership("volume", name, labels, cfg, registry)
+        item.ownership = resolve_ownership(
+            "volume", name, labels, cfg, registry, session.daemon_id
+        )
         result.append(item)
     return result
 
 
 def inventory(session: DockerSession, registry: Registry, cfg: dict) -> Inventory:
-    if not session.verified:
+    if not session.readable:
         return Inventory(
             ok=False,
-            error="; ".join(session.errors) or "Docker endpoint is not verified",
+            error="; ".join(session.errors) or "Docker endpoint is not readable",
         )
     try:
         containers = inspect_containers(session, registry, cfg)
@@ -669,44 +919,53 @@ def protected_reasons(
     return False, reasons
 
 
-def remove_container(session: DockerSession, identity: str) -> tuple[bool, str]:
+def _require_verified(session: DockerSession) -> str | None:
     if not session.verified:
-        return False, "Docker endpoint is not verified"
-    proc = session.runner(
-        ["docker", "rm", identity], timeout=120, env=session.mutation_env()
-    )
+        return "Docker daemon is not verified; destructive operation refused"
+    return None
+
+
+def remove_container(session: DockerSession, identity: str) -> tuple[bool, str]:
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("container", identity)
+    except ValueError as exc:
+        return False, str(exc)
+    proc = session.call(["docker", "rm", identity], timeout=120, mutating=True)
     return proc.returncode == 0, failure(proc) if proc.returncode else ""
 
 
 def remove_network(session: DockerSession, identity: str) -> tuple[bool, str]:
-    if not session.verified:
-        return False, "Docker endpoint is not verified"
-    proc = session.runner(
-        ["docker", "network", "rm", identity],
-        timeout=120,
-        env=session.mutation_env(),
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("network", identity)
+    except ValueError as exc:
+        return False, str(exc)
+    proc = session.call(
+        ["docker", "network", "rm", identity], timeout=120, mutating=True
     )
     return proc.returncode == 0, failure(proc) if proc.returncode else ""
 
 
 def remove_image(session: DockerSession, identity: str) -> tuple[bool, str]:
-    if not session.verified:
-        return False, "Docker endpoint is not verified"
-    if not identity.startswith("sha256:"):
-        return False, "refusing to remove an image by tag or short id"
-    proc = session.runner(
-        ["docker", "image", "rm", identity],
-        timeout=120,
-        env=session.mutation_env(),
-    )
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("image", identity)
+    except ValueError as exc:
+        return False, str(exc)
+    proc = session.call(["docker", "image", "rm", identity], timeout=120, mutating=True)
     return proc.returncode == 0, failure(proc) if proc.returncode else ""
 
 
 def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
-    proc = session.runner(
-        ["docker", "buildx", "prune", "--help"],
-        timeout=30,
-        env=session.mutation_env(),
+    proc = session.call(
+        ["docker", "buildx", "prune", "--help"], timeout=30, mutating=True
     )
     if proc.returncode != 0:
         return False, f"could not inspect docker buildx prune: {failure(proc)}"
@@ -716,11 +975,58 @@ def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
     return True, ""
 
 
-def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, list]:
+def verify_buildx_builder(session: DockerSession) -> tuple[bool, str, dict]:
+    """Prove the active builder is the local Docker driver, not a remote node."""
     if not session.verified:
-        return False, "Docker endpoint is not verified", []
+        return False, "Docker daemon is not verified", {}
+    proc = session.call(["docker", "buildx", "inspect"], timeout=60)
+    if proc.returncode != 0:
+        return (
+            False,
+            f"could not inspect the active buildx builder: {failure(proc)}",
+            {},
+        )
+    driver = None
+    endpoints = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Driver:"):
+            driver = line.split(":", 1)[1].strip()
+        elif line.startswith("Endpoint:"):
+            endpoints.append(line.split(":", 1)[1].strip())
+    details = {"driver": driver, "endpoints": endpoints}
+    if driver != "docker":
+        return (
+            False,
+            f"active buildx builder uses driver {driver!r}, not the local docker driver",
+            details,
+        )
+    if not endpoints:
+        return False, "active buildx builder reported no endpoint", details
+    for endpoint in endpoints:
+        if endpoint in {"", "default"}:
+            continue
+        if not endpoint.startswith("unix:///"):
+            return False, f"buildx builder endpoint {endpoint!r} is not local", details
+        resolved = "unix://" + _resolve_endpoint_path(endpoint[len("unix://") :])
+        if resolved != session.endpoint:
+            return (
+                False,
+                f"buildx builder endpoint {resolved} is not the verified daemon",
+                details,
+            )
+    return True, "verified local docker-driver builder", details
+
+
+def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, list]:
+    error = _require_verified(session)
+    if error:
+        return False, error, []
     if not cfg["allow_host_buildkit_prune"]:
         return False, "host-wide BuildKit pruning is not explicitly enabled", []
+    ok, reason, _details = verify_buildx_builder(session)
+    if not ok:
+        return False, reason, []
     ok, reason = buildx_prune_supported(session)
     if not ok:
         return False, reason, []
@@ -734,5 +1040,5 @@ def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, lis
         "--max-used-space",
         f"{cfg['build_cache_keep_mib']}MiB",
     ]
-    proc = session.runner(command, timeout=1800, env=session.mutation_env())
+    proc = session.call(command, timeout=1800, mutating=True)
     return proc.returncode == 0, failure(proc) if proc.returncode else "", command
