@@ -13,6 +13,7 @@ from .util import (
     assert_no_symlink_ancestors,
     atomic_write_json,
     ensure_private_dir,
+    is_within,
     iso,
     load_json,
     utcnow,
@@ -48,13 +49,20 @@ def ensure_state_ready() -> None:
 
 def acquire_lock(path: Path | None = None, timeout: bool = False):
     target = Path(path) if path else config.lock_path()
+    if not (
+        is_within(target, config.base_dir()) or is_within(target, config.state_dir())
+    ):
+        raise MaintenanceError(
+            f"refusing maintenance lock outside the private installation root: {target}"
+        )
     assert_no_symlink_ancestors(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
         raise MaintenanceError(f"refusing symlinked lock file: {target}")
     handle = None
     try:
-        handle = open(target, "a+", encoding="utf-8")
+        fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, "r+", encoding="utf-8")
         os.chmod(target, 0o600)
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if not timeout else 0)
         fcntl.flock(handle, flags)
@@ -62,6 +70,7 @@ def acquire_lock(path: Path | None = None, timeout: bool = False):
         close_lock(handle)
         raise MaintenanceError("another maintenance run holds the lock")
     except OSError as exc:
+        close_lock(handle)
         raise MaintenanceError(f"could not acquire maintenance lock: {exc}")
     handle.seek(0)
     handle.truncate()

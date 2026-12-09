@@ -91,9 +91,17 @@ def adopt(
     thread = snapshot.threads.get(task_id)
     if thread is None:
         raise MaintenanceError("task id is not present in T3 state")
-    retired, reason = snapshot.task_retired(task_id)
-    if not retired:
-        raise MaintenanceError(f"refusing to adopt for a non-retired task: {reason}")
+    retired, retirement_reason = snapshot.task_retired(task_id)
+    if retired:
+        adoption_basis = retirement_reason
+    else:
+        completed, completion_reason = snapshot.task_completed(task_id)
+        if not completed:
+            raise MaintenanceError(
+                "refusing to adopt for a non-retired, non-completed task: "
+                f"{retirement_reason}; {completion_reason}"
+            )
+        adoption_basis = completion_reason
 
     raw = _inspect_one(session, kind, reference)
     identity, live_name = _identity(kind, raw)
@@ -103,13 +111,26 @@ def adopt(
         )
     if kind == "volume" and reference != identity:
         raise MaintenanceError("volume adoption requires the exact volume name")
+    active_release = registry.active_release(kind, identity)
+    if active_release is not None:
+        raise MaintenanceError(
+            f"resource has an active ownership release {active_release.release_id}; "
+            "revoke it before adopting the resource again"
+        )
+    existing = registry.get(kind, identity)
     labels = _labels(
         (raw.get("Config") or {}).get("Labels")
         if kind in {"container", "image"}
         else raw.get("Labels")
     )
     ownership = resolve_ownership(
-        kind, identity, labels, cfg, registry, session.daemon_id
+        kind,
+        identity,
+        labels,
+        cfg,
+        registry,
+        session.daemon_id,
+        require_daemon_binding=(existing is None or existing.daemon_id is not None),
     )
     if ownership.conflict or ownership.malformed:
         raise MaintenanceError(
@@ -119,8 +140,41 @@ def adopt(
         raise MaintenanceError(
             "resource already carries ownership for a different task; refusing to hijack it"
         )
-    existing = registry.get(kind, identity)
     if existing is not None:
+        if existing.task_id != task_id:
+            raise MaintenanceError(
+                "resource is already adopted by a different task; refusing to rebind it"
+            )
+        if existing.daemon_id is None:
+            record = OwnershipRecord(
+                kind=existing.kind,
+                id=existing.id,
+                name=live_name or existing.name,
+                task_id=existing.task_id,
+                role=existing.role,
+                owner=existing.owner,
+                adopted_at=existing.adopted_at,
+                disposable=existing.disposable,
+                daemon_id=session.daemon_id,
+            )
+            result = {
+                "result": "planned" if not apply else "rebound",
+                "applied": False,
+                "kind": kind,
+                "id": identity,
+                "name": record.name,
+                "task_id": existing.task_id,
+                "role": existing.role,
+                "previous_daemon_id": None,
+                "daemon_id": session.daemon_id,
+                "adoption_basis": adoption_basis,
+            }
+            if apply:
+                registry.put(record, allow_unbound_upgrade=True)
+                registry.save()
+                result["applied"] = True
+                result["registry"] = str(registry.path)
+            return result
         return {
             "result": "already-adopted",
             "applied": False,
@@ -149,6 +203,7 @@ def adopt(
         "name": record.name,
         "task_id": task_id,
         "role": role,
+        "adoption_basis": adoption_basis,
         "source_ownership": ownership.to_dict(),
     }
     if apply:

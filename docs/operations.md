@@ -96,9 +96,12 @@ permanent rollback does not depend on the checkout that performed the install.
 ## Release a completed task's resource
 
 Use this when a task is finished and its thread history should be preserved, but
-the adopted resource no longer needs ownership:
+the adopted resource no longer needs ownership. A completed, non-live task can
+be adopted explicitly for this purpose even before the thread is deleted:
 
 ```sh
+sudo t3-maintenance adopt --kind container --name <exact-name> \
+  --task-id <completed-task-id> --role test --apply
 sudo t3-maintenance release --kind container --name <exact-name> \
   --task-id <completed-task-id> --reason "task completed; keep history" --dry-run
 sudo t3-maintenance release --kind container --id <full-immutable-id> \
@@ -107,8 +110,10 @@ sudo t3-maintenance release --kind container --id <full-immutable-id> \
 
 Release requires an adopted registry record, an exact resource identity, a
 terminal non-live task and a non-empty reason. It removes ownership only; it
-never deletes the Docker resource or T3 history. Inspect the ledger with
-`t3-maintenance resources`. Revoke a mistake:
+never deletes the Docker resource or T3 history. While a release is active the
+resource is reported as protected even if it still carries ownership labels,
+and it cannot be re-adopted until the release is revoked. Inspect the ledger
+with `t3-maintenance resources`. Revoke a mistake:
 
 ```sh
 sudo t3-maintenance release --revoke <release-id> --by operator --apply

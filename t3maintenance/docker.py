@@ -39,7 +39,33 @@ def _peer_credentials(peer: socket.socket):
     )
 
 
-def _socket_owner_pids(path: str) -> set[int]:
+def _socket_inodes(path: str, net_unix: str | None = None) -> set[str]:
+    """Return every inode advertised for a Unix socket path.
+
+    A replaced or stale listener can leave more than one entry with the same
+    pathname in ``/proc/net/unix``. Considering all of them avoids trusting a
+    single stale lead.
+    """
+    if net_unix is None:
+        try:
+            with open("/proc/net/unix", encoding="utf-8") as handle:
+                net_unix = handle.read()
+        except OSError:
+            return set()
+    inodes = set()
+    for line in net_unix.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[7] == path:
+            inodes.add(fields[6])
+    return inodes
+
+
+def _socket_owner_pids(
+    path: str,
+    *,
+    proc_root: Path = Path("/proc"),
+    net_unix: str | None = None,
+) -> set[int]:
     """Find processes holding the listening socket for a Unix socket path.
 
     systemd socket activation makes ``SO_PEERCRED`` report PID 1 even though
@@ -47,21 +73,16 @@ def _socket_owner_pids(path: str) -> set[int]:
     the socket inode back to its file descriptors lets us verify the real
     daemon instead of trusting the inherited-socket peer id alone.
     """
-    inode = None
+    inodes = _socket_inodes(path, net_unix=net_unix)
+    if not inodes:
+        return set()
+    markers = {f"socket:[{inode}]" for inode in inodes}
+    owners = set()
     try:
-        with open("/proc/net/unix", encoding="utf-8") as handle:
-            for line in handle:
-                fields = line.split()
-                if len(fields) >= 8 and fields[7] == path:
-                    inode = fields[6]
-                    break
+        entries = list(proc_root.iterdir())
     except OSError:
         return set()
-    if not inode:
-        return set()
-    marker = f"socket:[{inode}]"
-    owners = set()
-    for entry in Path("/proc").iterdir():
+    for entry in entries:
         if not entry.name.isdigit():
             continue
         try:
@@ -70,7 +91,7 @@ def _socket_owner_pids(path: str) -> set[int]:
             continue
         for descriptor in descriptors:
             try:
-                if os.readlink(descriptor) == marker:
+                if os.readlink(descriptor) in markers:
                     owners.add(int(entry.name))
                     break
             except OSError:
@@ -78,14 +99,22 @@ def _socket_owner_pids(path: str) -> set[int]:
     return owners
 
 
-def _daemon_process_reason(pid: int, binary: Path, binary_info) -> tuple[bool, str]:
+def _daemon_process_reason(
+    pid: int,
+    binary: Path,
+    binary_info,
+    *,
+    proc_root: Path = Path("/proc"),
+    self_proc: Path = Path("/proc/self"),
+) -> tuple[bool, str]:
+    base = proc_root / str(pid)
     try:
-        peer_exe = os.stat(f"/proc/{pid}/exe")
-        peer_binary = Path(os.readlink(f"/proc/{pid}/exe"))
-        peer_mount = os.stat(f"/proc/{pid}/ns/mnt")
-        self_mount = os.stat("/proc/self/ns/mnt")
-        peer_root = os.stat(f"/proc/{pid}/root")
-        self_root = os.stat("/proc/self/root")
+        peer_exe = os.stat(base / "exe")
+        peer_binary = Path(os.readlink(base / "exe"))
+        peer_mount = os.stat(base / "ns/mnt")
+        self_mount = os.stat(self_proc / "ns/mnt")
+        peer_root = os.stat(base / "root")
+        self_root = os.stat(self_proc / "root")
     except OSError as exc:
         return False, f"could not inspect candidate daemon pid {pid}: {exc}"
     same_file = False
@@ -110,7 +139,13 @@ def _daemon_process_reason(pid: int, binary: Path, binary_info) -> tuple[bool, s
 
 
 def verify_local_daemon(
-    endpoint: str, expected_binary: Path | None = None
+    endpoint: str,
+    expected_binary: Path | None = None,
+    *,
+    proc_root: Path = Path("/proc"),
+    self_proc: Path = Path("/proc/self"),
+    peer_factory=None,
+    net_unix: str | None = None,
 ) -> tuple[bool, str]:
     """Verify the Unix socket peer is the native root-owned dockerd.
 
@@ -128,31 +163,36 @@ def verify_local_daemon(
         return False, "peer verification only supports local unix sockets"
     path = endpoint[len("unix://") :]
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-            peer.settimeout(5)
-            peer.connect(path)
-            pid, uid, _gid = _peer_credentials(peer)
+        if peer_factory is not None:
+            pid, uid, _gid = peer_factory(path)
+        else:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.settimeout(5)
+                peer.connect(path)
+                pid, uid, _gid = _peer_credentials(peer)
     except (OSError, struct.error) as exc:
         return False, f"could not inspect Docker socket peer: {exc}"
     if uid != 0:
         return False, "Docker socket peer is not owned by root"
     binary = Path(expected_binary or DOCKERD_BINARY)
     try:
-        binary_info = binary.stat(follow_symlinks=False)
+        binary_info = os.stat(binary, follow_symlinks=False)
     except OSError as exc:
         return False, f"could not stat native dockerd binary {binary}: {exc}"
     if not stat.S_ISREG(binary_info.st_mode) or binary_info.st_uid != 0:
         return False, f"{binary} is not a root-owned regular file"
     if binary_info.st_mode & 0o022:
         return False, f"{binary} is writable by group or others"
-    candidates = _socket_owner_pids(path)
+    candidates = _socket_owner_pids(path, proc_root=proc_root, net_unix=net_unix)
     if pid > 0:
         candidates.add(pid)
     if not candidates:
         return False, "Docker socket peer reported no inspectable process"
     reasons = []
     for candidate in sorted(candidates):
-        ok, reason = _daemon_process_reason(candidate, binary, binary_info)
+        ok, reason = _daemon_process_reason(
+            candidate, binary, binary_info, proc_root=proc_root, self_proc=self_proc
+        )
         if ok:
             return True, reason
         reasons.append(reason)
@@ -172,6 +212,7 @@ class DockerSession:
     daemon_name: str | None = None
     server_version: str | None = None
     peer_reason: str = ""
+    peer_checker: object = None
     errors: list[str] = field(default_factory=list)
 
     def __post_init__(self):
@@ -205,6 +246,7 @@ class DockerSession:
             return self.status()
         self.readable = True
         checker = peer_checker or verify_local_daemon
+        self.peer_checker = checker
         try:
             local, reason = checker(endpoint)
         except Exception as exc:  # fail closed on any verifier defect
@@ -297,6 +339,17 @@ class DockerSession:
             self.daemon_id, self.daemon_name, self.root_dir = previous
             raise DockerError(
                 "Docker daemon identity changed since verification; refusing to mutate"
+            )
+        checker = self.peer_checker or verify_local_daemon
+        try:
+            local, reason = checker(self.endpoint)
+        except Exception as exc:  # fail closed on any verifier defect
+            local, reason = False, f"peer verifier failed: {exc}"
+        if not local:
+            self.peer_reason = reason
+            raise DockerError(
+                "Docker socket locality could not be re-verified before mutation: "
+                f"{reason}"
             )
         return info
 
@@ -407,6 +460,7 @@ class Ownership:
     disposable: bool = False
     malformed: bool = False
     conflict: bool = False
+    released: bool = False
     reason: str = ""
 
     def to_dict(self) -> dict:
@@ -418,6 +472,7 @@ class Ownership:
             "disposable": self.disposable,
             "malformed": self.malformed,
             "conflict": self.conflict,
+            "released": self.released,
             "reason": self.reason,
         }
 
@@ -474,6 +529,15 @@ def resolve_ownership(
         return Ownership(
             malformed=True,
             reason="ownership registry is unavailable or corrupt; deletion blocked",
+        )
+    release = registry.active_release(kind, resource_id)
+    if release is not None:
+        return Ownership(
+            released=True,
+            reason=(
+                f"active ownership release {release.release_id}; resource is "
+                "report-only until the release is revoked"
+            ),
         )
     by_label = _label_ownership(kind, labels, cfg)
     record = registry.get(kind, resource_id)

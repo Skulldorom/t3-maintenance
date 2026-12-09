@@ -305,7 +305,9 @@ class Registry:
             return None
         return self.resources.get(self.key(kind, resource_id))
 
-    def put(self, record: OwnershipRecord) -> None:
+    def put(
+        self, record: OwnershipRecord, *, allow_unbound_upgrade: bool = False
+    ) -> None:
         if self.load_failed:
             raise RegistryError(
                 "ownership registry could not be loaded; refusing to overwrite it"
@@ -317,7 +319,7 @@ class Registry:
         if existing and existing.to_dict() != record.to_dict():
             previous = existing.to_dict()
             candidate = record.to_dict()
-            if previous.get("daemon_id") is None and candidate.get("daemon_id"):
+            if allow_unbound_upgrade and previous.get("daemon_id") is None:
                 previous.pop("daemon_id", None)
                 candidate.pop("daemon_id", None)
                 if previous == candidate:

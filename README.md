@@ -46,7 +46,8 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   and BuildKit action for that sweep; independent cache stages may continue.
 - **Auditable, revocable release.** A completed task can be explicitly released
   from a specific adopted resource without deleting the resource or T3
-  history. Releases are recorded and can be revoked.
+  history. An active release protects the resource from label-based ownership
+  and re-adoption until it is revoked; releases are recorded and revocable.
 - **Transactional installation.** Shutdown is verified, activation and a health
   check must pass, and the prior files and service state are restored on any
   failure. The installed `rollback.sh` and backups make recovery independent of

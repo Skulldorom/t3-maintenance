@@ -33,13 +33,15 @@ The implementation enforces these rules in code, not documentation alone:
 | Socket peer is a proxy or not the native `dockerd` | Metadata-only; no Docker mutation. |
 | Peer is in a different mount or root namespace | Metadata-only; no Docker mutation. |
 | `docker info` fails, or root dir or daemon identity is malformed | Docker verification fails. |
-| Daemon identity changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
+| Daemon identity or socket locality changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
 | Docker inspect output is malformed or short | Inventory fails; no mutation. |
 | Registry JSON is corrupt, duplicate-keyed or schema-mismatched | Load fails; ownership-sensitive deletion blocked. |
 | Registry key and immutable ID disagree | Load fails; deletion blocked. |
 | Registry ID is a short prefix or arbitrary string | Load or command rejected. |
 | Registry record belongs to another daemon | Conflict; resource protected. |
 | Registry record has no daemon binding | Untrusted for cleanup; release and re-adopt. |
+| Lock path is outside the private installation root or has a symlinked ancestor | Lock acquisition refused. |
+| Installer bin/systemd path has a symlinked ancestor before removal | Removal refused; target preserved. |
 | Registry record has no live resource | Reported stale; never deleted automatically. |
 | T3 database missing or schema incomplete | Snapshot unverified; owned resources protected. |
 | Thread payload malformed | Snapshot unverified; fail closed. |
@@ -57,7 +59,8 @@ The implementation enforces these rules in code, not documentation alone:
 Inventory is a snapshot, so every action performs a just-in-time recheck. For
 Docker resources, immediately before the action:
 
-1. the daemon identity is re-read and compared with the verified daemon;
+1. the daemon identity is re-read and compared with the verified daemon, and
+   the socket peer is re-proven to be the native local `dockerd`;
 2. the ownership registry and T3 snapshot are re-read from authoritative
    sources and any inability to verify them fails closed;
 3. containers are re-inspected and re-evaluated for running state, stop time,
@@ -134,9 +137,11 @@ forwarded sockets, rootless daemons and containerized daemons.
 validates exact resource identity, registry adoption, task match, fresh T3 state
 and a non-empty reason. It removes the ownership record, never deletes the
 resource or T3 history, writes an auditable ledger entry with the prior record,
-and is revocable. A release does not make an archived or completed thread
-eligible for cleanup; deletion still requires a verified deletion timestamp and
-the retirement grace period.
+and is revocable. While the release is active it is a negative ownership marker:
+the resource is reported as protected even if ownership labels remain, and
+re-adoption is refused until the release is revoked. A release does not make an
+archived or completed thread eligible for cleanup; deletion still requires a
+verified deletion timestamp and the retirement grace period.
 
 ## BuildKit gate
 

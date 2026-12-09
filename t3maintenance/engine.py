@@ -606,7 +606,9 @@ def _eligible_owned_actions(ctx: Context, report: dict, inv, stage: str) -> None
                 else f"docker image rm {item.id}",
             }
             _append_action(report, action)
-        elif ownership and (ownership.malformed or ownership.conflict):
+        elif ownership and (
+            ownership.malformed or ownership.conflict or ownership.released
+        ):
             report["ownership_decisions"].append(
                 {
                     "kind": kind,

@@ -482,6 +482,13 @@ class BaseCase(unittest.TestCase):
         self.env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def real_verify_local_daemon(self):
+        """Return the unpatched verifier for tests of the security boundary."""
+        self.peer_patch.stop()
+        from t3maintenance import docker
+
+        return docker.verify_local_daemon
+
     def write_config(self, **overrides):
         cfg = copy.deepcopy(config.DEFAULT_CONFIG)
         cfg["docker"]["allowed_endpoints"] = [f"unix://{self.runner.socket}"]
@@ -943,6 +950,90 @@ class DockerOwnershipTests(BaseCase):
             self.assertIn(os.getpid(), _socket_owner_pids(str(path)))
         finally:
             server.close()
+
+    def test_socket_inodes_considers_every_duplicate_entry(self):
+        from t3maintenance.docker import _socket_inodes
+
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 11111 /run/docker.sock\n"
+            "0000: 00000002 00000000 00010000 0001 01 22222 /run/docker.sock\n"
+        )
+        self.assertEqual(
+            _socket_inodes("/run/docker.sock", net_unix=net_unix),
+            {"11111", "22222"},
+        )
+
+    def test_socket_owner_resolution_considers_all_inodes(self):
+        from t3maintenance.docker import _socket_owner_pids
+
+        proc = self.tmp / "proc"
+        for pid, inode in ((4242, "11111"), (4243, "22222")):
+            fd = proc / str(pid) / "fd"
+            fd.mkdir(parents=True)
+            (fd / "0").symlink_to(f"socket:[{inode}]")
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 11111 /run/docker.sock\n"
+            "0000: 00000002 00000000 00010000 0001 01 22222 /run/docker.sock\n"
+        )
+        self.assertEqual(
+            _socket_owner_pids("/run/docker.sock", proc_root=proc, net_unix=net_unix),
+            {4242, 4243},
+        )
+
+    def test_verify_local_daemon_rejects_non_dockerd_socket_owner(self):
+        import socket as socket_module
+
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        path = self.tmp / "not-docker.sock"
+        server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        try:
+            server.bind(str(path))
+            server.listen(1)
+            binary = self.tmp / "fake-dockerd"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            ok, reason = verify_local_daemon(
+                f"unix://{path}",
+                expected_binary=binary,
+            )
+        finally:
+            server.close()
+        self.assertFalse(ok)
+        self.assertIn("not the native dockerd binary", reason)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires root-owned fixture files")
+    def test_verify_local_daemon_proves_executable_and_namespaces(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        proc = self.tmp / "proc"
+        self_proc = self.tmp / "selfproc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        pid = 4242
+        proc_pid = proc / str(pid)
+        (proc_pid / "ns").mkdir(parents=True)
+        (self_proc / "ns").mkdir(parents=True)
+        self_mount = self_proc / "ns" / "mnt"
+        self_mount.write_text("")
+        os.link(self_mount, proc_pid / "ns" / "mnt")
+        self_root = self_proc / "root"
+        self_root.mkdir()
+        (proc_pid / "root").symlink_to(self_root)
+        (proc_pid / "exe").symlink_to(binary)
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self_proc,
+            peer_factory=lambda _path: (pid, 0, 0),
+            net_unix="",
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn(f"process {pid}", reason)
 
     def test_buildx_builder_must_be_local_docker_driver(self):
         from t3maintenance.docker import verify_buildx_builder
@@ -1785,6 +1876,25 @@ class CleanupTests(BaseCase):
             self.assertNotIn(call[:2], (["docker", "stop"], ["docker", "kill"]))
             self.assertNotIn(call[:2], (["docker", "restart"], ["docker", "update"]))
 
+    def test_only_buildkit_opt_in_uses_force(self):
+        cfg = self.write_config(
+            automatic_cleanup=True,
+            lifecycle_dry_run=False,
+            allow_host_buildkit_prune=True,
+            automatic_stages={"docker-build-cache": True},
+        )
+        ctx = self.ctx(cfg)
+        engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        force_calls = [call for call in self.runner.calls if "--force" in call]
+        self.assertEqual(len(force_calls), 1, self.runner.calls)
+        self.assertEqual(force_calls[0][:3], ["docker", "buildx", "prune"])
+
 
 class ReportingTests(BaseCase):
     def test_audit_persists_private_report(self):
@@ -1793,6 +1903,18 @@ class ReportingTests(BaseCase):
         self.assertTrue(reporting.report_path("audit").exists())
         self.assertEqual(reporting.report_path("audit").stat().st_mode & 0o777, 0o600)
         self.assertIn("report_only", report["worktrees"])
+
+    def test_lock_refuses_symlinked_ancestor_and_outside_path(self):
+        real = self.base / "real-state"
+        real.mkdir()
+        link = self.base / "linked-state"
+        link.symlink_to(real)
+        with self.assertRaises(MaintenanceError):
+            reporting.acquire_lock(link / "maintenance.lock")
+        self.assertFalse((real / "maintenance.lock").exists())
+        with self.assertRaises(MaintenanceError):
+            reporting.acquire_lock(self.tmp / "outside.lock")
+        self.assertFalse((self.tmp / "outside.lock").exists())
 
     def test_critical_warning_cooldown(self):
         cfg = self.write_config(critical_cooldown_minutes=60)
@@ -2377,6 +2499,124 @@ class ReleaseTests(BaseCase):
         self.assertEqual(counts["recently_updated"], 1)
         self.assertEqual(counts["resumable"], 1)
 
+    def test_release_prevents_cleanup_reattaching_label_ownership(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.adopted()
+        released = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        self.assertEqual(released["result"], "released")
+        now = utcnow()
+        thread = ThreadState(
+            id="task-done",
+            updated_at=now - timedelta(hours=48),
+            deleted_at=now - timedelta(hours=48),
+            archived=True,
+            latest_run_status="completed",
+        )
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            threads={"task-done": thread},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        ctx = self.ctx(cfg, snapshot=snapshot)
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "c" * 64 and action["status"] == "protected"
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+
+    def test_adopt_refuses_resource_with_active_release(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.adopted()
+        release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        with self.assertRaises(MaintenanceError):
+            adopt(
+                "container",
+                "release-me",
+                "task-done",
+                "test",
+                cfg,
+                Registry.load(registry.path),
+                session,
+                self.completed_snapshot(),
+                apply=True,
+            )
+        self.assertIsNone(Registry.load(registry.path).get("container", "c" * 64))
+
+    def test_adopt_completed_task_enables_documented_release_workflow(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.registry()
+        adopted = adopt(
+            "container",
+            "release-me",
+            "task-done",
+            "test",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        self.assertTrue(adopted["applied"])
+        self.assertIn("terminal run", adopted["adoption_basis"])
+        released = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            Registry.load(registry.path),
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        self.assertEqual(released["result"], "released")
+
 
 class InstallationTests(BaseCase):
     def source(self):
@@ -2625,6 +2865,18 @@ class InstallationTests(BaseCase):
             [str(source / "install.sh")], text=True, capture_output=True, env=env
         )
         self.assertNotEqual(result.returncode, 0)
+
+    def test_uninstall_refuses_symlinked_bin_directory(self):
+        import installer
+
+        source = self.source()
+        self.assertEqual(self.run_script(source, "install.sh").returncode, 0)
+        real = self.tmp / "real-bin"
+        self.bin.rename(real)
+        self.bin.symlink_to(real)
+        with self.assertRaises(MaintenanceError):
+            installer.uninstall()
+        self.assertTrue((real / "t3-maintenance").exists())
 
     def test_uninstall_refuses_symlinked_base(self):
         source = self.source()

@@ -227,6 +227,17 @@ def _health_check(base: Path, bin_dir: Path, expected: str | None = None) -> Non
         raise MaintenanceError(f"installed launcher is missing or unsafe: {launcher}")
 
 
+def _safe_unlink(target: Path) -> None:
+    """Remove a managed file without following a symlinked leaf or ancestor."""
+    target = Path(target)
+    if not target.exists() and not target.is_symlink():
+        return
+    assert_no_symlink_ancestors(target)
+    if target.is_symlink():
+        raise MaintenanceError(f"refusing to remove symlinked path: {target}")
+    target.unlink()
+
+
 def _copy_file(source: Path, target: Path, mode: int) -> None:
     data = source.read_bytes()
     assert_no_symlink_ancestors(target)
@@ -446,9 +457,7 @@ def _remove_fresh_service_artifacts(base: Path) -> None:
     _run_systemctl("disable", "--now", "t3-maintenance.timer")
     _run_systemctl("stop", "t3-maintenance.service")
     for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
-        target = install_systemd() / unit
-        if target.exists() and not target.is_symlink():
-            target.unlink()
+        _safe_unlink(install_systemd() / unit)
     launcher = install_bin() / "t3-maintenance"
     if launcher.exists() and not launcher.is_symlink():
         try:
@@ -456,7 +465,7 @@ def _remove_fresh_service_artifacts(base: Path) -> None:
         except OSError:
             text = ""
         if str(base / "t3-maintenance.py") in text:
-            launcher.unlink()
+            _safe_unlink(launcher)
     _run_systemctl("daemon-reload")
 
 
@@ -622,9 +631,7 @@ def _restore_backup(base: Path, backup: Path) -> None:
     for name in ("t3-maintenance.service", "t3-maintenance.timer"):
         if name in backup_units:
             continue
-        target = install_systemd() / name
-        if target.exists() and not target.is_symlink():
-            target.unlink()
+        _safe_unlink(install_systemd() / name)
     launcher = backup / "bin" / "t3-maintenance"
     restored_launcher = False
     if launcher.exists():
@@ -638,7 +645,7 @@ def _restore_backup(base: Path, backup: Path) -> None:
             except OSError:
                 text = ""
             if str(base / "t3-maintenance.py") in text:
-                target.unlink()
+                _safe_unlink(target)
     _run_systemctl("daemon-reload")
 
 
@@ -774,11 +781,7 @@ def uninstall() -> dict:
         _run_systemctl("disable", "--now", "t3-maintenance.timer")
         _run_systemctl("stop", "t3-maintenance.service")
         for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
-            target = install_systemd() / unit
-            if target.exists():
-                if target.is_symlink():
-                    raise MaintenanceError(f"refusing symlinked unit: {target}")
-                target.unlink()
+            _safe_unlink(install_systemd() / unit)
         launcher = install_bin() / "t3-maintenance"
         if launcher.exists():
             if launcher.is_symlink():
@@ -793,7 +796,7 @@ def uninstall() -> dict:
                 raise MaintenanceError(
                     f"refusing to remove launcher that does not reference {base}"
                 )
-            launcher.unlink()
+            _safe_unlink(launcher)
         _run_systemctl("daemon-reload")
         _run_systemctl("reset-failed", "t3-maintenance.service")
     finally:
