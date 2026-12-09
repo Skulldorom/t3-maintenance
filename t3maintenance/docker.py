@@ -528,13 +528,16 @@ def instance_token(kind: str, raw: dict) -> str | None:
     return f"{kind}:{created}"
 
 
-def _verify_instance_token(kind: str, record, live_token: str | None) -> str | None:
+def _verify_instance_token(
+    kind: str, record, live_token: str | None, allow_legacy_repair: bool = False
+) -> str | None:
     """Return an error when a record cannot prove the live instance identity."""
     if record.instance_token is None:
-        if kind == "image":
+        if kind == "image" and not allow_legacy_repair:
             return "image record predates instance identity; re-adopt it explicitly"
         # Containers and networks have random immutable IDs, so a legacy record
-        # without a creation token is still bound to one exact resource.
+        # without a creation token is still bound to one exact resource. An
+        # explicit re-adoption may also repair a legacy image record.
         return None
     if live_token is None:
         return "live Docker instance identity is unavailable"
@@ -619,6 +622,7 @@ def resolve_ownership(
     daemon_id: str | None = None,
     require_daemon_binding: bool = True,
     live_instance_token: str | None = None,
+    allow_legacy_instance_repair: bool = False,
 ) -> Ownership:
     if registry.load_failed:
         return Ownership(
@@ -739,7 +743,12 @@ def resolve_ownership(
                 conflict=True,
                 reason="registry record was adopted from a different Docker daemon",
             )
-        token_error = _verify_instance_token(kind, record, live_instance_token)
+        token_error = _verify_instance_token(
+            kind,
+            record,
+            live_instance_token,
+            allow_legacy_repair=allow_legacy_instance_repair,
+        )
         if token_error:
             return Ownership(
                 malformed=True,

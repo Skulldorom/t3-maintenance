@@ -438,7 +438,8 @@ class BaseCase(unittest.TestCase):
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_threads (
-              provider_thread_id TEXT, thread_id TEXT, status TEXT);
+              provider_thread_id TEXT, thread_id TEXT, status TEXT,
+              payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2345,7 +2346,8 @@ class T3StateTests(BaseCase):
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_threads (
-              provider_thread_id TEXT, thread_id TEXT, status TEXT);
+              provider_thread_id TEXT, thread_id TEXT, status TEXT,
+              payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2480,7 +2482,8 @@ class T3StateTests(BaseCase):
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_threads (
-              provider_thread_id TEXT, thread_id TEXT, status TEXT);
+              provider_thread_id TEXT, thread_id TEXT, status TEXT,
+              payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2539,7 +2542,8 @@ class T3StateTests(BaseCase):
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_threads (
-              provider_thread_id TEXT, thread_id TEXT, status TEXT);
+              provider_thread_id TEXT, thread_id TEXT, status TEXT,
+              payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2569,8 +2573,13 @@ class T3StateTests(BaseCase):
             ("run", "task-settled", 1, "completed"),
         )
         conn.execute(
-            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?)",
-            ("provider-thread", "task-settled", "idle"),
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
+            (
+                "provider-thread",
+                "task-settled",
+                "idle",
+                json.dumps({"pendingBackgroundTasks": []}),
+            ),
         )
         conn.commit()
         conn.close()
@@ -2583,26 +2592,12 @@ class T3StateTests(BaseCase):
         self.assertIn("settled", reason)
 
         # An explicitly not-loaded provider thread is quiescent, and an empty
-        # background-task array with a false thread-wait flag is harmless.
+        # background-task array is harmless.
         conn = sqlite3.connect(db)
         conn.execute(
-            "UPDATE orchestration_v2_projection_provider_threads SET status = ?",
-            ("not_loaded",),
-        )
-        conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
-            (
-                json.dumps(
-                    {
-                        "settledAt": settled_at,
-                        "settledOverride": "settled",
-                        "archivedAt": None,
-                        "deletedAt": None,
-                        "pendingBackgroundTasks": [],
-                        "blockedOnThreadWait": False,
-                    }
-                ),
-            ),
+            "UPDATE orchestration_v2_projection_provider_threads SET status = ?, "
+            "payload_json = ?",
+            ("not_loaded", json.dumps({"pendingBackgroundTasks": []})),
         )
         conn.commit()
         conn.close()
@@ -2610,20 +2605,32 @@ class T3StateTests(BaseCase):
         self.assertTrue(snapshot.verified)
         self.assertTrue(snapshot.task_settled("task-settled")[0])
 
-        # Non-empty background work blocks settlement.
+        # Non-empty provider background work blocks settlement. T3 stores
+        # pendingBackgroundTasks on the provider thread, not the conversation.
         conn = sqlite3.connect(db)
         conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = ?",
+            (json.dumps({"pendingBackgroundTasks": [{"taskId": "bg"}]}),),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        # One live provider thread cannot be hidden by a quiescent sibling.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET "
+            "status = 'idle', payload_json = ?",
+            (json.dumps({"pendingBackgroundTasks": []}),),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)",
             (
-                json.dumps(
-                    {
-                        "settledAt": settled_at,
-                        "settledOverride": "settled",
-                        "archivedAt": None,
-                        "deletedAt": None,
-                        "pendingBackgroundTasks": [{"taskId": "bg"}],
-                    }
-                ),
+                "provider-thread-2",
+                "task-settled",
+                "active",
+                json.dumps({"pendingBackgroundTasks": []}),
             ),
         )
         conn.commit()
@@ -2631,22 +2638,15 @@ class T3StateTests(BaseCase):
         snapshot = load_t3_snapshot(cfg=self.write_config())
         self.assertFalse(snapshot.task_settled("task-settled")[0])
 
-        # A thread blocked on a wait can still resume and is not settled.
+        # Malformed provider background work fails closed.
         conn = sqlite3.connect(db)
         conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
-            (
-                json.dumps(
-                    {
-                        "settledAt": settled_at,
-                        "settledOverride": "settled",
-                        "archivedAt": None,
-                        "deletedAt": None,
-                        "pendingBackgroundTasks": [],
-                        "blockedOnThreadWait": True,
-                    }
-                ),
-            ),
+            "DELETE FROM orchestration_v2_projection_provider_threads "
+            "WHERE provider_thread_id = 'provider-thread-2'"
+        )
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = ?",
+            (json.dumps({"pendingBackgroundTasks": {"not": "an array"}}),),
         )
         conn.commit()
         conn.close()
@@ -2655,17 +2655,8 @@ class T3StateTests(BaseCase):
 
         conn = sqlite3.connect(db)
         conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
-            (
-                json.dumps(
-                    {
-                        "settledAt": settled_at,
-                        "settledOverride": "settled",
-                        "archivedAt": None,
-                        "deletedAt": None,
-                    }
-                ),
-            ),
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = ?",
+            (json.dumps({"pendingBackgroundTasks": []}),),
         )
         conn.commit()
         conn.close()
@@ -2674,6 +2665,16 @@ class T3StateTests(BaseCase):
         conn.execute(
             "UPDATE orchestration_v2_projection_provider_threads SET status = ?",
             ("active",),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        # An empty provider status is unknown and fails closed.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET status = ''"
         )
         conn.commit()
         conn.close()
@@ -2840,6 +2841,72 @@ class AdoptionTests(BaseCase):
         self.assertFalse(ownership.conflict, ownership.reason)
         self.assertTrue(ownership.owned)
         self.assertFalse(ownership.disposable)
+
+    def test_adopt_repairs_legacy_image_record(self):
+        cfg = self.write_config()
+        identity = "sha256:" + "b" * 64
+        self.runner.add_image(
+            identity, labels=owned_labels(kind="image", task="task-done")
+        )
+        legacy = OwnershipRecord(
+            kind="image",
+            id=identity,
+            name="example:latest",
+            task_id="task-done",
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+            instance_token=None,
+        )
+        registry = self.registry([legacy])
+        session = self.session(cfg)
+        now = utcnow()
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            threads={
+                "task-done": ThreadState(
+                    id="task-done",
+                    updated_at=now - timedelta(hours=48),
+                    latest_run_status="completed",
+                )
+            },
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        planned = adopt(
+            "image",
+            "example:latest",
+            "task-done",
+            "test",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=False,
+        )
+        self.assertEqual(planned["result"], "planned")
+        self.assertTrue(planned["instance_token_repaired"])
+        repaired = adopt(
+            "image",
+            "example:latest",
+            "task-done",
+            "test",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        self.assertEqual(repaired["result"], "rebound")
+        loaded = Registry.load(registry.path)
+        record = loaded.get("image", identity)
+        self.assertIsNotNone(record)
+        self.assertEqual(
+            record.instance_token,
+            instance_token("image", self.runner.images[0]),
+        )
 
 
 class ReleaseTests(BaseCase):

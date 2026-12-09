@@ -24,8 +24,26 @@ REQUIRED_TABLES = {
     },
     "orchestration_v2_projection_runs": {"thread_id", "ordinal", "status"},
     "orchestration_v2_projection_provider_sessions": {"thread_id", "status"},
-    "orchestration_v2_projection_provider_threads": {"thread_id", "status"},
+    "orchestration_v2_projection_provider_threads": {
+        "thread_id",
+        "status",
+        "payload_json",
+    },
     "orchestration_v2_projection_runtime_requests": {"thread_id", "status"},
+}
+
+# Provider-thread states that prove execution has stopped. Anything else
+# (active, running, starting or an unrecognised value) fails closed.
+QUIESCENT_PROVIDER_STATES = {
+    "closed",
+    "completed",
+    "error",
+    "errored",
+    "failed",
+    "idle",
+    "not_loaded",
+    "ready",
+    "stopped",
 }
 
 
@@ -45,7 +63,6 @@ class ThreadState:
     session_running: bool = False
     pending_request: bool = False
     pending_background: bool = False
-    blocked_on_thread_wait: bool = False
 
     @property
     def provider_active(self) -> bool:
@@ -54,17 +71,7 @@ class ThreadState:
         # has stopped, so it fails closed.
         if self.provider_status is None:
             return False
-        return self.provider_status not in {
-            "closed",
-            "completed",
-            "error",
-            "errored",
-            "failed",
-            "idle",
-            "not_loaded",
-            "ready",
-            "stopped",
-        }
+        return self.provider_status not in QUIESCENT_PROVIDER_STATES
 
     @property
     def live_activity(self) -> bool:
@@ -157,8 +164,6 @@ class T3Snapshot:
             return False, "task still has live activity"
         if thread.pending_background:
             return False, "task still has pending background work"
-        if thread.blocked_on_thread_wait:
-            return False, "task is blocked on a thread wait"
         status = (thread.latest_run_status or "").lower()
         if not status or status not in TERMINAL_RUN_STATES:
             return False, "task has no verified terminal run state"
@@ -278,13 +283,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "json_extract(payload_json, '$.settledAt') AS settled_at, "
             "json_extract(payload_json, '$.settledOverride') AS settled_override, "
             "json_extract(payload_json, '$.unsettledAt') AS unsettled_at, "
-            "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until, "
-            "json_type(payload_json, '$.pendingBackgroundTasks') "
-            "AS pending_background_type, "
-            "json_array_length(payload_json, '$.pendingBackgroundTasks') "
-            "AS pending_background_count, "
-            "json_extract(payload_json, '$.blockedOnThreadWait') "
-            "AS blocked_on_thread_wait "
+            "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until "
             "FROM orchestration_v2_projection_threads"
         ).fetchall():
             updated = parse_timestamp(row["updated_at"])
@@ -313,17 +312,6 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 raise ValueError(
                     f"thread {row['thread_id']} has an unknown settlement override"
                 )
-            pending_background_type = row["pending_background_type"]
-            if pending_background_type not in (None, "array"):
-                raise ValueError(
-                    f"thread {row['thread_id']} background work is malformed"
-                )
-            pending_background = bool(row["pending_background_count"] or 0)
-            blocked_on_thread_wait = row["blocked_on_thread_wait"]
-            if blocked_on_thread_wait not in (None, 0, 1):
-                raise ValueError(
-                    f"thread {row['thread_id']} thread-wait flag is malformed"
-                )
             threads[row["thread_id"]] = ThreadState(
                 id=row["thread_id"],
                 updated_at=updated,
@@ -334,8 +322,6 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 unsettled_at=parse_timestamp(row["unsettled_at"]),
                 snoozed_until=parse_timestamp(row["snoozed_until"]),
                 worktree_path=worktree_path or None,
-                pending_background=bool(pending_background),
-                blocked_on_thread_wait=bool(blocked_on_thread_wait),
             )
         latest = {}
         for row in conn.execute(
@@ -360,11 +346,30 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             }:
                 thread.session_running = True
         for row in conn.execute(
-            "SELECT thread_id, status FROM orchestration_v2_projection_provider_threads"
+            "SELECT thread_id, status, "
+            "json_type(payload_json, '$.pendingBackgroundTasks') AS bg_type, "
+            "json_array_length(payload_json, '$.pendingBackgroundTasks') AS bg_count "
+            "FROM orchestration_v2_projection_provider_threads"
         ).fetchall():
             thread = threads.get(row["thread_id"])
-            if thread is not None:
-                thread.provider_status = str(row["status"] or "").lower() or None
+            if thread is None:
+                continue
+            # A conversation can have more than one provider thread. Aggregate
+            # conservatively: one live-looking status keeps the conversation
+            # live, and it can never be overwritten by a quiescent row. An empty
+            # status is unknown, not proof that execution stopped.
+            status = str(row["status"] or "").strip().lower() or "unknown"
+            if status not in QUIESCENT_PROVIDER_STATES:
+                thread.provider_status = status
+            elif thread.provider_status is None:
+                thread.provider_status = status
+            bg_type = row["bg_type"]
+            if bg_type not in (None, "array"):
+                raise ValueError(
+                    f"thread {row['thread_id']} provider background work is malformed"
+                )
+            if (row["bg_count"] or 0) > 0:
+                thread.pending_background = True
         for row in conn.execute(
             "SELECT thread_id FROM orchestration_v2_projection_runtime_requests "
             "WHERE status = 'pending'"

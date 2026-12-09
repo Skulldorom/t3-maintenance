@@ -137,6 +137,7 @@ def adopt(
         session.daemon_id,
         require_daemon_binding=(existing is None or existing.daemon_id is not None),
         live_instance_token=live_token,
+        allow_legacy_instance_repair=True,
     )
     if ownership.conflict or ownership.malformed:
         raise MaintenanceError(
@@ -198,11 +199,13 @@ def adopt(
         }
 
     if ownership.owned:
-        record_role = ownership.role
+        record_role = ownership.role or role
         record_disposable = ownership.disposable
     else:
         record_role = role
         record_disposable = True
+    if not isinstance(record_role, str) or not record_role:
+        raise MaintenanceError("adoption requires a non-empty role")
     record = OwnershipRecord(
         kind=kind,
         id=identity,
