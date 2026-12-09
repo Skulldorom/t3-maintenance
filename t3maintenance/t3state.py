@@ -105,6 +105,9 @@ class T3Snapshot:
         thread = self.threads.get(task_id)
         if thread is None:
             return False, "task is not present in T3 state"
+        now = utcnow()
+        if self.is_active(thread, now):
+            return False, "task is active or resumable"
         if thread.live_activity:
             return False, "task still has live activity"
         status = (thread.latest_run_status or "").lower()

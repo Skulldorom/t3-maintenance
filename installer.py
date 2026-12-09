@@ -227,15 +227,40 @@ def _health_check(base: Path, bin_dir: Path, expected: str | None = None) -> Non
         raise MaintenanceError(f"installed launcher is missing or unsafe: {launcher}")
 
 
-def _safe_unlink(target: Path) -> None:
-    """Remove a managed file without following a symlinked leaf or ancestor."""
+def _check_safe_removal(target: Path) -> None:
     target = Path(target)
     if not target.exists() and not target.is_symlink():
         return
     assert_no_symlink_ancestors(target)
     if target.is_symlink():
         raise MaintenanceError(f"refusing to remove symlinked path: {target}")
+
+
+def _safe_unlink(target: Path) -> None:
+    """Remove a managed file without following a symlinked leaf or ancestor."""
+    target = Path(target)
+    _check_safe_removal(target)
+    if not target.exists():
+        return
     target.unlink()
+
+
+def _verify_launcher_removal(base: Path) -> Path | None:
+    launcher = install_bin() / "t3-maintenance"
+    if not launcher.exists():
+        return None
+    if launcher.is_symlink():
+        raise MaintenanceError(f"refusing to remove symlinked launcher: {launcher}")
+    assert_no_symlink_ancestors(launcher)
+    try:
+        launcher_text = launcher.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MaintenanceError(f"could not verify launcher {launcher}: {exc}")
+    if str(base / "t3-maintenance.py") not in launcher_text:
+        raise MaintenanceError(
+            f"refusing to remove launcher that does not reference {base}"
+        )
+    return launcher
 
 
 def _copy_file(source: Path, target: Path, mode: int) -> None:
@@ -778,24 +803,18 @@ def uninstall() -> dict:
         raise MaintenanceError(f"refusing symlinked installation base: {base}")
     handle = reporting.acquire_lock(base / "maintenance.lock")
     try:
+        units = [
+            install_systemd() / unit
+            for unit in ("t3-maintenance.timer", "t3-maintenance.service")
+        ]
+        for target in units:
+            _check_safe_removal(target)
+        launcher = _verify_launcher_removal(base)
         _run_systemctl("disable", "--now", "t3-maintenance.timer")
         _run_systemctl("stop", "t3-maintenance.service")
-        for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
-            _safe_unlink(install_systemd() / unit)
-        launcher = install_bin() / "t3-maintenance"
-        if launcher.exists():
-            if launcher.is_symlink():
-                raise MaintenanceError(
-                    f"refusing to remove symlinked launcher: {launcher}"
-                )
-            try:
-                launcher_text = launcher.read_text(encoding="utf-8")
-            except OSError as exc:
-                raise MaintenanceError(f"could not verify launcher {launcher}: {exc}")
-            if str(base / "t3-maintenance.py") not in launcher_text:
-                raise MaintenanceError(
-                    f"refusing to remove launcher that does not reference {base}"
-                )
+        for target in units:
+            _safe_unlink(target)
+        if launcher is not None:
             _safe_unlink(launcher)
         _run_systemctl("daemon-reload")
         _run_systemctl("reset-failed", "t3-maintenance.service")

@@ -251,15 +251,19 @@ protected. Volumes are always report-only.
 ### Adopting an existing resource
 
 Adoption is explicit, never automatic. It requires an exact name or full
-immutable ID, a T3 task ID that is already retired, and a role:
+immutable ID, a T3 task ID that is either retired or completed, non-live and
+either archived or deleted past the grace period, and a role:
 
 ```sh
 t3-maintenance adopt --kind container --name old-test-container \
-  --task-id <retired-task-id> --role test --dry-run
+  --task-id <retired-or-completed-task-id> --role test --dry-run
 
 t3-maintenance adopt --kind container --id <full-immutable-id> \
-  --task-id <retired-task-id> --role test --apply
+  --task-id <retired-or-completed-task-id> --role test --apply
 ```
+
+When the resource already carries ownership labels, the registry record adopts
+the label role and disposable value so the two cannot contradict each other.
 
 Conflicting labels, conflicting registry records, short IDs, tag-based image IDs
 and active tasks are refused. Registry records are bound to the verified Docker

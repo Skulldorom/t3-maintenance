@@ -63,7 +63,7 @@ def acquire_lock(path: Path | None = None, timeout: bool = False):
     try:
         fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         handle = os.fdopen(fd, "r+", encoding="utf-8")
-        os.chmod(target, 0o600)
+        os.fchmod(fd, 0o600)
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if not timeout else 0)
         fcntl.flock(handle, flags)
     except BlockingIOError:

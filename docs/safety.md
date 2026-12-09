@@ -31,6 +31,7 @@ The implementation enforces these rules in code, not documentation alone:
 | `DOCKER_HOST` and `DOCKER_CONTEXT` both set | Docker verification fails. |
 | Endpoint is TCP, SSH or an unlisted socket | Docker verification fails. |
 | Socket peer is a proxy or not the native `dockerd` | Metadata-only; no Docker mutation. |
+| A stale dockerd holds the same socket path but the connected peer is different | Metadata-only; only the connected peer or, for PID 1 socket activation, its socket owner is trusted. |
 | Peer is in a different mount or root namespace | Metadata-only; no Docker mutation. |
 | `docker info` fails, or root dir or daemon identity is malformed | Docker verification fails. |
 | Daemon identity or socket locality changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
@@ -133,8 +134,9 @@ forwarded sockets, rootless daemons and containerized daemons.
 
 ## Release ledger
 
-`release` is an explicit ownership operation for a completed, non-live task. It
-validates exact resource identity, registry adoption, task match, fresh T3 state
+`release` is an explicit ownership operation for a completed, non-live and
+non-resumable task (archived or deleted past grace). It validates exact
+resource identity, registry adoption, task match, fresh T3 state
 and a non-empty reason. It removes the ownership record, never deletes the
 resource or T3 history, writes an auditable ledger entry with the prior record,
 and is revocable. While the release is active it is a negative ownership marker:

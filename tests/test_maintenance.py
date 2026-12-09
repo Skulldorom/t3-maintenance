@@ -1072,6 +1072,95 @@ class DockerOwnershipTests(BaseCase):
         self.assertTrue(ok, reason)
         self.assertIn(f"process {pid}", reason)
 
+    def test_verify_local_daemon_rejects_proxy_with_stale_dockerd_listener(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        proc = self.tmp / "proc"
+        self_proc = self.tmp / "selfproc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        proxy = self.tmp / "proxy"
+        proxy.write_text("#!/bin/sh\n")
+        proxy.chmod(0o755)
+        (self_proc / "ns").mkdir(parents=True)
+        (self_proc / "ns" / "mnt").write_text("")
+        self_root = self_proc / "root"
+        self_root.mkdir()
+        for pid, exe in ((111, binary), (222, proxy)):
+            proc_pid = proc / str(pid)
+            (proc_pid / "ns").mkdir(parents=True)
+            (proc_pid / "ns" / "mnt").write_text("")
+            (proc_pid / "root").symlink_to(self_root)
+            (proc_pid / "exe").symlink_to(exe)
+        for pid, inode in ((111, "1111"), (222, "2222")):
+            fd = proc / str(pid) / "fd"
+            fd.mkdir()
+            (fd / "0").symlink_to(f"socket:[{inode}]")
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 1111 /run/docker.sock\n"
+            "0000: 00000002 00000000 00010000 0001 01 2222 /run/docker.sock\n"
+        )
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self_proc,
+            peer_factory=lambda _path: (222, os.geteuid(), 0),
+            net_unix=net_unix,
+            expected_uid=os.geteuid(),
+        )
+        self.assertFalse(ok)
+        self.assertIn("not the native dockerd binary", reason)
+
+    def test_verify_local_daemon_resolves_systemd_socket_activation(self):
+        verify_local_daemon = self.real_verify_local_daemon()
+
+        proc = self.tmp / "proc"
+        self_proc = self.tmp / "selfproc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        manager = self.tmp / "systemd-manager"
+        manager.write_text("#!/bin/sh\n")
+        manager.chmod(0o755)
+        (self_proc / "ns").mkdir(parents=True)
+        self_mount = self_proc / "ns" / "mnt"
+        self_mount.write_text("")
+        self_root = self_proc / "root"
+        self_root.mkdir()
+        for pid, exe in ((1, manager), (333, binary)):
+            proc_pid = proc / str(pid)
+            (proc_pid / "ns").mkdir(parents=True)
+            (proc_pid / "root").symlink_to(self_root)
+            (proc_pid / "exe").symlink_to(exe)
+        os.link(self_mount, proc / "333" / "ns" / "mnt")
+        (proc / "333" / "fd").mkdir()
+        (proc / "333" / "fd" / "0").symlink_to("socket:[3333]")
+        net_unix = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000: 00000002 00000000 00010000 0001 01 3333 /run/docker.sock\n"
+        )
+        ok, reason = verify_local_daemon(
+            "unix:///run/docker.sock",
+            expected_binary=binary,
+            proc_root=proc,
+            self_proc=self_proc,
+            peer_factory=lambda _path: (1, os.geteuid(), 0),
+            net_unix=net_unix,
+            expected_uid=os.geteuid(),
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn("process 333", reason)
+
+    def test_peer_swap_after_verification_refuses_mutation(self):
+        session = self.session()
+        session.peer_checker = lambda _endpoint: (False, "socket replaced by proxy")
+        with self.assertRaisesRegex(MaintenanceError, "locality"):
+            session.assert_daemon_identity()
+        self.assertEqual(session.daemon_id, "test-daemon-id")
+
     def test_buildx_builder_must_be_local_docker_driver(self):
         from t3maintenance.docker import verify_buildx_builder
 
@@ -2191,6 +2280,28 @@ class T3StateTests(BaseCase):
         self.assertFalse(snapshot.verified)
         self.assertTrue(snapshot.warnings)
 
+    def test_completed_task_must_not_be_resumable(self):
+        now = utcnow()
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        thread = ThreadState(
+            id="resumable",
+            updated_at=now - timedelta(hours=48),
+            archived=False,
+            latest_run_status="completed",
+        )
+        snapshot.threads = {"resumable": thread}
+        ok, reason = snapshot.task_completed("resumable")
+        self.assertFalse(ok)
+        self.assertIn("resumable", reason)
+        thread.archived = True
+        ok, reason = snapshot.task_completed("resumable")
+        self.assertTrue(ok, reason)
+
 
 class AdoptionTests(BaseCase):
     def test_adopt_requires_retired_task_and_exact_reference(self):
@@ -2286,6 +2397,34 @@ class AdoptionTests(BaseCase):
                 self.snapshot(),
                 apply=False,
             )
+
+    def test_adopt_derives_role_and_disposable_from_existing_labels(self):
+        cfg = self.write_config()
+        labels = owned_labels(task="task-retired", role="database", disposable="false")
+        self.runner.add_container("c" * 64, "adopt-me", labels=labels)
+        session = self.session(cfg)
+        registry = self.registry()
+        result = adopt(
+            "container",
+            "adopt-me",
+            "task-retired",
+            "test",
+            cfg,
+            registry,
+            session,
+            self.snapshot(),
+            apply=True,
+        )
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["role"], "database")
+        self.assertFalse(result["disposable"])
+        loaded = Registry.load(registry.path)
+        ownership = resolve_ownership(
+            "container", "c" * 64, labels, cfg, loaded, session.daemon_id
+        )
+        self.assertFalse(ownership.conflict, ownership.reason)
+        self.assertTrue(ownership.owned)
+        self.assertFalse(ownership.disposable)
 
 
 class ReleaseTests(BaseCase):
@@ -2914,6 +3053,8 @@ class InstallationTests(BaseCase):
         with self.assertRaises(MaintenanceError):
             installer.uninstall()
         self.assertTrue((real / "t3-maintenance").exists())
+        self.assertTrue((self.systemd / "t3-maintenance.timer").exists())
+        self.assertTrue((self.systemd / "t3-maintenance.service").exists())
 
     def test_uninstall_refuses_symlinked_base(self):
         source = self.source()

@@ -49,7 +49,11 @@ def _parser() -> argparse.ArgumentParser:
         "--id", dest="resource_id", help="exact immutable resource id"
     )
     adopt_parser.add_argument("--task-id", help="T3 task id that owns the resource")
-    adopt_parser.add_argument("--role", default="test", help="resource role")
+    adopt_parser.add_argument(
+        "--role",
+        default="test",
+        help="resource role; existing ownership labels take precedence",
+    )
     release_parser = sub.add_parser("release")
     release_parser.add_argument("--dry-run", action="store_true")
     release_parser.add_argument("--apply", action="store_true")

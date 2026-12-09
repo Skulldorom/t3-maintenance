@@ -184,15 +184,21 @@ def adopt(
             "task_id": existing.task_id,
         }
 
+    if ownership.owned:
+        record_role = ownership.role
+        record_disposable = ownership.disposable
+    else:
+        record_role = role
+        record_disposable = True
     record = OwnershipRecord(
         kind=kind,
         id=identity,
         name=live_name or identity,
         task_id=task_id,
-        role=role,
+        role=record_role,
         owner=cfg["ownership"]["owner"],
         adopted_at=iso(utcnow()),
-        disposable=True,
+        disposable=record_disposable,
         daemon_id=session.daemon_id,
     )
     result = {
@@ -202,7 +208,8 @@ def adopt(
         "id": identity,
         "name": record.name,
         "task_id": task_id,
-        "role": role,
+        "role": record.role,
+        "disposable": record.disposable,
         "adoption_basis": adoption_basis,
         "source_ownership": ownership.to_dict(),
     }

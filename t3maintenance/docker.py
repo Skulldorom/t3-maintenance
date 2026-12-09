@@ -190,12 +190,29 @@ def verify_local_daemon(
         return False, (f"{binary} is not a regular file owned by uid {expected_uid}")
     if binary_info.st_mode & 0o022:
         return False, f"{binary} is writable by group or others"
-    candidates = _socket_owner_pids(path, proc_root=proc_root, net_unix=net_unix)
-    if pid > 0:
-        candidates.add(pid)
-    if not candidates:
-        return False, "Docker socket peer reported no inspectable process"
     reasons = []
+    # The connected peer's own credential is authoritative. Only fall back to
+    # resolving the listening socket when the peer is the socket manager
+    # (PID 1 under systemd socket activation) or is unknown. Accepting any
+    # same-path owner would let a stale dockerd listener validate a proxy peer.
+    if pid > 0:
+        ok, reason = _daemon_process_reason(
+            pid,
+            binary,
+            binary_info,
+            proc_root=proc_root,
+            self_proc=self_proc,
+            expected_uid=expected_uid,
+        )
+        if ok:
+            return True, reason
+        reasons.append(reason)
+        if pid != 1:
+            return False, reason
+    candidates = _socket_owner_pids(path, proc_root=proc_root, net_unix=net_unix)
+    candidates.discard(pid)
+    if not candidates:
+        return False, reasons[0] if reasons else "no inspectable daemon process"
     for candidate in sorted(candidates):
         ok, reason = _daemon_process_reason(
             candidate,
