@@ -12,7 +12,10 @@ A small, safety-first resource lifecycle companion for a self-hosted
 > released.
 
 Version 2 is ownership-aware. It removes Docker resources only when ownership is
-explicit, the owning T3 task is retired, and every safety check passes. Volumes,
+explicit, the owning T3 task is retired or genuinely settled, and every safety
+check passes. A conversation that T3 reports as settled automatically authorizes
+cleanup of its own disposable resources; an active, resumable or unsettled
+conversation keeps them protected. Volumes,
 worktrees, scratch folders, Playwright browsers, npm/npx/pip/pnpm caches and
 globally installed packages are **report-only**. Broad Docker pruning is never
 run by default; optional host-wide BuildKit cache pruning is off unless an
@@ -25,7 +28,14 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
 
 - **Ownership registry** with immutable Docker IDs and explicit `adopt`.
 - **Label compatibility** with T3 Code's `io.t3code.*` labels.
-- **Read-only T3 state snapshot** used only to decide whether a task is retired.
+- **Read-only T3 state snapshot** used only to decide whether a task is retired
+  or genuinely settled.
+- **Settlement-aware cleanup authorization.** When T3 records a conversation as
+  settled (`settledOverride=settled` with a verified `settledAt`), its owned
+  disposable resources become eligible automatically after the retirement grace
+  period. No per-resource release is needed. Inactivity, age or archiving alone
+  never counts as settlement, and an unsettled or resumed conversation keeps its
+  resources protected.
 - **Repeatable inventories** for Docker, caches, worktrees, scratch, Playwright
   and global packages.
 - **Conservative migration** of v1 configuration. Legacy host-wide
@@ -40,14 +50,17 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   socket's owning process, executable and mount/root namespace must prove the
   native local `dockerd`. Proxied, forwarded, rootless or unverifiable daemons
   fall back to metadata-only reads and cannot mutate Docker resources.
-- **State refreshed before every Docker mutation.** The daemon identity,
-  ownership registry and T3 snapshot are re-read immediately before each
-  destructive action. One revalidation failure blocks every remaining Docker
-  and BuildKit action for that sweep; independent cache stages may continue.
-- **Auditable, revocable release.** A completed task can be explicitly released
-  from a specific adopted resource without deleting the resource or T3
-  history. An active release protects the resource from label-based ownership
-  and re-adoption until it is revoked; releases are recorded and revocable.
+- **Ordered just-in-time revalidation before every Docker mutation.** The exact
+  resource instance is inspected, T3 state and the ownership registry are
+  re-read, protection is re-evaluated, the daemon identity/locality is re-proven,
+  disk and recovery target are rechecked, and only then is the exact ID removed.
+  A replaced or recreated resource fails closed instead of inheriting stale
+  authorization.
+- **Auditable, revocable release.** Settlement authorizes cleanup automatically,
+  but an operator can still explicitly release a specific adopted resource from a
+  completed task without deleting the resource or T3 history. An active release
+  protects the resource from label-based ownership and re-adoption until it is
+  revoked, and it stops authorizing cleanup if the task resumes.
 - **Transactional installation.** Shutdown is verified, activation and a health
   check must pass, and the prior files and service state are restored on any
   failure. The installed `rollback.sh` and backups make recovery independent of
@@ -237,18 +250,46 @@ A Docker resource is eligible only if **all** of these are true:
 2. the immutable ID is exact and stable (`sha256:` for images);
 3. the resource is marked disposable;
 4. the role is not a protected data role;
-5. the owning task exists in T3 state and is either deleted past the grace
-   period, or the exact resource was explicitly released after a terminal,
-   non-live run;
+5. the owning task exists in T3 state and is one of: deleted past the grace
+   period; genuinely settled by T3 past the grace period; or the exact resource
+   was explicitly released after a terminal, non-live run;
 6. retention, attachment, running-state and reference checks pass;
-7. a just-in-time recheck immediately before the operation still passes;
+7. the exact resource instance still matches the inspected identity, and a
+   just-in-time recheck immediately before the operation still passes;
 8. the registry record, when present, is bound to the same verified Docker
-   daemon and its immutable ID still exists.
+   daemon and its immutable ID and instance fingerprint still match.
 
 Containers must be stopped for the configured retention period. Running
 containers are never stopped or removed. Networks with attached containers and
 built-in networks are protected. Images referenced by any container are
 protected. Volumes are always report-only.
+
+### Settled conversations
+
+T3 Code records an authoritative lifecycle state for each conversation. A
+conversation is treated as settled only when **all** of these hold:
+
+- `settledOverride` is `settled` and `settledAt` exists;
+- the settle time is in the past and older than `retired_task_grace_hours`;
+- there is no `unsettledAt` newer than `settledAt`, and the conversation is not
+  currently snoozed;
+- the latest run is terminal (`completed`, `failed`, `cancelled`, `interrupted`
+  or `rolled_back`);
+- no runtime request is pending, no provider session is live, no provider thread
+  is actively executing and no background work is pending.
+
+When those hold, the conversation automatically authorizes cleanup of all of its
+owned disposable resources. No per-resource `release` is required. Inactivity,
+age, archived state or a low run count are **not** settlement and never authorize
+cleanup by themselves. A missing column, unknown override value, malformed
+payload or unreadable database fails closed.
+
+Resuming a conversation clears settlement in T3. Cleanup then reprotects its
+resources on the next run, even if a release was previously active; the release
+stops authorizing cleanup until the conversation is genuinely settled again. Once
+it is settled and past the grace period, resources may become eligible again
+without a new manual release. Explicit keep decisions (a protected role or
+`disposable=false`) always take precedence over both settlement and release.
 
 ### Adopting an existing resource
 
@@ -294,9 +335,11 @@ temporary Docker resources when it finishes. Releasing:
 An active release remains subject to every other safeguard: disposable and
 non-protected role, stopped/created not running, unattached network, unreferenced
 image, retention, and revalidation that the task has not resumed. Archived, old
-or inactive threads alone are still not deletion authorization. Only the exact
-released resource, or a task deleted past the retirement grace period, can be
-removed.
+or inactive threads alone are still not deletion authorization. A release is an
+optional override for a completed-but-unsettled task; once the task is genuinely
+settled, settlement alone authorizes cleanup and the release is no longer needed.
+Only the exact released resource, a genuinely settled conversation, or a task
+deleted past the retirement grace period can be removed.
 
 See [`AGENTS.md`](AGENTS.md) for a short create, label, adopt, release and
 verify workflow that coding agents can follow.
@@ -304,18 +347,20 @@ verify workflow that coding agents can follow.
 ## T3 Code integration
 
 The tool opens the installed state database in read-only mode and reads only
-lifecycle metadata: thread IDs, timestamps, archived/deleted markers, task
-runs, provider session status, pending runtime requests and worktree paths.
-Conversation content, titles and credentials are never selected or reported.
+lifecycle metadata: thread IDs, timestamps, archived/deleted markers, settlement
+state, task runs, provider session and provider thread status, pending runtime
+requests, background work and worktree paths. Conversation content, titles and
+credentials are never selected or reported.
 
 If the database is missing, incomplete, malformed or unreadable, ownership
 checks fail closed and owned-resource deletion is blocked. Report-only
 inventory continues.
 
 Status and audit summaries explain the active-thread count by category:
-running live activity, deleted, archived, recently updated and resumable. Only a
-thread with a verified deletion timestamp past the retirement grace period
-authorizes cleanup; the other categories remain protected.
+running live activity, deleted, archived, recently updated and resumable. A
+thread authorizes cleanup when it has a verified deletion timestamp past the
+retirement grace period, or when T3 authoritatively reports it settled past the
+grace period with no live activity; the other categories remain protected.
 
 The state database location defaults to
 `/opt/t3code/userdata/statev2.sqlite` and can be overridden with

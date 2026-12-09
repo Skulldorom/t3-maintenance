@@ -15,6 +15,8 @@ TERMINAL_RUN_STATES = {
     "completed",
     "failed",
     "interrupted",
+    "rolled_back",
+    "rolled-back",
     "stopped",
 }
 

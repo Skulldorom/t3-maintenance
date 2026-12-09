@@ -48,6 +48,31 @@ For Docker ownership stages:
 The timer runs `monitor`, which invokes automatic cleanup only when pressure is
 active and `automatic_cleanup=true`.
 
+## Automatic settlement authorization
+
+You do not need to release each resource. When T3 Code records a conversation as
+settled and it has been settled longer than `retired_task_grace_hours`, cleanup
+automatically considers every resource tagged to that task. Settlement is only
+trusted when T3's own state proves it: `settledOverride=settled`, a verified
+`settledAt`, a terminal latest run, no live run/provider session/provider thread,
+no pending runtime request, no pending background work, no newer `unsettledAt`
+and no active snooze.
+
+This means:
+
+- an active, resumable, snoozed or unsettled conversation keeps its resources
+  protected;
+- resuming a conversation reprotects its resources on the next run, even if a
+  release was previously active;
+- once the conversation is genuinely settled again, resources may become
+  eligible again without a new manual release;
+- a protected role or `disposable=false` still wins over settlement;
+- `cleanup --dry-run` lists exactly what settlement would authorize.
+
+If a task is completed but should be cleaned up before T3 settles it, use the
+explicit `release` override below. Release is optional; settlement is the normal
+path.
+
 ## Upgrading from v1
 
 ```sh
@@ -86,19 +111,21 @@ The latest pre-install backup is restored. To choose:
 
 ```sh
 ls /opt/t3-maintenance/backups
-sudo ./rollback.sh --backup 20261209T090000Z-preinstall
+sudo ./rollback.sh --backup <timestamp>-preinstall
 ```
 
 Backups are pruned to the five most recent entries. `rollback.sh`,
 `installer.py` and the backup directories live under `/opt/t3-maintenance`, so
 permanent rollback does not depend on the checkout that performed the install.
 
-## Release a completed task's resource
+## Release a completed task's resource early (optional)
 
-Use this when a task is finished and its thread history and worktree should be
-preserved, but a specific disposable resource is no longer needed. A completed
-task with no live activity can be adopted and released without archiving or
-deleting the thread. Release authorizes cleanup of that exact resource only:
+Settlement already authorizes cleanup automatically. Use `release` only when a
+task is finished but not yet settled, and its thread history and worktree should
+be preserved, but a specific disposable resource is no longer needed. A completed
+task with no live activity can be adopted and released without archiving,
+deleting or settling the thread. Release authorizes cleanup of that exact
+resource only:
 
 ```sh
 sudo t3-maintenance adopt --kind container --name <exact-name> \
@@ -123,9 +150,12 @@ or the release is revoked. Inspect the ledger with
 sudo t3-maintenance release --revoke <release-id> --by operator --apply
 ```
 
-Unreleased resources still require a verified deletion timestamp and the
-retirement grace period. Release is the explicit, resource-scoped alternative
-for a completed task whose conversation must remain resumable.
+Unreleased, unsettled resources require either a verified deletion timestamp or
+authoritative settlement, plus the retirement grace period. Release is the
+explicit, resource-scoped alternative for a completed task whose conversation is
+not settled yet. A release stops authorizing cleanup if the task resumes; it
+becomes irrelevant once the task settles, because settlement authorizes cleanup
+on its own.
 
 ## Uninstall
 
@@ -182,12 +212,17 @@ Check, in order:
 
 1. the resource has valid labels or an `adopt` record;
 2. the record's task exists in T3 state;
-3. the task is deleted and past `retired_task_grace_hours`; archived or merely
-   inactive threads are not enough;
-4. the resource is disposable;
-5. its retention period has elapsed;
-6. no container references an image or attaches to a network;
-7. the registry record is bound to the currently verified daemon.
+3. the task is either deleted past `retired_task_grace_hours`, genuinely settled
+   past the grace period, or the exact resource was released after a terminal,
+   non-live run; archived, old or merely inactive threads are not enough;
+4. for settlement, there is no live run/provider session/provider thread, pending
+   runtime request, pending background work, newer `unsettledAt` or active
+   snooze, and the latest run is terminal;
+5. the resource is disposable and its role is not protected;
+6. its retention period has elapsed;
+7. no container references an image or attaches to a network;
+8. the registry record is bound to the currently verified daemon and its
+   instance fingerprint matches the live resource.
 
 Run `t3-maintenance resources` and `t3-maintenance audit` for the exact reason.
 

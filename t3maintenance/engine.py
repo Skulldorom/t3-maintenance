@@ -16,6 +16,7 @@ from .docker import (
     remove_container,
     remove_image,
     remove_network,
+    resolve_ownership,
     verify_buildx_builder,
 )
 from .docker import (
@@ -96,33 +97,40 @@ class Context:
             snapshot=snapshot,
         )
 
-    def refresh_state(self) -> tuple[Registry, T3Snapshot]:
-        """Re-read ownership and T3 state from authoritative sources.
-
-        Called immediately before every destructive Docker operation so a
-        concurrent adoption, release or task lifecycle change cannot be
-        missed between planning and execution. Any inability to re-verify
-        fails closed.
-        """
-        registry_loader = self.registry_loader or (
-            lambda: Registry.load(self.registry.path)
-        )
+    def refresh_snapshot(self) -> T3Snapshot:
+        """Re-read T3 lifecycle state from the authoritative database."""
         snapshot_loader = self.snapshot_loader or (
             lambda: load_t3_snapshot(cfg=self.cfg)
         )
         try:
-            registry = registry_loader()
             snapshot = snapshot_loader()
         except (MaintenanceError, OSError, ValueError) as exc:
-            raise MaintenanceError(f"could not re-verify T3/ownership state: {exc}")
+            raise MaintenanceError(f"could not re-verify T3 state: {exc}")
+        if snapshot is None or not snapshot.verified:
+            raise MaintenanceError("T3 state could not be re-verified before mutation")
+        self.snapshot = snapshot
+        return snapshot
+
+    def refresh_registry(self) -> Registry:
+        """Re-read ownership and release authorization from disk."""
+        registry_loader = self.registry_loader or (
+            lambda: Registry.load(self.registry.path)
+        )
+        try:
+            registry = registry_loader()
+        except (MaintenanceError, OSError, ValueError) as exc:
+            raise MaintenanceError(f"could not re-verify ownership state: {exc}")
         if registry is None or getattr(registry, "load_failed", True):
             raise MaintenanceError(
                 "ownership registry could not be re-verified before mutation"
             )
-        if snapshot is None or not snapshot.verified:
-            raise MaintenanceError("T3 state could not be re-verified before mutation")
         self.registry = registry
-        self.snapshot = snapshot
+        return registry
+
+    def refresh_state(self) -> tuple[Registry, T3Snapshot]:
+        """Re-read both sources, used by planning and non-mutating readers."""
+        registry = self.refresh_registry()
+        snapshot = self.refresh_snapshot()
         return registry, snapshot
 
     def revalidate_docker(self) -> None:
@@ -890,19 +898,62 @@ def cleanup(
                 report["skipped"].append(action)
                 continue
 
+            fresh = None
+            fresh_inventory = None
+            protected = False
+            reasons = []
             if stage in DOCKER_STAGES:
                 try:
-                    # Re-prove the daemon and re-read T3/ownership state right
-                    # before the destructive operation. A concurrent change or
-                    # a replaced socket must abort the whole Docker sweep.
-                    ctx.revalidate_docker()
-                    ctx.refresh_state()
+                    # 1. Inspect the exact instance/state before refreshing any
+                    # authorization. A replaced or recreated instance fails
+                    # here rather than inheriting stale permission.
+                    if stage == "owned-containers":
+                        fresh = recheck_container(
+                            ctx.session, ctx.registry, cfg, action["resource"]
+                        )
+                    elif stage == "owned-networks":
+                        fresh = recheck_network(
+                            ctx.session, ctx.registry, cfg, action["resource"]
+                        )
+                    elif stage == "owned-images":
+                        fresh, fresh_containers = recheck_image(
+                            ctx.session, ctx.registry, cfg, action["resource"]
+                        )
+                        fresh.container_references = [
+                            container.id
+                            for container in fresh_containers
+                            if container.image_id == fresh.id
+                        ]
+                    elif stage == "docker-build-cache":
+                        fresh_inventory = docker_inventory(
+                            ctx.session, ctx.registry, cfg
+                        )
+                    # 2. Refresh T3 lifecycle evidence.
+                    ctx.refresh_snapshot()
+                    # 3. Refresh ownership records and release authorization.
+                    ctx.refresh_registry()
+                    if stage != "docker-build-cache":
+                        kind = {
+                            "owned-containers": "container",
+                            "owned-networks": "network",
+                            "owned-images": "image",
+                        }[stage]
+                        fresh.ownership = resolve_ownership(
+                            kind,
+                            fresh.id,
+                            fresh.labels,
+                            cfg,
+                            ctx.registry,
+                            ctx.session.daemon_id,
+                            live_instance_token=fresh.instance_token,
+                        )
                     if stage == "docker-build-cache":
-                        fresh_inv = docker_inventory(ctx.session, ctx.registry, cfg)
-                        allowed, reasons, _details = _buildkit_gate(ctx, fresh_inv)
+                        allowed, gate_reasons, _details = _buildkit_gate(
+                            ctx, fresh_inventory
+                        )
                         if not allowed:
                             raise MaintenanceError(
-                                "BuildKit safeguards failed: " + "; ".join(reasons)
+                                "BuildKit safeguards failed: " + "; ".join(gate_reasons)
                             )
                 except MaintenanceError as exc:
                     docker_blocked = True
@@ -913,6 +964,51 @@ def cleanup(
                     )
                     report["planned"].remove(action)
                     report["failed"].append(action)
+                    continue
+
+                # 4. Re-evaluate protection against the fresh resource, fresh
+                # ownership and fresh T3 snapshot.
+                if stage != "docker-build-cache":
+                    protected, reasons = protected_reasons(
+                        {
+                            "owned-containers": "container",
+                            "owned-networks": "network",
+                            "owned-images": "image",
+                        }[stage],
+                        fresh,
+                        cfg,
+                        ctx.snapshot,
+                    )
+                    if protected:
+                        action["status"] = "protected"
+                        action["reasons"] = reasons
+
+                # 5. Re-prove daemon identity/peer adjacency only when a
+                # mutation is still possible.
+                if not protected:
+                    try:
+                        ctx.revalidate_docker()
+                    except MaintenanceError as exc:
+                        docker_blocked = True
+                        action["status"] = "failed"
+                        action["error"] = f"Docker revalidation failed: {exc}"
+                        report["failures"].append(
+                            f"{stage}: Docker revalidation failed: {exc}"
+                        )
+                        report["planned"].remove(action)
+                        report["failed"].append(action)
+                        continue
+
+                if protected:
+                    report["planned"].remove(action)
+                    report["skipped"].append(action)
+                    try:
+                        current = measure()
+                    except (MaintenanceError, OSError, ValueError) as exc:
+                        report["failures"].append(f"disk recheck failed: {exc}")
+                        recovery_blocked = True
+                        break
+                    target = storage.target_status(current, cfg)
                     continue
 
             current, stop = _measure_or_stop(ctx, report, measure)
@@ -939,46 +1035,11 @@ def cleanup(
             command = action.get("command")
             try:
                 if stage == "owned-containers":
-                    fresh = recheck_container(
-                        ctx.session, ctx.registry, cfg, action["resource"]
-                    )
-                    protected, reasons = protected_reasons(
-                        "container", fresh, cfg, ctx.snapshot
-                    )
-                    if protected:
-                        action["status"] = "protected"
-                        action["reasons"] = reasons
-                    else:
-                        ok, error = remove_container(ctx.session, fresh.id)
+                    ok, error = remove_container(ctx.session, fresh.id)
                 elif stage == "owned-networks":
-                    fresh = recheck_network(
-                        ctx.session, ctx.registry, cfg, action["resource"]
-                    )
-                    protected, reasons = protected_reasons(
-                        "network", fresh, cfg, ctx.snapshot
-                    )
-                    if protected:
-                        action["status"] = "protected"
-                        action["reasons"] = reasons
-                    else:
-                        ok, error = remove_network(ctx.session, fresh.id)
+                    ok, error = remove_network(ctx.session, fresh.id)
                 elif stage == "owned-images":
-                    fresh, containers = recheck_image(
-                        ctx.session, ctx.registry, cfg, action["resource"]
-                    )
-                    fresh.container_references = [
-                        container.id
-                        for container in containers
-                        if container.image_id == fresh.id
-                    ]
-                    protected, reasons = protected_reasons(
-                        "image", fresh, cfg, ctx.snapshot
-                    )
-                    if protected:
-                        action["status"] = "protected"
-                        action["reasons"] = reasons
-                    else:
-                        ok, error = remove_image(ctx.session, fresh.id)
+                    ok, error = remove_image(ctx.session, fresh.id)
                 elif stage == "docker-build-cache":
                     ok, error, command_args = prune_build_cache(ctx.session, cfg)
                     command = " ".join(command_args) if command_args else command
@@ -990,29 +1051,18 @@ def cleanup(
                     error = f"unknown stage {stage}"
             except MaintenanceError as exc:
                 action["status"] = "failed"
-                action["error"] = f"resource recheck failed: {exc}"
-                report["failures"].append(f"{stage}: resource recheck failed: {exc}")
+                action["error"] = f"resource operation failed: {exc}"
+                report["failures"].append(f"{stage}: resource operation failed: {exc}")
                 if stage in DOCKER_STAGES:
                     docker_blocked = True
                     action["error"] = (
-                        "resource recheck failed; remaining Docker actions blocked: "
-                        f"{exc}"
+                        "resource operation failed; remaining Docker actions "
+                        f"blocked: {exc}"
                     )
                 report["planned"].remove(action)
                 report["failed"].append(action)
                 continue
 
-            if action["status"] == "protected":
-                report["planned"].remove(action)
-                report["skipped"].append(action)
-                try:
-                    current = measure()
-                except (MaintenanceError, OSError, ValueError) as exc:
-                    report["failures"].append(f"disk recheck failed: {exc}")
-                    recovery_blocked = True
-                    break
-                target = storage.target_status(current, cfg)
-                continue
             if ok:
                 action["status"] = "executed"
             else:

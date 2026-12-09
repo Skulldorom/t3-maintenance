@@ -24,6 +24,7 @@ REQUIRED_TABLES = {
     },
     "orchestration_v2_projection_runs": {"thread_id", "ordinal", "status"},
     "orchestration_v2_projection_provider_sessions": {"thread_id", "status"},
+    "orchestration_v2_projection_provider_threads": {"thread_id", "status"},
     "orchestration_v2_projection_runtime_requests": {"thread_id", "status"},
 }
 
@@ -35,17 +36,47 @@ class ThreadState:
     deleted_at: object = None
     archived: bool = False
     settled_at: object = None
+    settled_override: str | None = None
+    unsettled_at: object = None
+    snoozed_until: object = None
     worktree_path: str | None = None
     latest_run_status: str = ""
+    provider_status: str | None = None
     session_running: bool = False
     pending_request: bool = False
+    pending_background: bool = False
+    blocked_on_thread_wait: bool = False
+
+    @property
+    def provider_active(self) -> bool:
+        # Known quiescent provider-thread states. Anything else (active,
+        # running, starting or an unrecognised value) cannot prove execution
+        # has stopped, so it fails closed.
+        if self.provider_status is None:
+            return False
+        return self.provider_status not in {
+            "closed",
+            "completed",
+            "error",
+            "errored",
+            "failed",
+            "idle",
+            "not_loaded",
+            "ready",
+            "stopped",
+        }
 
     @property
     def live_activity(self) -> bool:
         run_active = bool(self.latest_run_status) and (
             self.latest_run_status.lower() not in TERMINAL_RUN_STATES
         )
-        return run_active or self.session_running or self.pending_request
+        return (
+            run_active
+            or self.session_running
+            or self.pending_request
+            or self.provider_active
+        )
 
 
 @dataclass
@@ -94,18 +125,63 @@ class T3Snapshot:
             return False, "task was deleted recently"
         return True, "task is deleted and past the retirement grace period"
 
-    def task_completed(self, task_id: str) -> tuple[bool, str]:
-        """Prove a task finished while preserving its thread history.
+    def task_settled(self, task_id: str) -> tuple[bool, str]:
+        """Prove T3 itself considers a conversation genuinely settled.
 
-        Completing a run is not deletion authorisation by itself; this is used
-        only by the explicit, auditable, revocable release command.
+        Settlement is a first-class T3 lifecycle state, not inactivity or an
+        archived marker. It is authoritative only when the settled override and
+        settle timestamp agree, the latest run is terminal, no execution,
+        provider session, runtime request or background work remains, and the
+        settle is older than the protection grace. Anything ambiguous fails
+        closed.
         """
         if not self.verified:
             return False, "T3 state is unavailable or incomplete"
         thread = self.threads.get(task_id)
         if thread is None:
             return False, "task is not present in T3 state"
-        # Completion is deliberately weaker than retirement: a normal coding
+        if thread.deleted_at is not None:
+            return False, "task is deleted; use the retirement proof"
+        if thread.settled_override != "settled":
+            return False, "task is not settled in T3"
+        if thread.settled_at is None:
+            return False, "task has no verified settlement time"
+        now = utcnow()
+        if thread.settled_at > now + timedelta(minutes=5):
+            return False, "task settlement time is in the future"
+        if thread.unsettled_at is not None and thread.unsettled_at > thread.settled_at:
+            return False, "task was unsettled after its settlement time"
+        if thread.snoozed_until is not None and thread.snoozed_until > now:
+            return False, "task is snoozed and can resume"
+        if thread.live_activity:
+            return False, "task still has live activity"
+        if thread.pending_background:
+            return False, "task still has pending background work"
+        if thread.blocked_on_thread_wait:
+            return False, "task is blocked on a thread wait"
+        status = (thread.latest_run_status or "").lower()
+        if not status or status not in TERMINAL_RUN_STATES:
+            return False, "task has no verified terminal run state"
+        if thread.updated_at is None:
+            return False, "task has no verified update time"
+        if now - thread.settled_at < timedelta(hours=self.retired_task_grace_hours):
+            return False, "task was settled too recently"
+        return True, "task is settled with no live activity"
+
+    def task_completed(self, task_id: str, since=None) -> tuple[bool, str]:
+        """Prove a task finished while preserving its thread history.
+
+        Completing a run is not deletion authorisation by itself; this is used
+        only by the explicit, auditable, revocable release command. When
+        ``since`` is supplied, any T3 update after that time invalidates the
+        release so a resumed conversation reprotects its resources.
+        """
+        if not self.verified:
+            return False, "T3 state is unavailable or incomplete"
+        thread = self.threads.get(task_id)
+        if thread is None:
+            return False, "task is not present in T3 state"
+        # Completion is deliberately weaker than settlement: a normal coding
         # task stays resumable after its final run. It may explicitly release
         # a disposable resource without deleting its thread or worktree.
         # Cleanup still re-proves this immediately before any deletion.
@@ -116,6 +192,12 @@ class T3Snapshot:
             return False, "task has no terminal run state"
         if thread.updated_at is None:
             return False, "task has no verified update time"
+        if since is not None:
+            released_at = parse_timestamp(since) if isinstance(since, str) else since
+            if released_at is None:
+                return False, "release time is not a verified timestamp"
+            if thread.updated_at > released_at:
+                return False, "task has activity after the release"
         return True, "task has a terminal run and preserved history"
 
     def classification(self) -> dict:
@@ -192,7 +274,17 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "SELECT thread_id, updated_at, archived_at, deleted_at, "
             "json_extract(payload_json, '$.worktreePath') AS worktree_path, "
             "json_extract(payload_json, '$.archivedAt') AS payload_archived, "
-            "json_extract(payload_json, '$.deletedAt') AS payload_deleted "
+            "json_extract(payload_json, '$.deletedAt') AS payload_deleted, "
+            "json_extract(payload_json, '$.settledAt') AS settled_at, "
+            "json_extract(payload_json, '$.settledOverride') AS settled_override, "
+            "json_extract(payload_json, '$.unsettledAt') AS unsettled_at, "
+            "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until, "
+            "json_type(payload_json, '$.pendingBackgroundTasks') "
+            "AS pending_background_type, "
+            "json_array_length(payload_json, '$.pendingBackgroundTasks') "
+            "AS pending_background_count, "
+            "json_extract(payload_json, '$.blockedOnThreadWait') "
+            "AS blocked_on_thread_wait "
             "FROM orchestration_v2_projection_threads"
         ).fetchall():
             updated = parse_timestamp(row["updated_at"])
@@ -216,12 +308,34 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                     f"thread {row['thread_id']} archive state disagrees between "
                     "column and payload"
                 )
+            settled_override = row["settled_override"]
+            if settled_override not in (None, "settled", "active"):
+                raise ValueError(
+                    f"thread {row['thread_id']} has an unknown settlement override"
+                )
+            pending_background_type = row["pending_background_type"]
+            if pending_background_type not in (None, "array"):
+                raise ValueError(
+                    f"thread {row['thread_id']} background work is malformed"
+                )
+            pending_background = bool(row["pending_background_count"] or 0)
+            blocked_on_thread_wait = row["blocked_on_thread_wait"]
+            if blocked_on_thread_wait not in (None, 0, 1):
+                raise ValueError(
+                    f"thread {row['thread_id']} thread-wait flag is malformed"
+                )
             threads[row["thread_id"]] = ThreadState(
                 id=row["thread_id"],
                 updated_at=updated,
                 deleted_at=deleted,
                 archived=archived_column is not None,
+                settled_at=parse_timestamp(row["settled_at"]),
+                settled_override=settled_override,
+                unsettled_at=parse_timestamp(row["unsettled_at"]),
+                snoozed_until=parse_timestamp(row["snoozed_until"]),
                 worktree_path=worktree_path or None,
+                pending_background=bool(pending_background),
+                blocked_on_thread_wait=bool(blocked_on_thread_wait),
             )
         latest = {}
         for row in conn.execute(
@@ -238,8 +352,19 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "SELECT thread_id, status FROM orchestration_v2_projection_provider_sessions"
         ).fetchall():
             thread = threads.get(row["thread_id"])
-            if thread is not None and str(row["status"] or "") != "stopped":
+            if thread is not None and str(row["status"] or "").lower() not in {
+                "stopped",
+                "error",
+                "errored",
+                "failed",
+            }:
                 thread.session_running = True
+        for row in conn.execute(
+            "SELECT thread_id, status FROM orchestration_v2_projection_provider_threads"
+        ).fetchall():
+            thread = threads.get(row["thread_id"])
+            if thread is not None:
+                thread.provider_status = str(row["status"] or "").lower() or None
         for row in conn.execute(
             "SELECT thread_id FROM orchestration_v2_projection_runtime_requests "
             "WHERE status = 'pending'"

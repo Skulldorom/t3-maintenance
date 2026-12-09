@@ -21,10 +21,16 @@ The implementation enforces these rules in code, not documentation alone:
     local daemon; fall back to metadata-only reads.
 12. Never continue a Docker sweep after a daemon/state revalidation failure.
 13. Never treat an archived, old or inactive thread alone as deletion
-    authorization.
+    authorization, and never infer settlement from inactivity or age.
 14. Never treat a release as permission to delete a conversation or worktree.
     Release itself deletes nothing; it authorizes cleanup of only the exact
     released resource, subject to retention and fresh revalidation.
+15. Never let a settled conversation authorize deletion of a resource it does
+    not own, or of a protected/reserved resource. Settlement authorizes only
+    that conversation's own disposable resources.
+16. Never let a stale settlement, release or registry decision survive a resume
+    or a recreated resource. Every destructive step re-reads the authoritative
+    state and re-inspects the exact instance.
 
 ## Fail-closed matrix
 
@@ -50,7 +56,14 @@ The implementation enforces these rules in code, not documentation alone:
 | T3 database missing or schema incomplete | Snapshot unverified; owned resources protected. |
 | Thread payload malformed | Snapshot unverified; fail closed. |
 | Thread column and payload disagree on archive or deletion state | Snapshot unverified; fail closed. |
+| Unknown or malformed settlement override | Snapshot unverified; fail closed. |
 | Task unknown, active, recent, archived, or not deleted long enough | Resource protected. |
+| Conversation not settled, or settled with no verified timestamp | Resource protected unless the exact resource was explicitly released. |
+| Conversation settled, but a live run, provider session/thread, pending runtime request or pending background work remains | Resource protected; settlement is not proven. |
+| `unsettledAt` is newer than `settledAt`, or the conversation is snoozed | Resource protected. |
+| Settlement is newer than the retirement grace period | Resource protected. |
+| Registry record instance fingerprint does not match the live resource (for example a recreated content-identical image) | Resource protected; re-adopt explicitly. |
+| Legacy image record has no instance fingerprint | Resource protected until explicitly re-adopted. |
 | Container running or stop time unknown | Resource protected. |
 | Network attached to a container or built-in | Resource protected. |
 | Image referenced by a container | Resource protected. |
@@ -61,21 +74,28 @@ The implementation enforces these rules in code, not documentation alone:
 
 ## Race handling
 
-Inventory is a snapshot, so every action performs a just-in-time recheck. For
-Docker resources, immediately before the action:
+Inventory is a snapshot, so every action performs an ordered just-in-time
+revalidation. For Docker resources, immediately before the action:
 
-1. the daemon identity is re-read and compared with the verified daemon, and
-   the socket peer is re-proven to be the native local `dockerd`;
-2. the ownership registry and T3 snapshot are re-read from authoritative
-   sources and any inability to verify them fails closed;
-3. containers are re-inspected and re-evaluated for running state, stop time,
-   ownership and task retirement;
-4. networks are re-inspected for attachments and ownership;
-5. images are re-inspected together with current containers for references.
+1. the exact resource is re-inspected by immutable ID, proving it still exists,
+   is the same instance (creation fingerprint) and, for containers, is still
+   stopped;
+2. the T3 snapshot is re-read from the authoritative database, so a resume,
+   settlement change, deletion or new activity is seen;
+3. the ownership registry is re-read from disk, so an adoption, release or
+   revocation is seen, and ownership/protection is re-resolved against the fresh
+   record and instance fingerprint;
+4. protection is re-evaluated against the fresh resource, ownership and T3
+   snapshot, including settlement, release, protected roles, retention,
+   attachment, running state and image references;
+5. the daemon identity is re-read and compared with the verified daemon, and the
+   socket peer is re-proven to be the native local `dockerd`;
+6. disk and the recovery target are rechecked;
+7. only then is the exact immutable ID removed, without `--force`.
 
-One revalidation or resource-recheck failure blocks all remaining Docker and
-BuildKit actions for that sweep. Independent stages such as `uv-cache` may
-still run.
+Steps 1-7 run with no lengthy work in between. One revalidation or
+resource-recheck failure blocks all remaining Docker and BuildKit actions for
+that sweep. Independent stages such as `uv-cache` may still run.
 
 Between the recheck and the removal there is still a tiny unavoidable window.
 The Docker daemon itself provides the final guard:
@@ -137,20 +157,28 @@ and read-only inventories/reports remain available, while every Docker and
 BuildKit mutation is refused. This is deliberately conservative for proxies,
 forwarded sockets, rootless daemons and containerized daemons.
 
-## Release ledger
+## Settlement and release authorization
 
-`release` is an explicit, resource-scoped authorization for a completed,
-non-live task, including a resumable thread that has not been archived or
-deleted. It validates exact resource identity, registry adoption, task match,
-the daemon binding, fresh T3 state and a non-empty reason. It removes the
-ownership record and writes an auditable ledger entry with the prior record, and
-is revocable before cleanup. The release authorizes cleanup of only that exact
-resource, after retention and a fresh revalidation; it never deletes or
-authorizes deletion of the conversation, worktree or any other resource. If the
-task resumes, the release no longer authorizes deletion. Released resources with
+Settlement is the primary automatic authorization. A conversation that T3
+reports as settled, with no live run, provider session/thread, pending runtime
+request or pending background work, and past the retirement grace period,
+authorizes cleanup of its own disposable resources without any manual release.
+The predicate fails closed on unknown override values, a missing timestamp, a
+newer `unsettledAt`, snooze, or any live execution evidence. Inactivity, age and
+archiving are never treated as settlement.
+
+`release` remains an explicit, resource-scoped override for a completed,
+non-live task, including a resumable thread that has not been archived, deleted
+or settled. It validates exact resource identity, registry adoption, task match,
+the daemon binding and instance fingerprint, fresh T3 state and a non-empty
+reason. It removes the ownership record and writes an auditable ledger entry with
+the prior record, and is revocable before cleanup. The release authorizes cleanup
+of only that exact resource, after retention and a fresh revalidation; it never
+deletes or authorizes deletion of the conversation, worktree or any other
+resource. If the task resumes, the release no longer authorizes deletion, even
+though the conversation may later become settled again. Released resources with
 no daemon binding or a conflicting label/record are report-only, and re-adoption
-is refused until the release is revoked. Unreleased resources still require a
-verified deletion timestamp and the retirement grace period.
+is refused until the release is revoked.
 
 ## BuildKit gate
 

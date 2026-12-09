@@ -16,7 +16,7 @@ Everything else is inventory.
 | `t3maintenance/config.py` | Schema validation, conservative defaults, v1 migration. |
 | `t3maintenance/storage.py` | `df` measurement, pressure, target and reclaimed-space calculations. |
 | `t3maintenance/registry.py` | Atomic ownership registry, daemon binding, release ledger and strict IDs. |
-| `t3maintenance/t3state.py` | Read-only T3 SQLite snapshot, retirement/completion proofs and thread classification. |
+| `t3maintenance/t3state.py` | Read-only T3 SQLite snapshot, retirement/settlement/completion proofs and thread classification. |
 | `t3maintenance/docker.py` | Endpoint and daemon-peer verification, inventory, ownership decisions, exact-ID mutations and builder checks. |
 | `t3maintenance/caches.py` | Cache, Playwright and global-package reporting. |
 | `t3maintenance/worktrees.py` | Worktree, scratch and build-output reporting. |
@@ -38,10 +38,12 @@ config.json ──> validate/migrate ──┐
 T3 state (read-only) ──> snapshot ─┤        │
 ownership.json ──> registry ───────┤        ├──> plan actions
 Docker (local socket) ──> inventory┘        │
-                                            ├──> re-measure pressure
-                                            ├──> re-read daemon identity
-                                            ├──> re-read registry + T3 state
-                                            ├──> re-inspect each resource
+                                            ├──> re-inspect exact resource
+                                            ├──> re-read T3 state
+                                            ├──> re-read registry/release
+                                            ├──> re-evaluate protection
+                                            ├──> re-verify daemon identity/peer
+                                            ├──> recheck disk/recovery target
                                             ├──> exact-ID removal
                                             └──> measure, persist report
 ```
@@ -67,11 +69,17 @@ For each Docker resource:
    - neither: unowned, protected, never selected.
 
 A registry record stores the immutable ID, the live name (for operators), the
-owning task, the role, the owner, adoption time, the disposable flag and the
-verified Docker `daemon_id`. Saving is atomic, mode `0600`, and refuses to
-overwrite a registry that failed to load. IDs are validated strictly by kind;
-short prefixes and tag-based image references are rejected. A record adopted
-from a different daemon is a conflict, not ownership.
+owning task, the role, the owner, adoption time, the disposable flag, the
+verified Docker `daemon_id` and an immutable instance fingerprint
+(`instance_token`). Saving is atomic, mode `0600`, and refuses to overwrite a
+registry that failed to load. IDs are validated strictly by kind; short prefixes
+and tag-based image references are rejected. A record adopted from a different
+daemon is a conflict, not ownership. The instance fingerprint (resource
+`Created` time plus, for images, the daemon's local `LastTagTime`) distinguishes a
+recreated content-identical image from the adopted one; a mismatch protects the
+resource and requires explicit re-adoption. Legacy image records without a
+fingerprint fail closed until re-adopted; containers and networks keep their
+random immutable IDs.
 
 Release and revocation live in a separate `releases` map. A release removes the
 ownership record, preserves the prior record in the ledger and never deletes the
@@ -83,8 +91,8 @@ lock.
 ## T3 state snapshot
 
 The snapshot opens the state database with `mode=ro` and `PRAGMA query_only=ON`.
-It requires the four projection tables used by the installed version. A missing
-table or column makes the snapshot incomplete rather than guessed. The indexed
+It requires the projection tables used by the installed version. A missing table
+or column makes the snapshot incomplete rather than guessed. The indexed
 `archived_at` and `deleted_at` columns are canonical; when the JSON payload
 carries a different value the snapshot is incomplete and fails closed instead of
 choosing a side.
@@ -97,18 +105,35 @@ A task is retired when:
 - the thread is not recent and not resumable;
 - an explicit deletion timestamp exists and is older than the grace period.
 
-Archived-but-not-deleted threads are not retired because they can be restored.
-Unknown task IDs are never retired. The snapshot also exposes a classification
+A conversation is settled when T3's own lifecycle state proves it:
+
+- `settledOverride` is `settled` with a verified `settledAt`;
+- `unsettledAt` is not newer than `settledAt` and the conversation is not
+  snoozed;
+- no run is non-terminal, no provider session/thread is live and no runtime
+  request or background work is pending;
+- the latest run is terminal;
+- the settlement is older than the retirement grace period.
+
+Settlement fails closed on unknown override values, malformed payloads, a
+future timestamp or an unreadable database. It never authorizes unrelated or
+unowned resources; it only unlocks the same ownership, protection and retention
+checks used for a retired task.
+
+Archived-but-not-deleted threads are not retired because they can be restored,
+and they are not settled unless T3 explicitly records settlement. Unknown task
+IDs are never retired or settled. The snapshot also exposes a classification
 breakdown (running, deleted, archived, recently updated, resumable) so an active
 count can be explained rather than treated as a deletion list.
 
 `release` uses a separate completion proof: the task has a terminal latest run
-and no live activity. It does not require archiving or a retirement grace
-period, so an ordinary completed coding task can release a specific disposable
-resource. That proof authorizes cleanup of only the released resource; deletion
-of unreleased resources still requires the retirement proof above. The cleanup
-recheck requires the task to remain non-live and the daemon binding and labels
-to stay consistent.
+and no live activity. It does not require archiving, deletion or settlement, so
+an ordinary completed coding task can release a specific disposable resource.
+That proof authorizes cleanup of only the released resource and stops working if
+the task resumes. Deletion of unreleased resources still requires retirement or
+authoritative settlement. The cleanup recheck requires the task to remain
+non-live and the daemon binding, instance fingerprint and labels to stay
+consistent.
 
 ## State directory
 

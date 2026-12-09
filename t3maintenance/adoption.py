@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from .docker import DockerSession, _labels, resolve_ownership
+from .docker import DockerSession, _labels, instance_token, resolve_ownership
 from .registry import OwnershipRecord, Registry, ReleaseRecord, validate_identity
 from .util import MaintenanceError, failure, iso, utcnow
 
@@ -105,6 +105,11 @@ def adopt(
 
     raw = _inspect_one(session, kind, reference)
     identity, live_name = _identity(kind, raw)
+    live_token = instance_token(kind, raw)
+    if live_token is None:
+        raise MaintenanceError(
+            "Docker did not expose a stable instance identity; adoption refused"
+        )
     if kind != "volume" and reference not in {identity, live_name}:
         raise MaintenanceError(
             "reference is not an exact name or full immutable id; prefix adoption is refused"
@@ -131,6 +136,7 @@ def adopt(
         registry,
         session.daemon_id,
         require_daemon_binding=(existing is None or existing.daemon_id is not None),
+        live_instance_token=live_token,
     )
     if ownership.conflict or ownership.malformed:
         raise MaintenanceError(
@@ -145,7 +151,12 @@ def adopt(
             raise MaintenanceError(
                 "resource is already adopted by a different task; refusing to rebind it"
             )
-        if existing.daemon_id is None:
+        if existing.instance_token not in (None, live_token):
+            raise MaintenanceError(
+                "registry record belongs to a different Docker instance; "
+                "the resource was recreated and cannot be adopted under the old record"
+            )
+        if existing.daemon_id is None or existing.instance_token is None:
             record = OwnershipRecord(
                 kind=existing.kind,
                 id=existing.id,
@@ -156,6 +167,7 @@ def adopt(
                 adopted_at=existing.adopted_at,
                 disposable=existing.disposable,
                 daemon_id=session.daemon_id,
+                instance_token=live_token,
             )
             result = {
                 "result": "planned" if not apply else "rebound",
@@ -165,8 +177,9 @@ def adopt(
                 "name": record.name,
                 "task_id": existing.task_id,
                 "role": existing.role,
-                "previous_daemon_id": None,
+                "previous_daemon_id": existing.daemon_id,
                 "daemon_id": session.daemon_id,
+                "instance_token_repaired": existing.instance_token is None,
                 "adoption_basis": adoption_basis,
             }
             if apply:
@@ -200,6 +213,7 @@ def adopt(
         adopted_at=iso(utcnow()),
         disposable=record_disposable,
         daemon_id=session.daemon_id,
+        instance_token=live_token,
     )
     result = {
         "result": "planned" if not apply else "adopted",
@@ -267,6 +281,7 @@ def release(
         raise MaintenanceError("T3 state is unavailable; release cannot be verified")
     raw = _inspect_one(session, kind, reference)
     identity, live_name = _identity(kind, raw)
+    live_token = instance_token(kind, raw)
     _exact_reference(kind, reference, identity, live_name)
     existing = registry.active_release(kind, identity, task_id)
     if existing is not None:
@@ -298,6 +313,7 @@ def release(
         registry,
         session.daemon_id,
         require_daemon_binding=False,
+        live_instance_token=live_token,
     )
     if ownership.conflict or ownership.malformed or not ownership.owned:
         raise MaintenanceError(

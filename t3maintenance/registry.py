@@ -31,7 +31,7 @@ FIELDS = {
     "adopted_at",
     "disposable",
 }
-OPTIONAL_FIELDS = {"daemon_id"}
+OPTIONAL_FIELDS = {"daemon_id", "instance_token"}
 RELEASE_FIELDS = {
     "release_id",
     "kind",
@@ -87,6 +87,7 @@ class OwnershipRecord:
     adopted_at: str
     disposable: bool = True
     daemon_id: str | None = None
+    instance_token: str | None = None
     source: str = "registry"
 
     def to_dict(self) -> dict:
@@ -100,6 +101,7 @@ class OwnershipRecord:
             "adopted_at": self.adopted_at,
             "disposable": self.disposable,
             "daemon_id": self.daemon_id,
+            "instance_token": self.instance_token,
         }
 
     @classmethod
@@ -126,6 +128,15 @@ class OwnershipRecord:
         if type(raw["disposable"]) is not bool:
             raise ValueError("disposable must be true or false")
         daemon_id = validate_daemon_id(raw.get("daemon_id"))
+        instance_token = raw.get("instance_token")
+        if instance_token is not None:
+            if (
+                not isinstance(instance_token, str)
+                or not instance_token
+                or len(instance_token) > 256
+                or any(char in instance_token for char in "\0\r\n")
+            ):
+                raise ValueError("instance_token must be a short safe string")
         return cls(
             kind=raw["kind"],
             id=raw["id"],
@@ -136,6 +147,7 @@ class OwnershipRecord:
             adopted_at=raw["adopted_at"],
             disposable=raw["disposable"],
             daemon_id=daemon_id,
+            instance_token=instance_token,
         )
 
 
@@ -319,9 +331,14 @@ class Registry:
         if existing and existing.to_dict() != record.to_dict():
             previous = existing.to_dict()
             candidate = record.to_dict()
-            if allow_unbound_upgrade and previous.get("daemon_id") is None:
-                previous.pop("daemon_id", None)
-                candidate.pop("daemon_id", None)
+            if allow_unbound_upgrade:
+                # Repair a legacy record only when the field was absent. A
+                # present conflicting binding or instance token must never be
+                # overwritten by re-adoption.
+                for field in ("daemon_id", "instance_token"):
+                    if previous.get(field) is None:
+                        previous.pop(field, None)
+                        candidate.pop(field, None)
                 if previous == candidate:
                     self.resources[key] = record
                     return

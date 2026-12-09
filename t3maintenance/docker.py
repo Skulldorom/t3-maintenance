@@ -16,7 +16,18 @@ from .registry import OwnershipRecord, Registry, validate_identity
 from .util import MaintenanceError, age_hours, failure, run, utcnow
 
 BUILTIN_NETWORKS = {"bridge", "host", "none"}
-PROTECTED_ROLES = {"database", "db", "postgres", "cache", "volume", "data"}
+PROTECTED_ROLES = {
+    "cache",
+    "data",
+    "database",
+    "db",
+    "keep",
+    "persistent",
+    "postgres",
+    "protected",
+    "state",
+    "volume",
+}
 DOCKERD_BINARY = Path("/usr/bin/dockerd")
 SAFE_DAEMON_ID = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 
@@ -492,6 +503,46 @@ def _labels(raw) -> dict[str, str]:
     return result
 
 
+def instance_token(kind: str, raw: dict) -> str | None:
+    """Fingerprint the live Docker object instance, not only its content ID.
+
+    A Docker image ID is a content digest: deleting and re-pulling the same
+    image yields the same ID. The image config creation time plus the daemon's
+    local last-tag time distinguish that recreated instance. Containers and
+    networks already have random immutable IDs; their creation time is added as
+    a defensive check. Missing data returns ``None`` and protects the resource.
+    """
+    created = raw.get("CreatedAt") if kind == "volume" else raw.get("Created")
+    if not isinstance(created, str) or not created.strip():
+        return None
+    if any(char in created for char in "\0\r\n"):
+        return None
+    if kind == "image":
+        metadata = raw.get("Metadata")
+        last_tag = metadata.get("LastTagTime") if isinstance(metadata, dict) else None
+        if last_tag is not None and (
+            not isinstance(last_tag, str) or any(char in last_tag for char in "\0\r\n")
+        ):
+            return None
+        return f"image:{created}|{last_tag or ''}"
+    return f"{kind}:{created}"
+
+
+def _verify_instance_token(kind: str, record, live_token: str | None) -> str | None:
+    """Return an error when a record cannot prove the live instance identity."""
+    if record.instance_token is None:
+        if kind == "image":
+            return "image record predates instance identity; re-adopt it explicitly"
+        # Containers and networks have random immutable IDs, so a legacy record
+        # without a creation token is still bound to one exact resource.
+        return None
+    if live_token is None:
+        return "live Docker instance identity is unavailable"
+    if record.instance_token != live_token:
+        return "record belongs to a different Docker instance; re-adopt it"
+    return None
+
+
 @dataclass
 class Ownership:
     owned: bool = False
@@ -502,6 +553,7 @@ class Ownership:
     malformed: bool = False
     conflict: bool = False
     released: bool = False
+    released_at: str | None = None
     reason: str = ""
 
     def to_dict(self) -> dict:
@@ -514,6 +566,7 @@ class Ownership:
             "malformed": self.malformed,
             "conflict": self.conflict,
             "released": self.released,
+            "released_at": self.released_at,
             "reason": self.reason,
         }
 
@@ -565,6 +618,7 @@ def resolve_ownership(
     registry: Registry,
     daemon_id: str | None = None,
     require_daemon_binding: bool = True,
+    live_instance_token: str | None = None,
 ) -> Ownership:
     if registry.load_failed:
         return Ownership(
@@ -628,6 +682,13 @@ def resolve_ownership(
                 released=True,
                 reason="released record was adopted from a different Docker daemon",
             )
+        token_error = _verify_instance_token(kind, prior, live_instance_token)
+        if token_error:
+            return Ownership(
+                malformed=True,
+                released=True,
+                reason=f"active release cannot be verified: {token_error}",
+            )
         by_label = _label_ownership(kind, labels, cfg)
         if by_label.owned and (
             by_label.task_id != prior.task_id
@@ -648,6 +709,7 @@ def resolve_ownership(
             task_id=prior.task_id,
             role=prior.role,
             disposable=prior.disposable,
+            released_at=release.released_at,
             reason=(f"explicitly released by {release.released_by}: {release.reason}"),
         )
     by_label = _label_ownership(kind, labels, cfg)
@@ -676,6 +738,12 @@ def resolve_ownership(
             return Ownership(
                 conflict=True,
                 reason="registry record was adopted from a different Docker daemon",
+            )
+        token_error = _verify_instance_token(kind, record, live_instance_token)
+        if token_error:
+            return Ownership(
+                malformed=True,
+                reason=f"registry record cannot be verified: {token_error}",
             )
         if by_label.owned and (
             by_label.task_id != record.task_id
@@ -711,6 +779,7 @@ class Container:
     mounts: list
     ownership: Ownership | None = None
     stopped_hours: float | None = None
+    instance_token: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -725,6 +794,7 @@ class Container:
             "mounts": self.mounts,
             "ownership": self.ownership.to_dict() if self.ownership else None,
             "stopped_hours": self.stopped_hours,
+            "instance_token": self.instance_token,
         }
 
 
@@ -738,6 +808,7 @@ class Network:
     attached: list
     ownership: Ownership | None = None
     age_hours: float | None = None
+    instance_token: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -749,6 +820,7 @@ class Network:
             "attached": self.attached,
             "ownership": self.ownership.to_dict() if self.ownership else None,
             "age_hours": self.age_hours,
+            "instance_token": self.instance_token,
         }
 
 
@@ -762,6 +834,7 @@ class Image:
     ownership: Ownership | None = None
     age_hours: float | None = None
     container_references: list = field(default_factory=list)
+    instance_token: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -773,6 +846,7 @@ class Image:
             "ownership": self.ownership.to_dict() if self.ownership else None,
             "age_hours": self.age_hours,
             "container_references": self.container_references,
+            "instance_token": self.instance_token,
         }
 
 
@@ -788,6 +862,7 @@ class Volume:
     age_hours: float | None = None
     size_bytes: None = None
     size_reason: str = "not measured: mountpoint probing is intentionally disabled"
+    instance_token: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -803,6 +878,7 @@ class Volume:
             "size_bytes": self.size_bytes,
             "size_reason": self.size_reason,
             "report_only": True,
+            "instance_token": self.instance_token,
         }
 
 
@@ -862,8 +938,15 @@ def inspect_containers(
         )
         if not running and finished:
             item.stopped_hours = age_hours(finished, now)
+        item.instance_token = instance_token("container", raw)
         item.ownership = resolve_ownership(
-            "container", item.id, labels, cfg, registry, session.daemon_id
+            "container",
+            item.id,
+            labels,
+            cfg,
+            registry,
+            session.daemon_id,
+            live_instance_token=item.instance_token,
         )
         result.append(item)
     return result
@@ -886,8 +969,15 @@ def inspect_networks(
             attached=attached,
         )
         item.age_hours = age_hours(item.created)
+        item.instance_token = instance_token("network", raw)
         item.ownership = resolve_ownership(
-            "network", item.id, labels, cfg, registry, session.daemon_id
+            "network",
+            item.id,
+            labels,
+            cfg,
+            registry,
+            session.daemon_id,
+            live_instance_token=item.instance_token,
         )
         result.append(item)
     return result
@@ -916,8 +1006,15 @@ def inspect_images(
             container_references=list(used.get(raw["Id"], [])),
         )
         item.age_hours = age_hours(item.created)
+        item.instance_token = instance_token("image", raw)
         item.ownership = resolve_ownership(
-            "image", item.id, labels, cfg, registry, session.daemon_id
+            "image",
+            item.id,
+            labels,
+            cfg,
+            registry,
+            session.daemon_id,
+            live_instance_token=item.instance_token,
         )
         result.append(item)
     return result
@@ -950,8 +1047,15 @@ def inspect_volumes(
             anonymous=labels.get("com.docker.volume.anonymous") is not None,
         )
         item.age_hours = age_hours(item.created)
+        item.instance_token = instance_token("volume", raw)
         item.ownership = resolve_ownership(
-            "volume", name, labels, cfg, registry, session.daemon_id
+            "volume",
+            name,
+            labels,
+            cfg,
+            registry,
+            session.daemon_id,
+            live_instance_token=item.instance_token,
         )
         result.append(item)
     return result
@@ -1044,17 +1148,28 @@ def protected_reasons(
         return True, reasons
     retired, retirement_reason = snapshot.task_retired(ownership.task_id)
     if not retired:
-        if ownership.released:
-            completed, completion_reason = snapshot.task_completed(ownership.task_id)
+        # A genuinely settled conversation automatically authorizes cleanup of
+        # its owned disposable resources; no per-resource release is needed.
+        # An explicit release remains a separate, resource-scoped proof.
+        settled, settlement_reason = snapshot.task_settled(ownership.task_id)
+        if settled:
+            retirement_reason = settlement_reason
+        elif ownership.released:
+            completed, completion_reason = snapshot.task_completed(
+                ownership.task_id, since=ownership.released_at
+            )
             if completed:
                 retirement_reason = completion_reason
             else:
                 reasons.append(
-                    f"T3 task protection: {retirement_reason}; {completion_reason}"
+                    f"T3 task protection: {retirement_reason}; "
+                    f"{settlement_reason}; {completion_reason}"
                 )
                 return True, reasons
         else:
-            reasons.append(f"T3 task protection: {retirement_reason}")
+            reasons.append(
+                f"T3 task protection: {retirement_reason}; {settlement_reason}"
+            )
             return True, reasons
     if kind == "container":
         if item.running:

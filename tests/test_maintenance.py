@@ -21,6 +21,7 @@ from t3maintenance import caches, config, engine, reporting, storage  # noqa: E4
 from t3maintenance.adoption import adopt, release, revoke  # noqa: E402
 from t3maintenance.docker import (  # noqa: E402
     DockerSession,
+    instance_token,
     protected_reasons,
     resolve_ownership,
 )
@@ -436,6 +437,8 @@ class BaseCase(unittest.TestCase):
               run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+              provider_thread_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -805,7 +808,7 @@ class RegistryTests(BaseCase):
 
     def test_daemon_binding_roundtrip_and_release_ledger(self):
         record = self.record()
-        record.daemon_id = "df325199-97e7-4507-8428-8ac1e9589200"
+        record.daemon_id = "00000000-0000-4000-8000-000000000000"
         registry = self.registry([record])
         release_id = Registry.new_release_id()
         registry.add_release(
@@ -825,7 +828,7 @@ class RegistryTests(BaseCase):
         self.assertFalse(loaded.load_failed)
         self.assertEqual(
             loaded.get("container", "c" * 64).daemon_id,
-            "df325199-97e7-4507-8428-8ac1e9589200",
+            "00000000-0000-4000-8000-000000000000",
         )
         self.assertTrue(loaded.releases[release_id].active)
 
@@ -2341,6 +2344,8 @@ class T3StateTests(BaseCase):
               run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+              provider_thread_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2474,6 +2479,8 @@ class T3StateTests(BaseCase):
               run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
             CREATE TABLE orchestration_v2_projection_provider_sessions (
               provider_session_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+              provider_thread_id TEXT, thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests (
               runtime_request_id TEXT, thread_id TEXT, status TEXT);
             """
@@ -2515,6 +2522,193 @@ class T3StateTests(BaseCase):
         thread.latest_run_status = "completed"
         thread.session_running = True
         self.assertFalse(snapshot.task_completed("resumable")[0])
+
+    def test_settled_state_requires_t3_evidence_and_no_live_provider(self):
+        db_dir = self.tmp / "t3" / "userdata"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db = db_dir / "statev2.sqlite"
+        db.unlink(missing_ok=True)
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_threads (
+              thread_id TEXT, project_id TEXT, updated_at TEXT, archived_at TEXT,
+              deleted_at TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_runs (
+              run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_sessions (
+              provider_session_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+              provider_thread_id TEXT, thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_runtime_requests (
+              runtime_request_id TEXT, thread_id TEXT, status TEXT);
+            """
+        )
+        now = utcnow()
+        settled_at = iso(now - timedelta(days=3))
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?)",
+            (
+                "task-settled",
+                "project",
+                iso(now - timedelta(days=2)),
+                None,
+                None,
+                json.dumps(
+                    {
+                        "settledAt": settled_at,
+                        "settledOverride": "settled",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?)",
+            ("run", "task-settled", 1, "completed"),
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?)",
+            ("provider-thread", "task-settled", "idle"),
+        )
+        conn.commit()
+        conn.close()
+        from t3maintenance.t3state import load_t3_snapshot
+
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertTrue(snapshot.verified)
+        ok, reason = snapshot.task_settled("task-settled")
+        self.assertTrue(ok, reason)
+        self.assertIn("settled", reason)
+
+        # An explicitly not-loaded provider thread is quiescent, and an empty
+        # background-task array with a false thread-wait flag is harmless.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET status = ?",
+            ("not_loaded",),
+        )
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            (
+                json.dumps(
+                    {
+                        "settledAt": settled_at,
+                        "settledOverride": "settled",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                        "pendingBackgroundTasks": [],
+                        "blockedOnThreadWait": False,
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertTrue(snapshot.verified)
+        self.assertTrue(snapshot.task_settled("task-settled")[0])
+
+        # Non-empty background work blocks settlement.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            (
+                json.dumps(
+                    {
+                        "settledAt": settled_at,
+                        "settledOverride": "settled",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                        "pendingBackgroundTasks": [{"taskId": "bg"}],
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        # A thread blocked on a wait can still resume and is not settled.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            (
+                json.dumps(
+                    {
+                        "settledAt": settled_at,
+                        "settledOverride": "settled",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                        "pendingBackgroundTasks": [],
+                        "blockedOnThreadWait": True,
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            (
+                json.dumps(
+                    {
+                        "settledAt": settled_at,
+                        "settledOverride": "settled",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET status = ?",
+            ("active",),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "UPDATE orchestration_v2_projection_provider_threads SET status = 'idle'"
+        )
+        conn.execute("UPDATE orchestration_v2_projection_runs SET status = 'running'")
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
+
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE orchestration_v2_projection_runs SET status = 'completed'")
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ?",
+            (
+                json.dumps(
+                    {
+                        "settledAt": None,
+                        "settledOverride": "active",
+                        "archivedAt": None,
+                        "deletedAt": None,
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        snapshot = load_t3_snapshot(cfg=self.write_config())
+        self.assertFalse(snapshot.task_settled("task-settled")[0])
 
 
 class AdoptionTests(BaseCase):
@@ -2633,8 +2827,15 @@ class AdoptionTests(BaseCase):
         self.assertEqual(result["role"], "database")
         self.assertFalse(result["disposable"])
         loaded = Registry.load(registry.path)
+        live_token = instance_token("container", self.runner.containers[0])
         ownership = resolve_ownership(
-            "container", "c" * 64, labels, cfg, loaded, session.daemon_id
+            "container",
+            "c" * 64,
+            labels,
+            cfg,
+            loaded,
+            session.daemon_id,
+            live_instance_token=live_token,
         )
         self.assertFalse(ownership.conflict, ownership.reason)
         self.assertTrue(ownership.owned)
@@ -3233,6 +3434,451 @@ class ReleaseTests(BaseCase):
             apply=True,
         )
         self.assertEqual(released["result"], "released")
+
+
+class SettlementTests(BaseCase):
+    def completed_snapshot(self, task="task-done", hours=48, archived=False):
+        now = utcnow()
+        thread = ThreadState(
+            id=task,
+            updated_at=now - timedelta(hours=hours),
+            archived=archived,
+            latest_run_status="completed",
+        )
+        return T3Snapshot(
+            available=True,
+            complete=True,
+            threads={task: thread},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+
+    def container_record(self, identity, name, task="task-done"):
+        return OwnershipRecord(
+            kind="container",
+            id=identity,
+            name=name,
+            task_id=task,
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+        )
+
+    def settled_snapshot(self, task="task-done", **overrides):
+        now = utcnow()
+        fields = {
+            "id": task,
+            "updated_at": now - timedelta(hours=48),
+            "archived": False,
+            "settled_at": now - timedelta(hours=48),
+            "settled_override": "settled",
+            "latest_run_status": "completed",
+        }
+        fields.update(overrides)
+        thread = ThreadState(**fields)
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            threads={task: thread},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        return snapshot
+
+    def lifecycle_config(self):
+        return self.write_config(
+            lifecycle_dry_run=False,
+            automatic_cleanup=True,
+            automatic_stages={
+                "owned-containers": True,
+                "owned-networks": True,
+                "owned-images": True,
+            },
+        )
+
+    def settled_resources(self):
+        self.runner.add_container(
+            "c" * 64, "settled-one", labels=owned_labels(task="task-done")
+        )
+        self.runner.add_network(
+            "d" * 64,
+            "settled-net",
+            labels=owned_labels(kind="network", task="task-done"),
+        )
+        self.runner.add_image(
+            "sha256:" + "b" * 64,
+            labels=owned_labels(kind="image", task="task-done"),
+        )
+
+    def assert_settlement_protected(self, snapshot, resource="c" * 64):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            resource, "settled-one", labels=owned_labels(task="task-done")
+        )
+        ctx = self.ctx(cfg, snapshot=snapshot)
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == resource and action["status"] == "protected"
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+        return report
+
+    def test_settled_conversation_automatically_cleans_owned_disposable_resources(self):
+        cfg = self.lifecycle_config()
+        self.settled_resources()
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(*([make_disk(80)] * 6), make_disk(59)),
+        )
+        self.assertIn(["docker", "rm", "c" * 64], self.runner.calls)
+        self.assertIn(["docker", "network", "rm", "d" * 64], self.runner.calls)
+        self.assertIn(
+            ["docker", "image", "rm", "sha256:" + "b" * 64], self.runner.calls
+        )
+        self.assertEqual(
+            {action["resource"] for action in report["executed"]},
+            {"c" * 64, "d" * 64, "sha256:" + "b" * 64},
+        )
+        self.assertFalse(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_settlement_grace_blocks_premature_cleanup(self):
+        now = utcnow()
+        snapshot = self.settled_snapshot(settled_at=now - timedelta(hours=1))
+        report = self.assert_settlement_protected(snapshot)
+        self.assertTrue(
+            any(
+                "settled too recently" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+
+    def test_active_override_blocks_even_with_a_settle_timestamp(self):
+        snapshot = self.settled_snapshot(settled_override="active")
+        self.assert_settlement_protected(snapshot)
+
+    def test_missing_terminal_run_blocks_settlement(self):
+        snapshot = self.settled_snapshot(latest_run_status="")
+        self.assert_settlement_protected(snapshot)
+
+    def test_live_provider_thread_blocks_settlement(self):
+        snapshot = self.settled_snapshot(provider_status="active")
+        self.assert_settlement_protected(snapshot)
+
+    def test_pending_background_work_blocks_settlement(self):
+        snapshot = self.settled_snapshot(pending_background=True)
+        self.assert_settlement_protected(snapshot)
+
+    def test_pending_runtime_request_blocks_settlement(self):
+        snapshot = self.settled_snapshot(pending_request=True)
+        self.assert_settlement_protected(snapshot)
+
+    def test_live_provider_session_blocks_settlement(self):
+        snapshot = self.settled_snapshot(session_running=True)
+        self.assert_settlement_protected(snapshot)
+
+    def test_snoozed_conversation_blocks_settlement(self):
+        snapshot = self.settled_snapshot(snoozed_until=utcnow() + timedelta(hours=2))
+        self.assert_settlement_protected(snapshot)
+
+    def test_unsettled_after_settlement_blocks_cleanup(self):
+        now = utcnow()
+        snapshot = self.settled_snapshot(
+            settled_at=now - timedelta(hours=48),
+            unsettled_at=now - timedelta(hours=1),
+        )
+        self.assert_settlement_protected(snapshot)
+
+    def test_explicit_keep_beats_settlement(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64,
+            "kept",
+            labels=owned_labels(task="task-done", role="keep"),
+        )
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "protected resource role" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
+
+    def test_release_reprotects_after_resume_and_settlement_reauthorizes(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.registry([self.container_record("c" * 64, "release-me")])
+        released = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; history kept",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=48, archived=False),
+            apply=True,
+        )
+        self.assertEqual(released["result"], "released")
+        resumed = self.settled_snapshot(
+            settled_override="active",
+            settled_at=None,
+            updated_at=utcnow(),
+        )
+        ctx = self.ctx(cfg, snapshot=resumed)
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "activity after the release" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
+
+        # T3 settles the conversation again. The still-active release is not
+        # consulted because fresh settlement is sufficient authorization.
+        self.runner.calls.clear()
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertIn(["docker", "rm", "c" * 64], self.runner.calls)
+        self.assertEqual(report["executed"][0]["resource"], "c" * 64)
+
+    def test_concurrent_release_revocation_blocks_preplanned_deletion(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        registry = self.registry([self.container_record("c" * 64, "release-me")])
+        release(
+            "container",
+            "release-me",
+            "task-done",
+            "temporary",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=48, archived=False),
+            apply=True,
+        )
+        ctx = self.ctx(cfg, snapshot=self.completed_snapshot(hours=48, archived=False))
+        # A concurrent revoke removes the release between planning and the
+        # final revalidation. The completed task is not settled, so the
+        # resource must become protected again.
+        ctx.registry_loader = lambda: Registry(self.state / "ownership.json")
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_daemon_identity_change_during_final_revalidation_blocks_deletion(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64, "settled-one", labels=owned_labels(task="task-done")
+        )
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        snapshot = self.settled_snapshot()
+
+        def swap_daemon():
+            self.runner.daemon_id = "swapped-during-cleanup"
+            return snapshot
+
+        ctx.snapshot_loader = swap_daemon
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(report["failed"])
+        self.assertTrue(
+            any("Docker revalidation failed" in item for item in report["failures"])
+        )
+
+    def test_recovery_target_reached_at_final_recheck_blocks_deletion(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64, "settled-one", labels=owned_labels(task="task-done")
+        )
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(50)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "recovery target met before operation" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
+
+    def image_record(self, identity, token, task="task-done"):
+        return OwnershipRecord(
+            kind="image",
+            id=identity,
+            name="example:latest",
+            task_id=task,
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+            instance_token=token,
+        )
+
+    def test_recreated_content_identical_image_is_not_authorized(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        identity = "sha256:" + "b" * 64
+        self.runner.add_image(
+            identity, labels=owned_labels(kind="image", task="task-done")
+        )
+        live = instance_token("image", self.runner.images[0])
+        record = self.image_record(identity, live)
+        self.registry([record])
+        # Same content ID, different daemon instance identity (recreated image).
+        self.runner.images[0]["Created"] = iso(
+            utcnow() - timedelta(hours=25, seconds=1)
+        )
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "different Docker instance" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
+
+    def test_matching_image_instance_identity_authorizes_deletion(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        identity = "sha256:" + "b" * 64
+        self.runner.add_image(
+            identity, labels=owned_labels(kind="image", task="task-done")
+        )
+        live = instance_token("image", self.runner.images[0])
+        self.registry([self.image_record(identity, live)])
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertIn(["docker", "image", "rm", identity], self.runner.calls)
+
+    def test_stale_release_for_recreated_image_is_not_authorized(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        identity = "sha256:" + "b" * 64
+        self.runner.add_image(
+            identity, labels=owned_labels(kind="image", task="task-done")
+        )
+        live = instance_token("image", self.runner.images[0])
+        registry = self.registry([self.image_record(identity, live)])
+        session = self.session(cfg)
+        released = release(
+            "image",
+            "example:latest",
+            "task-done",
+            "temporary image",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=48, archived=False),
+            apply=True,
+        )
+        self.assertEqual(released["result"], "released")
+        self.runner.images[0]["Created"] = iso(
+            utcnow() - timedelta(hours=25, seconds=1)
+        )
+        ctx = self.ctx(cfg, snapshot=self.completed_snapshot(hours=48, archived=False))
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "active release cannot be verified" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
 
 
 class InstallationTests(BaseCase):
