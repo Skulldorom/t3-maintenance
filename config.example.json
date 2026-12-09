@@ -1,11 +1,38 @@
 {
+  "config_version": 2,
   "cleanup_threshold": 75,
   "critical_threshold": 85,
   "target_threshold": 60,
+  "min_free_gib": 3.0,
   "automatic_cleanup": false,
+  "lifecycle_dry_run": true,
   "automatic_stages": {
+    "owned-containers": false,
+    "owned-networks": false,
+    "owned-images": false,
     "docker-build-cache": false,
-    "docker-images": false,
     "uv-cache": false
-  }
+  },
+  "allow_host_buildkit_prune": false,
+  "retention_hours": {
+    "containers": 12,
+    "networks": 12,
+    "images": 24,
+    "build_cache": 24
+  },
+  "build_cache_keep_mib": 512,
+  "critical_cooldown_minutes": 60,
+  "recent_protection_hours": 24,
+  "retired_task_grace_hours": 24,
+  "docker": {
+    "allowed_endpoints": [
+      "unix:///var/run/docker.sock",
+      "unix:///run/docker.sock"
+    ]
+  },
+  "ownership": {
+    "label_prefix": "io.t3code",
+    "owner": "t3code"
+  },
+  "protected_paths": []
 }

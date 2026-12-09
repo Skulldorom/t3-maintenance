@@ -1,5 +1,5 @@
 [Unit]
-Description=T3 Code disk maintenance monitor
+Description=T3 Code resource lifecycle maintenance
 
 [Service]
 Type=oneshot
