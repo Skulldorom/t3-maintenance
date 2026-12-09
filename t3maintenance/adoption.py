@@ -161,7 +161,7 @@ def adopt(
             record = OwnershipRecord(
                 kind=existing.kind,
                 id=existing.id,
-                name=live_name or existing.name,
+                name=existing.name,
                 task_id=existing.task_id,
                 role=existing.role,
                 owner=existing.owner,
@@ -199,10 +199,10 @@ def adopt(
         }
 
     if ownership.owned:
-        record_role = ownership.role or role
+        record_role = (ownership.role or role).strip()
         record_disposable = ownership.disposable
     else:
-        record_role = role
+        record_role = (role or "").strip()
         record_disposable = True
     if not isinstance(record_role, str) or not record_role:
         raise MaintenanceError("adoption requires a non-empty role")

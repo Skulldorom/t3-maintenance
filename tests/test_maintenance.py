@@ -748,6 +748,14 @@ class RegistryTests(BaseCase):
         self.assertTrue(loaded.get("container", "c" * 64))
         self.assertEqual(loaded.path.stat().st_mode & 0o777, 0o600)
 
+    def test_whitespace_role_is_rejected_before_save(self):
+        record = self.record()
+        record.role = " "
+        registry = Registry(self.state / "ownership.json")
+        with self.assertRaises(MaintenanceError):
+            registry.put(record)
+        self.assertFalse(registry.path.exists())
+
     def test_image_registry_roundtrip(self):
         identity = "sha256:" + "a" * 64
         registry = self.registry([self.record("image", identity)])
@@ -2842,11 +2850,66 @@ class AdoptionTests(BaseCase):
         self.assertTrue(ownership.owned)
         self.assertFalse(ownership.disposable)
 
+    def test_adopt_rejects_whitespace_only_role(self):
+        cfg = self.write_config()
+        self.runner.add_container("c" * 64, "roleless")
+        session = self.session(cfg)
+        registry = self.registry()
+        with self.assertRaises(MaintenanceError):
+            adopt(
+                "container",
+                "roleless",
+                "task-retired",
+                " ",
+                cfg,
+                registry,
+                session,
+                self.snapshot(),
+                apply=True,
+            )
+        self.assertFalse(registry.path.exists())
+
+    def test_adopt_roleless_label_uses_requested_role_consistently(self):
+        cfg = self.write_config()
+        labels = owned_labels(task="task-retired")
+        labels.pop("io.t3code.role")
+        self.runner.add_container("c" * 64, "roleless-label", labels=labels)
+        session = self.session(cfg)
+        registry = self.registry()
+        result = adopt(
+            "container",
+            "roleless-label",
+            "task-retired",
+            "derived",
+            cfg,
+            registry,
+            session,
+            self.snapshot(),
+            apply=True,
+        )
+        self.assertTrue(result["applied"])
+        loaded = Registry.load(registry.path)
+        live_token = instance_token("container", self.runner.containers[0])
+        ownership = resolve_ownership(
+            "container",
+            "c" * 64,
+            labels,
+            cfg,
+            loaded,
+            session.daemon_id,
+            live_instance_token=live_token,
+        )
+        self.assertFalse(ownership.conflict, ownership.reason)
+        self.assertTrue(ownership.owned)
+        self.assertEqual(ownership.role, "derived")
+
     def test_adopt_repairs_legacy_image_record(self):
         cfg = self.write_config()
         identity = "sha256:" + "b" * 64
         self.runner.add_image(
-            identity, labels=owned_labels(kind="image", task="task-done")
+            identity,
+            tags=["retagged:v2"],
+            labels=owned_labels(kind="image", task="task-done"),
         )
         legacy = OwnershipRecord(
             kind="image",
@@ -2877,7 +2940,7 @@ class AdoptionTests(BaseCase):
         )
         planned = adopt(
             "image",
-            "example:latest",
+            "retagged:v2",
             "task-done",
             "test",
             cfg,
@@ -2890,7 +2953,7 @@ class AdoptionTests(BaseCase):
         self.assertTrue(planned["instance_token_repaired"])
         repaired = adopt(
             "image",
-            "example:latest",
+            "retagged:v2",
             "task-done",
             "test",
             cfg,
@@ -2907,6 +2970,7 @@ class AdoptionTests(BaseCase):
             record.instance_token,
             instance_token("image", self.runner.images[0]),
         )
+        self.assertEqual(record.name, "example:latest")
 
 
 class ReleaseTests(BaseCase):
@@ -3654,6 +3718,48 @@ class SettlementTests(BaseCase):
         snapshot = self.settled_snapshot(pending_background=True)
         self.assert_settlement_protected(snapshot)
 
+    def test_pending_background_blocks_retirement_and_release(self):
+        now = utcnow()
+        thread = ThreadState(
+            id="task-bg",
+            updated_at=now - timedelta(hours=48),
+            deleted_at=now - timedelta(hours=48),
+            archived=False,
+            latest_run_status="completed",
+            pending_background=True,
+        )
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            threads={"task-bg": thread},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        self.assertFalse(snapshot.task_retired("task-bg")[0])
+        self.assertFalse(snapshot.task_completed("task-bg")[0])
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "e" * 64, "background", labels=owned_labels(task="task-bg")
+        )
+        ctx = self.ctx(cfg, snapshot=snapshot)
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "e" * 64 and action["status"] == "protected"
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+
     def test_pending_runtime_request_blocks_settlement(self):
         snapshot = self.settled_snapshot(pending_request=True)
         self.assert_settlement_protected(snapshot)
@@ -3854,6 +3960,42 @@ class SettlementTests(BaseCase):
             adopted_at=iso(),
             daemon_id="test-daemon-id",
             instance_token=token,
+        )
+
+    def test_tokenless_legacy_image_is_not_authorized(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        identity = "sha256:" + "b" * 64
+        self.runner.add_image(
+            identity, labels=owned_labels(kind="image", task="task-done")
+        )
+        legacy = OwnershipRecord(
+            kind="image",
+            id=identity,
+            name="example:latest",
+            task_id="task-done",
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+            instance_token=None,
+        )
+        self.registry([legacy])
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "predates instance identity" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
         )
 
     def test_recreated_content_identical_image_is_not_authorized(self):

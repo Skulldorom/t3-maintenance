@@ -82,6 +82,7 @@ class ThreadState:
             run_active
             or self.session_running
             or self.pending_request
+            or self.pending_background
             or self.provider_active
         )
 

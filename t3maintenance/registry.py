@@ -326,7 +326,7 @@ class Registry:
             )
         validate_identity(record.kind, record.id)
         validate_daemon_id(record.daemon_id)
-        if not isinstance(record.role, str) or not record.role:
+        if not isinstance(record.role, str) or not record.role.strip():
             raise RegistryError("ownership record requires a non-empty role")
         key = self.key(record.kind, record.id)
         existing = self.resources.get(key)

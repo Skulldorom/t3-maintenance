@@ -62,6 +62,8 @@ This means:
 
 - an active, resumable, snoozed or unsettled conversation keeps its resources
   protected;
+- pending background work also protects a deleted conversation; deletion alone
+  is not evidence that the work finished;
 - resuming a conversation reprotects its resources on the next run, even if a
   release was previously active;
 - once the conversation is genuinely settled again, resources may become

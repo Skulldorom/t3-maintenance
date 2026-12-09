@@ -754,14 +754,18 @@ def resolve_ownership(
                 malformed=True,
                 reason=f"registry record cannot be verified: {token_error}",
             )
-        if by_label.owned and (
-            by_label.task_id != record.task_id
-            or (by_label.role or None) != (record.role or None)
-            or bool(by_label.disposable) != bool(record.disposable)
-        ):
-            return Ownership(
-                conflict=True, reason="ownership labels and registry record disagree"
-            )
+        if by_label.owned:
+            label_role = (by_label.role or "").strip()
+            record_role = (record.role or "").strip()
+            if (
+                by_label.task_id != record.task_id
+                or (label_role and label_role != record_role)
+                or bool(by_label.disposable) != bool(record.disposable)
+            ):
+                return Ownership(
+                    conflict=True,
+                    reason="ownership labels and registry record disagree",
+                )
         if by_label.malformed:
             return by_label
         return Ownership(
@@ -1149,7 +1153,7 @@ def protected_reasons(
     if not ownership.disposable:
         reasons.append("ownership record is not marked disposable")
         return True, reasons
-    if ownership.role and ownership.role.lower() in PROTECTED_ROLES:
+    if ownership.role and ownership.role.strip().lower() in PROTECTED_ROLES:
         reasons.append(f"protected resource role: {ownership.role}")
         return True, reasons
     if snapshot is None or not snapshot.verified:

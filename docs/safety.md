@@ -58,6 +58,7 @@ The implementation enforces these rules in code, not documentation alone:
 | Thread column and payload disagree on archive or deletion state | Snapshot unverified; fail closed. |
 | Unknown or malformed settlement override | Snapshot unverified; fail closed. |
 | Task unknown, active, recent, archived, or not deleted long enough | Resource protected. |
+| Deleted task still has pending background work | Treated as live activity; resource protected even after the retirement grace period. |
 | Conversation not settled, or settled with no verified timestamp | Resource protected unless the exact resource was explicitly released. |
 | Conversation settled, but a live run, provider session/thread, pending runtime request or pending background work remains | Resource protected; settlement is not proven. |
 | `unsettledAt` is newer than `settledAt`, or the conversation is snoozed | Resource protected. |
