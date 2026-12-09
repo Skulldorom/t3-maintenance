@@ -324,6 +324,10 @@ class Registry:
             raise RegistryError(
                 "ownership registry could not be loaded; refusing to overwrite it"
             )
+        try:
+            OwnershipRecord.from_dict(record.to_dict())
+        except (TypeError, ValueError) as exc:
+            raise RegistryError(f"invalid ownership record: {exc}") from exc
         validate_identity(record.kind, record.id)
         validate_daemon_id(record.daemon_id)
         if not isinstance(record.role, str) or not record.role.strip():

@@ -613,6 +613,13 @@ def _label_ownership(kind: str, labels: dict[str, str], cfg: dict) -> Ownership:
     )
 
 
+def _label_role_matches(label_role: str | None, record_role: str | None) -> bool:
+    """An absent label role is neutral; a present role must match the record."""
+    label = (label_role or "").strip()
+    record = (record_role or "").strip()
+    return not label or label == record
+
+
 def resolve_ownership(
     kind: str,
     resource_id: str,
@@ -696,7 +703,7 @@ def resolve_ownership(
         by_label = _label_ownership(kind, labels, cfg)
         if by_label.owned and (
             by_label.task_id != prior.task_id
-            or (by_label.role or None) != (prior.role or None)
+            or not _label_role_matches(by_label.role, prior.role)
             or bool(by_label.disposable) != bool(prior.disposable)
         ):
             return Ownership(
@@ -755,11 +762,9 @@ def resolve_ownership(
                 reason=f"registry record cannot be verified: {token_error}",
             )
         if by_label.owned:
-            label_role = (by_label.role or "").strip()
-            record_role = (record.role or "").strip()
             if (
                 by_label.task_id != record.task_id
-                or (label_role and label_role != record_role)
+                or not _label_role_matches(by_label.role, record.role)
                 or bool(by_label.disposable) != bool(record.disposable)
             ):
                 return Ownership(

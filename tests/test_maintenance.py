@@ -756,6 +756,22 @@ class RegistryTests(BaseCase):
             registry.put(record)
         self.assertFalse(registry.path.exists())
 
+    def test_put_rejects_unsafe_or_malformed_records(self):
+        mutations = (
+            ("role", "test\ninjected"),
+            ("role", " "),
+            ("adopted_at", "not-a-timestamp"),
+            ("disposable", "true"),
+            ("name", ""),
+        )
+        for field, value in mutations:
+            record = self.record()
+            setattr(record, field, value)
+            registry = Registry(self.state / "ownership.json")
+            with self.assertRaises(MaintenanceError):
+                registry.put(record)
+            self.assertFalse(registry.path.exists(), field)
+
     def test_image_registry_roundtrip(self):
         identity = "sha256:" + "a" * 64
         registry = self.registry([self.record("image", identity)])
@@ -3137,6 +3153,99 @@ class ReleaseTests(BaseCase):
         with self.assertRaises(MaintenanceError):
             revoke(result["release_id"], restored, apply=True)
 
+    def test_release_with_roleless_labels_authorizes_cleanup(self):
+        cfg = self.lifecycle_config()
+        labels = owned_labels(task="task-done")
+        labels.pop("io.t3code.role")
+        identity = "c" * 64
+        self.runner.add_container(identity, "release-me", labels=labels)
+        registry = self.registry()
+        session = self.session(cfg)
+        snapshot = self.completed_snapshot(hours=0, archived=False)
+        adopted = adopt(
+            "container",
+            "release-me",
+            "task-done",
+            "derived",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        self.assertTrue(adopted["applied"])
+        released = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; cleanup",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        self.assertEqual(released["result"], "released")
+        report = engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=self.ctx(cfg, snapshot=snapshot),
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertIn(["docker", "rm", identity], self.runner.calls)
+        self.assertEqual(report["executed"][0]["resource"], identity)
+
+    def test_revoked_roleless_label_release_restores_protection(self):
+        cfg = self.lifecycle_config()
+        labels = owned_labels(task="task-done")
+        labels.pop("io.t3code.role")
+        identity = "d" * 64
+        self.runner.add_container(identity, "release-me-2", labels=labels)
+        registry = self.registry()
+        session = self.session(cfg)
+        snapshot = self.completed_snapshot(hours=0, archived=False)
+        adopt(
+            "container",
+            "release-me-2",
+            "task-done",
+            "derived",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        released = release(
+            "container",
+            "release-me-2",
+            "task-done",
+            "task finished; cleanup",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        revoke(released["release_id"], registry, apply=True, actor="operator")
+        report = engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=self.ctx(cfg, snapshot=snapshot),
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action["resource"] == identity and action["status"] == "protected"
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+
     def test_release_repairs_legacy_record_without_daemon_binding(self):
         cfg = self.write_config()
         self.runner.add_container(
@@ -3741,6 +3850,32 @@ class SettlementTests(BaseCase):
         self.runner.add_container(
             "e" * 64, "background", labels=owned_labels(task="task-bg")
         )
+        registry = self.registry(
+            [
+                OwnershipRecord(
+                    kind="container",
+                    id="e" * 64,
+                    name="background",
+                    task_id="task-bg",
+                    role="test",
+                    owner="t3code",
+                    adopted_at=iso(),
+                    daemon_id="test-daemon-id",
+                )
+            ]
+        )
+        with self.assertRaises(MaintenanceError):
+            release(
+                "container",
+                "background",
+                "task-bg",
+                "cleanup",
+                cfg,
+                registry,
+                self.session(cfg),
+                snapshot,
+                apply=False,
+            )
         ctx = self.ctx(cfg, snapshot=snapshot)
         report = engine.cleanup(
             cfg,
@@ -3786,6 +3921,31 @@ class SettlementTests(BaseCase):
             "c" * 64,
             "kept",
             labels=owned_labels(task="task-done", role="keep"),
+        )
+        ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "protected resource role" in " ".join(a.get("reasons", []))
+                for a in report["skipped"]
+            )
+        )
+
+    def test_padded_protected_role_still_beats_settlement(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.runner.add_container(
+            "c" * 64,
+            "kept",
+            labels=owned_labels(task="task-done", role=" keep "),
         )
         ctx = self.ctx(cfg, snapshot=self.settled_snapshot())
         report = engine.cleanup(
