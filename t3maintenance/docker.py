@@ -106,6 +106,7 @@ def _daemon_process_reason(
     *,
     proc_root: Path = Path("/proc"),
     self_proc: Path = Path("/proc/self"),
+    expected_uid: int = 0,
 ) -> tuple[bool, str]:
     base = proc_root / str(pid)
     try:
@@ -124,8 +125,11 @@ def _daemon_process_reason(
         same_file = False
     if not same_file and peer_binary != binary:
         return False, "Docker socket peer is not the native dockerd binary"
-    if not stat.S_ISREG(peer_exe.st_mode) or peer_exe.st_uid != 0:
-        return False, f"candidate daemon pid {pid} is not a root-owned regular file"
+    if not stat.S_ISREG(peer_exe.st_mode) or peer_exe.st_uid != expected_uid:
+        return False, (
+            f"candidate daemon pid {pid} is not a regular file owned by "
+            f"uid {expected_uid}"
+        )
     if peer_exe.st_mode & 0o022:
         return False, f"candidate daemon pid {pid} is writable by group or others"
     try:
@@ -146,6 +150,7 @@ def verify_local_daemon(
     self_proc: Path = Path("/proc/self"),
     peer_factory=None,
     net_unix: str | None = None,
+    expected_uid: int = 0,
 ) -> tuple[bool, str]:
     """Verify the Unix socket peer is the native root-owned dockerd.
 
@@ -172,15 +177,17 @@ def verify_local_daemon(
                 pid, uid, _gid = _peer_credentials(peer)
     except (OSError, struct.error) as exc:
         return False, f"could not inspect Docker socket peer: {exc}"
-    if uid != 0:
-        return False, "Docker socket peer is not owned by root"
+    if uid != expected_uid:
+        return False, (
+            f"Docker socket peer uid {uid} does not match expected uid {expected_uid}"
+        )
     binary = Path(expected_binary or DOCKERD_BINARY)
     try:
         binary_info = os.stat(binary, follow_symlinks=False)
     except OSError as exc:
         return False, f"could not stat native dockerd binary {binary}: {exc}"
-    if not stat.S_ISREG(binary_info.st_mode) or binary_info.st_uid != 0:
-        return False, f"{binary} is not a root-owned regular file"
+    if not stat.S_ISREG(binary_info.st_mode) or binary_info.st_uid != expected_uid:
+        return False, (f"{binary} is not a regular file owned by uid {expected_uid}")
     if binary_info.st_mode & 0o022:
         return False, f"{binary} is writable by group or others"
     candidates = _socket_owner_pids(path, proc_root=proc_root, net_unix=net_unix)
@@ -191,7 +198,12 @@ def verify_local_daemon(
     reasons = []
     for candidate in sorted(candidates):
         ok, reason = _daemon_process_reason(
-            candidate, binary, binary_info, proc_root=proc_root, self_proc=self_proc
+            candidate,
+            binary,
+            binary_info,
+            proc_root=proc_root,
+            self_proc=self_proc,
+            expected_uid=expected_uid,
         )
         if ok:
             return True, reason

@@ -1003,19 +1003,22 @@ class DockerOwnershipTests(BaseCase):
             server.close()
         self.assertFalse(ok)
         self.assertTrue(
-            "not the native dockerd binary" in reason or "not owned by root" in reason,
+            "not the native dockerd binary" in reason
+            or "does not match expected uid" in reason,
             reason,
         )
 
     def test_verify_local_daemon_rejects_non_dockerd_process(self):
         verify_local_daemon = self.real_verify_local_daemon()
 
-        binary = Path("/usr/bin/false")
-        other = Path("/usr/bin/env")
-        if not (binary.exists() and other.exists()):
-            self.skipTest("system binaries for the mismatch fixture are unavailable")
         proc = self.tmp / "proc"
         self_proc = self.tmp / "selfproc"
+        binary = self.tmp / "dockerd"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        other = self.tmp / "other-daemon"
+        other.write_text("#!/bin/sh\n")
+        other.chmod(0o755)
         pid = 5151
         proc_pid = proc / str(pid)
         (proc_pid / "ns").mkdir(parents=True)
@@ -1031,13 +1034,13 @@ class DockerOwnershipTests(BaseCase):
             expected_binary=binary,
             proc_root=proc,
             self_proc=self_proc,
-            peer_factory=lambda _path: (pid, 0, 0),
+            peer_factory=lambda _path: (pid, os.geteuid(), 0),
             net_unix="",
+            expected_uid=os.geteuid(),
         )
         self.assertFalse(ok)
         self.assertIn("not the native dockerd binary", reason)
 
-    @unittest.skipUnless(os.geteuid() == 0, "requires root-owned fixture files")
     def test_verify_local_daemon_proves_executable_and_namespaces(self):
         verify_local_daemon = self.real_verify_local_daemon()
 
@@ -1062,8 +1065,9 @@ class DockerOwnershipTests(BaseCase):
             expected_binary=binary,
             proc_root=proc,
             self_proc=self_proc,
-            peer_factory=lambda _path: (pid, 0, 0),
+            peer_factory=lambda _path: (pid, os.geteuid(), 0),
             net_unix="",
+            expected_uid=os.geteuid(),
         )
         self.assertTrue(ok, reason)
         self.assertIn(f"process {pid}", reason)
