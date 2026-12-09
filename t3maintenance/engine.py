@@ -1070,7 +1070,10 @@ def cleanup(
                 recovery_blocked = True
         except (MaintenanceError, OSError, ValueError) as exc:
             report["failures"].append(f"final disk measurement failed: {exc}")
-            final = current
+            # Keep the last known values for context but mark them unusable so
+            # _finish cannot derive a delta from a pre-action snapshot.
+            final = dict(current)
+            final["complete"] = False
             recovery_blocked = True
         return _finish(report, before, final, cfg, dry_run, recovery_blocked)
     finally:

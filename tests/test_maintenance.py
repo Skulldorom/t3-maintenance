@@ -1689,6 +1689,34 @@ class CleanupTests(BaseCase):
         self.assertEqual(report["reclaimed_kib"], 0)
         self.assertIn("not measured", report["reclaimed_human"])
 
+    def test_final_measurement_exception_never_claims_recovery(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.base_container()
+        ctx = self.ctx(cfg)
+        before = make_disk(80, 1 * 1024 * 1024)
+        pre_action = make_disk(70, 2 * 1024 * 1024)
+        calls = {"count": 0}
+
+        def disk_fn():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return before
+            if calls["count"] == 2:
+                return pre_action
+            raise MaintenanceError("df unavailable after deletion")
+
+        report = engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_fn,
+        )
+        self.assertEqual(report["result"], "blocked")
+        self.assertEqual(report["recovery_result"], "measurement-error")
+        self.assertFalse(report["reclaimed_complete"])
+        self.assertEqual(report["reclaimed_kib"], 0)
+        self.assertIn("not measured", report["reclaimed_human"])
+
     def test_no_space_recovered_is_reported_honestly(self):
         cfg = self.write_config(lifecycle_dry_run=False)
         self.base_container()
