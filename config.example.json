@@ -1,0 +1,11 @@
+{
+  "cleanup_threshold": 75,
+  "critical_threshold": 85,
+  "target_threshold": 60,
+  "automatic_cleanup": false,
+  "automatic_stages": {
+    "docker-build-cache": false,
+    "docker-images": false,
+    "uv-cache": false
+  }
+}

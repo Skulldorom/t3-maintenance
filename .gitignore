@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+/config.json
+/maintenance.lock
+/state/
+/backups/
+*.log
+*.db
+*.sqlite*
+.env*

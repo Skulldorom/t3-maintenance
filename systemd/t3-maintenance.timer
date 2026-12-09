@@ -1,0 +1,10 @@
+[Unit]
+Description=Run T3 Code disk maintenance monitor every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=t3-maintenance.service
+
+[Install]
+WantedBy=timers.target

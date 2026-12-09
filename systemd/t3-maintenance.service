@@ -1,0 +1,11 @@
+[Unit]
+Description=T3 Code disk maintenance monitor
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/t3-maintenance monitor
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=45min
+StandardOutput=journal
+StandardError=journal
