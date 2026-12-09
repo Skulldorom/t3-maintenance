@@ -606,9 +606,7 @@ def _eligible_owned_actions(ctx: Context, report: dict, inv, stage: str) -> None
                 else f"docker image rm {item.id}",
             }
             _append_action(report, action)
-        elif ownership and (
-            ownership.malformed or ownership.conflict or ownership.released
-        ):
+        elif ownership and (ownership.malformed or ownership.conflict):
             report["ownership_decisions"].append(
                 {
                     "kind": kind,
@@ -914,13 +912,9 @@ def cleanup(
                 report["planned"].remove(action)
                 report["failed"].append(action)
                 break
-            pressure = storage.pressure_status(current, cfg)
-            if not pressure["active"] and not force:
-                action["status"] = "skipped"
-                action["reasons"] = ["pressure cleared before operation"]
-                report["planned"].remove(action)
-                report["skipped"].append(action)
-                continue
+            # Hysteresis: once a sweep has started, the trigger threshold no
+            # longer stops it. Only the recovery target (percent AND minimum
+            # free space) or the absence of eligible actions ends the sweep.
             target = storage.target_status(current, cfg)
             if target["reached"]:
                 action["status"] = "skipped"

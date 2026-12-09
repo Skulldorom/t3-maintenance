@@ -244,11 +244,12 @@ def release(
     apply: bool,
     actor: str = "operator",
 ) -> dict:
-    """Revocably release an adopted resource from a completed task.
+    """Revocably release one adopted resource from a completed task.
 
-    This never deletes the resource or T3 history. It removes the registry
-    record so the resource becomes unowned/report-only, and records an
-    auditable ledger entry that can be revoked to restore ownership.
+    Release authorizes cleanup of that exact resource only, after retention and
+    a fresh T3/daemon revalidation. It never deletes T3 history, worktrees or
+    any other resource. The auditable ledger entry can be revoked before
+    cleanup to restore ownership.
     """
     if not session.verified:
         raise MaintenanceError("Docker daemon locality is unverified; release refused")
@@ -329,7 +330,12 @@ def release(
         "released_by": actor,
         "completion": completion_reason,
         "revocable": True,
-        "deletion": "none; ownership was released, the resource is not removed",
+        "cleanup_authorized": True,
+        "scope": "this exact resource only; T3 history and worktrees are untouched",
+        "deletion": (
+            "none now; cleanup may remove only this resource after its retention "
+            "period and a fresh task/daemon revalidation"
+        ),
     }
     if apply:
         registry.add_release(entry)

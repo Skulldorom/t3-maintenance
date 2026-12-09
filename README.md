@@ -237,7 +237,9 @@ A Docker resource is eligible only if **all** of these are true:
 2. the immutable ID is exact and stable (`sha256:` for images);
 3. the resource is marked disposable;
 4. the role is not a protected data role;
-5. the owning task exists in T3 state and is deleted past the grace period;
+5. the owning task exists in T3 state and is either deleted past the grace
+   period, or the exact resource was explicitly released after a terminal,
+   non-live run;
 6. retention, attachment, running-state and reference checks pass;
 7. a just-in-time recheck immediately before the operation still passes;
 8. the registry record, when present, is bound to the same verified Docker
@@ -251,8 +253,9 @@ protected. Volumes are always report-only.
 ### Adopting an existing resource
 
 Adoption is explicit, never automatic. It requires an exact name or full
-immutable ID, a T3 task ID that is either retired or completed, non-live and
-either archived or deleted past the grace period, and a role:
+immutable ID, a T3 task ID that is either retired or completed, non-live, and a
+role. A completed-but-resumable thread is accepted because adoption alone does
+not authorize cleanup:
 
 ```sh
 t3-maintenance adopt --kind container --name old-test-container \
@@ -275,18 +278,28 @@ and adopting the resource again on the verified daemon.
 
 ### Releasing a completed task
 
-`release` is separate from adoption and deletion. It requires an explicitly
-adopted registry resource, an exact name or full immutable ID, the same task ID,
-a non-empty reason and a verified terminal, non-live T3 task. Releasing:
+`release` is separate from adoption. It requires an explicitly adopted registry
+resource, an exact name or full immutable ID, the same task ID, a non-empty
+reason and a verified terminal, non-live T3 task. A completed task does not have
+to be archived or deleted first, so an ordinary coding task can release its
+temporary Docker resources when it finishes. Releasing:
 
-- removes only the ownership registry record, so the resource becomes unowned
-  and report-only;
-- never deletes the Docker resource and never deletes T3 history;
+- authorizes cleanup of that exact resource only, after retention and a fresh
+  task, registry and daemon revalidation;
+- never deletes the T3 conversation, its worktree or any other resource;
+- does not delete anything at release time;
 - writes an auditable ledger entry with the prior record, actor and reason;
-- is idempotent and can be revoked to restore the prior ownership record.
+- is idempotent and can be revoked before cleanup to restore the record.
 
-Archived, old or inactive threads alone are not deletion authorization. Cleanup
-still requires a verified deletion time plus the retirement grace period.
+An active release remains subject to every other safeguard: disposable and
+non-protected role, stopped/created not running, unattached network, unreferenced
+image, retention, and revalidation that the task has not resumed. Archived, old
+or inactive threads alone are still not deletion authorization. Only the exact
+released resource, or a task deleted past the retirement grace period, can be
+removed.
+
+See [`AGENTS.md`](AGENTS.md) for a short create, label, adopt, release and
+verify workflow that coding agents can follow.
 
 ## T3 Code integration
 

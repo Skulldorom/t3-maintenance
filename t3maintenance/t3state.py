@@ -105,9 +105,10 @@ class T3Snapshot:
         thread = self.threads.get(task_id)
         if thread is None:
             return False, "task is not present in T3 state"
-        now = utcnow()
-        if self.is_active(thread, now):
-            return False, "task is active or resumable"
+        # Completion is deliberately weaker than retirement: a normal coding
+        # task stays resumable after its final run. It may explicitly release
+        # a disposable resource without deleting its thread or worktree.
+        # Cleanup still re-proves this immediately before any deletion.
         if thread.live_activity:
             return False, "task still has live activity"
         status = (thread.latest_run_status or "").lower()
@@ -115,9 +116,6 @@ class T3Snapshot:
             return False, "task has no terminal run state"
         if thread.updated_at is None:
             return False, "task has no verified update time"
-        now = utcnow()
-        if now - thread.updated_at < timedelta(hours=self.retired_task_grace_hours):
-            return False, "task finished recently"
         return True, "task has a terminal run and preserved history"
 
     def classification(self) -> dict:

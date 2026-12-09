@@ -1504,7 +1504,67 @@ class CleanupTests(BaseCase):
             any(action["status"] == "skipped" for action in report["skipped"])
         )
 
-    def test_pressure_rechecked_immediately_before_operation(self):
+    def test_cleanup_continues_between_trigger_and_recovery_target(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.base_container()
+        self.runner.add_network(
+            "1" * 64, "old-net", labels=owned_labels(kind="network")
+        )
+        ctx = self.ctx(cfg)
+        report = engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(
+                make_disk(80, 4 * 1024 * 1024),
+                make_disk(80, 4 * 1024 * 1024),
+                make_disk(68, 4 * 1024 * 1024),
+                make_disk(68, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+            ),
+        )
+        # 68% is below the 70% trigger but above the 60% target: the sweep
+        # must continue instead of stopping as soon as pressure clears.
+        removals = [call for call in self.runner.calls if call[:2] == ["docker", "rm"]]
+        network_removals = [
+            call
+            for call in self.runner.calls
+            if call[:3] == ["docker", "network", "rm"]
+        ]
+        self.assertEqual(removals, [["docker", "rm", "c" * 64]])
+        self.assertTrue(network_removals)
+        self.assertEqual(len(report["executed"]), 2)
+        self.assertTrue(report["target_reached"])
+
+    def test_minimum_free_space_keeps_sweep_running_above_target_percent(self):
+        cfg = self.write_config(lifecycle_dry_run=False)
+        self.base_container()
+        self.runner.add_network(
+            "2" * 64, "low-free-net", labels=owned_labels(kind="network")
+        )
+        ctx = self.ctx(cfg)
+        report = engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(
+                make_disk(80, 1 * 1024 * 1024),
+                make_disk(80, 1 * 1024 * 1024),
+                make_disk(65, 1 * 1024 * 1024),
+                make_disk(65, 1 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+            ),
+        )
+        # 65% meets the percentage target but not the 3 GiB free-space target.
+        self.assertTrue(
+            any(call[:3] == ["docker", "network", "rm"] for call in self.runner.calls)
+        )
+        self.assertEqual(len(report["executed"]), 2)
+        self.assertTrue(report["target_reached"])
+
+    def test_target_met_before_operation_skips_mutation(self):
         cfg = self.write_config()
         self.base_container()
         ctx = self.ctx(cfg)
@@ -1514,7 +1574,7 @@ class CleanupTests(BaseCase):
             ctx=ctx,
             disk_fn=disk_values(
                 make_disk(80, 4 * 1024 * 1024),
-                make_disk(65, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
             ),
         )
         self.assertFalse(
@@ -1522,7 +1582,7 @@ class CleanupTests(BaseCase):
         )
         self.assertTrue(
             any(
-                "pressure cleared" in reason
+                "recovery target" in reason
                 for action in report["skipped"]
                 for reason in action.get("reasons", [])
             )
@@ -2280,7 +2340,7 @@ class T3StateTests(BaseCase):
         self.assertFalse(snapshot.verified)
         self.assertTrue(snapshot.warnings)
 
-    def test_completed_task_must_not_be_resumable(self):
+    def test_completed_task_is_weaker_than_retirement(self):
         now = utcnow()
         snapshot = T3Snapshot(
             available=True,
@@ -2290,17 +2350,21 @@ class T3StateTests(BaseCase):
         )
         thread = ThreadState(
             id="resumable",
-            updated_at=now - timedelta(hours=48),
+            updated_at=now - timedelta(minutes=5),
             archived=False,
             latest_run_status="completed",
         )
         snapshot.threads = {"resumable": thread}
-        ok, reason = snapshot.task_completed("resumable")
-        self.assertFalse(ok)
-        self.assertIn("resumable", reason)
-        thread.archived = True
+        # Completion permits an explicit resource release for an ordinary
+        # completed-but-resumable task. It is not deletion authorization.
+        self.assertFalse(snapshot.task_retired("resumable")[0])
         ok, reason = snapshot.task_completed("resumable")
         self.assertTrue(ok, reason)
+        thread.latest_run_status = "running"
+        self.assertFalse(snapshot.task_completed("resumable")[0])
+        thread.latest_run_status = "completed"
+        thread.session_running = True
+        self.assertFalse(snapshot.task_completed("resumable")[0])
 
 
 class AdoptionTests(BaseCase):
@@ -2428,12 +2492,14 @@ class AdoptionTests(BaseCase):
 
 
 class ReleaseTests(BaseCase):
-    def completed_snapshot(self, task="task-done", *, status="completed", hours=48):
+    def completed_snapshot(
+        self, task="task-done", *, status="completed", hours=48, archived=True
+    ):
         now = utcnow()
         thread = ThreadState(
             id=task,
             updated_at=now - timedelta(hours=hours),
-            archived=True,
+            archived=archived,
             latest_run_status=status,
         )
         snapshot = T3Snapshot(
@@ -2477,19 +2543,26 @@ class ReleaseTests(BaseCase):
                 self.completed_snapshot(status="running"),
                 apply=False,
             )
-        with self.assertRaises(MaintenanceError):
-            release(
-                "container",
-                "release-me",
-                "task-done",
-                "cleanup",
-                cfg,
-                registry,
-                session,
-                self.completed_snapshot(hours=1),
-                apply=True,
-            )
-        self.assertTrue(Registry.load(registry.path).get("container", "c" * 64))
+        # An ordinary completed-but-resumable task is explicitly releasable.
+        # This authorizes cleanup of the released resource, not its thread.
+        result = release(
+            "container",
+            "release-me",
+            "task-done",
+            "cleanup",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=0, archived=False),
+            apply=True,
+        )
+        self.assertEqual(result["result"], "released")
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            Registry.load(registry.path).releases[result["release_id"]].active
+        )
 
     def test_release_refuses_unadopted_and_prefix_references(self):
         cfg = self.write_config()
@@ -2522,7 +2595,7 @@ class ReleaseTests(BaseCase):
                 apply=False,
             )
 
-    def test_release_is_audited_revocable_and_never_deletes(self):
+    def test_release_is_audited_revocable_and_does_not_delete_immediately(self):
         cfg = self.write_config()
         self.runner.add_container(
             "c" * 64, "release-me", labels=owned_labels(task="task-done")
@@ -2543,7 +2616,9 @@ class ReleaseTests(BaseCase):
         )
         self.assertEqual(result["result"], "released")
         self.assertTrue(result["applied"])
-        self.assertIn("not removed", result["deletion"])
+        self.assertTrue(result["cleanup_authorized"])
+        self.assertIn("none now", result["deletion"])
+        self.assertIn("T3 history", result["scope"])
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
@@ -2615,6 +2690,218 @@ class ReleaseTests(BaseCase):
             None,
         )
 
+    def lifecycle_config(self):
+        return self.write_config(
+            lifecycle_dry_run=False,
+            automatic_cleanup=True,
+            automatic_stages={"owned-containers": True},
+        )
+
+    def container_record(self, identity, name, task="task-done"):
+        return OwnershipRecord(
+            kind="container",
+            id=identity,
+            name=name,
+            task_id=task,
+            role="test",
+            owner="t3code",
+            adopted_at=iso(),
+            daemon_id="test-daemon-id",
+        )
+
+    def test_release_authorizes_cleanup_of_only_that_resource(self):
+        cfg = self.lifecycle_config()
+        released_id, kept_id = "c" * 64, "d" * 64
+        self.runner.add_container(
+            released_id, "release-me", labels=owned_labels(task="task-done")
+        )
+        self.runner.add_container(
+            kept_id, "keep-me", labels=owned_labels(task="task-done")
+        )
+        self.runner.add_volume(
+            "kept-volume", labels=owned_labels(task="task-done", kind="volume")
+        )
+        registry = self.registry(
+            [
+                self.container_record(released_id, "release-me"),
+                self.container_record(kept_id, "keep-me"),
+            ]
+        )
+        session = self.session(cfg)
+        snapshot = self.completed_snapshot(hours=0, archived=False)
+        result = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished; cleanup this one",
+            cfg,
+            registry,
+            session,
+            snapshot,
+            apply=True,
+        )
+        ctx = self.ctx(cfg, snapshot=snapshot)
+        report = engine.cleanup(
+            cfg,
+            automatic=True,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=disk_values(
+                make_disk(80, 1 * 1024 * 1024),
+                make_disk(80, 1 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+            ),
+        )
+        removals = [call for call in self.runner.calls if call[:2] == ["docker", "rm"]]
+        self.assertEqual(removals, [["docker", "rm", released_id]])
+        self.assertEqual(report["result"], "ok")
+        self.assertEqual(report["executed"][0]["resource"], released_id)
+        self.assertTrue(
+            any(
+                action["resource"] == kept_id and action["status"] == "protected"
+                for action in report["skipped"]
+            )
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "volume", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                release_id == result["release_id"]
+                for release_id in Registry.load(registry.path).releases
+            )
+        )
+
+    def test_released_resource_is_protected_if_the_task_resumes(self):
+        cfg = self.lifecycle_config()
+        identity = "c" * 64
+        self.runner.add_container(
+            identity, "release-me", labels=owned_labels(task="task-done")
+        )
+        registry = self.registry([self.container_record(identity, "release-me")])
+        session = self.session(cfg)
+        release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=0, archived=False),
+            apply=True,
+        )
+        resumed = self.completed_snapshot(status="running", hours=0, archived=False)
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=self.ctx(cfg, snapshot=resumed),
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_revoking_release_cancels_cleanup_authorization(self):
+        cfg = self.lifecycle_config()
+        identity = "c" * 64
+        self.runner.add_container(
+            identity, "release-me", labels=owned_labels(task="task-done")
+        )
+        registry = self.registry([self.container_record(identity, "release-me")])
+        session = self.session(cfg)
+        released = release(
+            "container",
+            "release-me",
+            "task-done",
+            "task finished",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(hours=0, archived=False),
+            apply=True,
+        )
+        revoke(released["release_id"], registry, apply=True, actor="operator")
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=self.ctx(
+                cfg, snapshot=self.completed_snapshot(hours=0, archived=False)
+            ),
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(action["status"] == "protected" for action in report["skipped"])
+        )
+
+    def test_unbound_legacy_release_does_not_authorize_cleanup(self):
+        cfg = self.lifecycle_config()
+        identity = "c" * 64
+        self.runner.add_container(
+            identity, "release-me", labels=owned_labels(task="task-done")
+        )
+        record = self.container_record(identity, "release-me")
+        record.daemon_id = None
+        registry = self.registry([record])
+        session = self.session(cfg)
+        release(
+            "container",
+            "release-me",
+            "task-done",
+            "legacy record",
+            cfg,
+            registry,
+            session,
+            self.completed_snapshot(),
+            apply=True,
+        )
+        report = engine.cleanup(
+            cfg,
+            force=True,
+            use_lock=False,
+            ctx=self.ctx(
+                cfg, snapshot=self.completed_snapshot(hours=0, archived=False)
+            ),
+            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+        )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                "no Docker daemon binding" in "; ".join(action["reasons"])
+                for action in report["skipped"]
+            )
+        )
+
+    def test_release_refuses_a_different_task(self):
+        cfg = self.write_config()
+        self.runner.add_container(
+            "c" * 64, "release-me", labels=owned_labels(task="task-done")
+        )
+        session = self.session(cfg)
+        with self.assertRaisesRegex(MaintenanceError, "different task"):
+            release(
+                "container",
+                "release-me",
+                "other-task",
+                "not mine",
+                cfg,
+                self.adopted(),
+                session,
+                self.completed_snapshot(),
+                apply=False,
+            )
+
     def test_archived_thread_without_deletion_is_not_deletion_authorization(self):
         cfg = self.write_config()
         self.runner.add_container(
@@ -2675,7 +2962,7 @@ class ReleaseTests(BaseCase):
         self.assertEqual(counts["recently_updated"], 1)
         self.assertEqual(counts["resumable"], 1)
 
-    def test_release_prevents_cleanup_reattaching_label_ownership(self):
+    def test_release_authorizes_cleanup_after_task_retirement(self):
         cfg = self.write_config(lifecycle_dry_run=False)
         self.runner.add_container(
             "c" * 64, "release-me", labels=owned_labels(task="task-done")
@@ -2715,12 +3002,16 @@ class ReleaseTests(BaseCase):
             force=True,
             use_lock=False,
             ctx=ctx,
-            disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(80)),
+            disk_fn=disk_values(
+                make_disk(80),
+                make_disk(80),
+                make_disk(59, 4 * 1024 * 1024),
+                make_disk(59, 4 * 1024 * 1024),
+            ),
         )
+        self.assertTrue(any(call[:2] == ["docker", "rm"] for call in self.runner.calls))
+        self.assertEqual(report["executed"][0]["resource"], "c" * 64)
         self.assertFalse(
-            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
-        )
-        self.assertTrue(
             any(
                 action.get("resource") == "c" * 64 and action["status"] == "protected"
                 for action in report["skipped"]

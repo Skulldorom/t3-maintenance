@@ -22,7 +22,9 @@ The implementation enforces these rules in code, not documentation alone:
 12. Never continue a Docker sweep after a daemon/state revalidation failure.
 13. Never treat an archived, old or inactive thread alone as deletion
     authorization.
-14. Never treat a release as a deletion: release removes ownership only.
+14. Never treat a release as permission to delete a conversation or worktree.
+    Release itself deletes nothing; it authorizes cleanup of only the exact
+    released resource, subject to retention and fresh revalidation.
 
 ## Fail-closed matrix
 
@@ -134,15 +136,17 @@ forwarded sockets, rootless daemons and containerized daemons.
 
 ## Release ledger
 
-`release` is an explicit ownership operation for a completed, non-live and
-non-resumable task (archived or deleted past grace). It validates exact
-resource identity, registry adoption, task match, fresh T3 state
-and a non-empty reason. It removes the ownership record, never deletes the
-resource or T3 history, writes an auditable ledger entry with the prior record,
-and is revocable. While the release is active it is a negative ownership marker:
-the resource is reported as protected even if ownership labels remain, and
-re-adoption is refused until the release is revoked. A release does not make an
-archived or completed thread eligible for cleanup; deletion still requires a
+`release` is an explicit, resource-scoped authorization for a completed,
+non-live task, including a resumable thread that has not been archived or
+deleted. It validates exact resource identity, registry adoption, task match,
+the daemon binding, fresh T3 state and a non-empty reason. It removes the
+ownership record and writes an auditable ledger entry with the prior record, and
+is revocable before cleanup. The release authorizes cleanup of only that exact
+resource, after retention and a fresh revalidation; it never deletes or
+authorizes deletion of the conversation, worktree or any other resource. If the
+task resumes, the release no longer authorizes deletion. Released resources with
+no daemon binding or a conflicting label/record are report-only, and re-adoption
+is refused until the release is revoked. Unreleased resources still require a
 verified deletion timestamp and the retirement grace period.
 
 ## BuildKit gate

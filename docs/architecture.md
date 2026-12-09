@@ -75,8 +75,10 @@ from a different daemon is a conflict, not ownership.
 
 Release and revocation live in a separate `releases` map. A release removes the
 ownership record, preserves the prior record in the ledger and never deletes the
-Docker resource. Revocation restores the prior record. All registry
-read-modify-write operations run under the maintenance lock.
+Docker resource itself. The active ledger entry authorizes cleanup of that exact
+resource only, after retention and fresh revalidation; revocation restores the
+prior record. All registry read-modify-write operations run under the maintenance
+lock.
 
 ## T3 state snapshot
 
@@ -97,9 +99,13 @@ Unknown task IDs are never retired. The snapshot also exposes a classification
 breakdown (running, deleted, archived, recently updated, resumable) so an active
 count can be explained rather than treated as a deletion list.
 
-`release` uses a separate completion proof: the task has a terminal latest run,
-no live activity and has been settled beyond the grace period. That proof allows
-ownership release only; deletion still requires the retirement proof above.
+`release` uses a separate completion proof: the task has a terminal latest run
+and no live activity. It does not require archiving or a retirement grace
+period, so an ordinary completed coding task can release a specific disposable
+resource. That proof authorizes cleanup of only the released resource; deletion
+of unreleased resources still requires the retirement proof above. The cleanup
+recheck requires the task to remain non-live and the daemon binding and labels
+to stay consistent.
 
 ## State directory
 

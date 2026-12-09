@@ -12,7 +12,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .registry import Registry, validate_identity
+from .registry import OwnershipRecord, Registry, validate_identity
 from .util import MaintenanceError, age_hours, failure, run, utcnow
 
 BUILTIN_NETWORKS = {"bridge", "host", "none"}
@@ -561,12 +561,82 @@ def resolve_ownership(
         )
     release = registry.active_release(kind, resource_id)
     if release is not None:
+        # An active release is explicit, resource-specific authorization for
+        # cleanup. It never applies to the conversation, worktree or any other
+        # resource. The prior record supplies the task, role, disposability and
+        # daemon binding; without them the release is untrusted and report-only.
+        try:
+            prior = OwnershipRecord.from_dict(release.previous)
+        except (TypeError, ValueError) as exc:
+            return Ownership(
+                malformed=True,
+                released=True,
+                reason=(
+                    f"active ownership release {release.release_id} has no valid "
+                    f"prior record; cleanup blocked: {exc}"
+                ),
+            )
+        if (
+            prior.kind != kind
+            or prior.id != resource_id
+            or prior.task_id != release.task_id
+        ):
+            return Ownership(
+                malformed=True,
+                released=True,
+                reason=(
+                    f"active ownership release {release.release_id} does not match "
+                    "this resource; cleanup blocked"
+                ),
+            )
+        if prior.owner != cfg["ownership"]["owner"]:
+            return Ownership(
+                conflict=True,
+                released=True,
+                reason="released record owner does not match configuration",
+            )
+        if not prior.daemon_id:
+            return Ownership(
+                malformed=True,
+                released=True,
+                reason=(
+                    f"active ownership release {release.release_id} has no Docker "
+                    "daemon binding; cleanup blocked until re-adopted"
+                ),
+            )
+        if not daemon_id:
+            return Ownership(
+                malformed=True,
+                released=True,
+                reason="cannot verify the release's Docker daemon binding",
+            )
+        if prior.daemon_id != daemon_id:
+            return Ownership(
+                conflict=True,
+                released=True,
+                reason="released record was adopted from a different Docker daemon",
+            )
+        by_label = _label_ownership(kind, labels, cfg)
+        if by_label.owned and (
+            by_label.task_id != prior.task_id
+            or (by_label.role or None) != (prior.role or None)
+            or bool(by_label.disposable) != bool(prior.disposable)
+        ):
+            return Ownership(
+                conflict=True,
+                released=True,
+                reason="ownership labels disagree with the active release",
+            )
+        if by_label.malformed:
+            return by_label
         return Ownership(
+            owned=True,
             released=True,
-            reason=(
-                f"active ownership release {release.release_id}; resource is "
-                "report-only until the release is revoked"
-            ),
+            source="release",
+            task_id=prior.task_id,
+            role=prior.role,
+            disposable=prior.disposable,
+            reason=(f"explicitly released by {release.released_by}: {release.reason}"),
         )
     by_label = _label_ownership(kind, labels, cfg)
     record = registry.get(kind, resource_id)
@@ -962,8 +1032,18 @@ def protected_reasons(
         return True, reasons
     retired, retirement_reason = snapshot.task_retired(ownership.task_id)
     if not retired:
-        reasons.append(f"T3 task protection: {retirement_reason}")
-        return True, reasons
+        if ownership.released:
+            completed, completion_reason = snapshot.task_completed(ownership.task_id)
+            if completed:
+                retirement_reason = completion_reason
+            else:
+                reasons.append(
+                    f"T3 task protection: {retirement_reason}; {completion_reason}"
+                )
+                return True, reasons
+        else:
+            reasons.append(f"T3 task protection: {retirement_reason}")
+            return True, reasons
     if kind == "container":
         if item.running:
             reasons.append("running containers are never stopped or removed")
