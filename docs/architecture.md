@@ -29,7 +29,7 @@ measurement or daemon locality.
 | `t3maintenance/inventory.py` | Private persistent resource inventory, instance-token tracking, observation merge, incomplete-scan handling, outcomes and exclusions. |
 | `t3maintenance/docker.py` | Endpoint/daemon-peer verification, inventory metadata, ownership decisions, exact-ID mutations, graceful stop and builder checks. |
 | `t3maintenance/lifecycle.py` | Dedicated task-aware container/volume/network/image classification, protection reasons, volume history and task-proof evaluation. |
-| `t3maintenance/host.py` | Dedicated cache budgets/entry cleanup, log rotation/compression/retention, runtime current+rollback retention, Playwright reference analysis and safe filesystem actions. |
+| `t3maintenance/host.py` | Cache/log/runtime/browser inventory, native uv prune and offline quarantine recovery. |
 | `t3maintenance/caches.py` | Shared-mode cache, Playwright and global-package reporting. |
 | `t3maintenance/worktrees.py` | Worktree, scratch and build-output reporting. |
 | `t3maintenance/adoption.py` | Explicit adoption, audited release and revocation. |
@@ -100,25 +100,12 @@ remaining Docker action for that sweep.
 Shared mode retains v2 classification and ownership rules. Dedicated mode adds a
 task-aware classifier alongside them:
 
-- Containers associate to a task through valid ownership labels/registry,
-  wrapper-injected task-id/provenance labels, task worktree or task-scratch bind
-  mounts, or compose `working_dir` matching a verified T3 worktree. A container
-  can be inferred disposable from a verified task mount only when no persistent
-  volume, restart policy, protected label or shared bind conflict exists.
-  Wrapper provenance alone may infer disposable for task-associated
-  containers/networks/images in dedicated mode, but never for named volumes;
-  named volumes require an explicit disposable/test role or adoption.
-- Task completion is proven from a verified T3 snapshot: latest run terminal, no
-  live run/provider/session/runtime request/background work, not snoozed or
-  reopened after settlement, and past the completed-task grace. Running
-  disposable containers additionally require activity age past grace and then
-  `docker stop --time` followed by re-inspection before removal.
-- Unassociated containers fail closed while any task is active; on a verified
-  idle host an explicitly disposable unassociated container may reconcile.
-- Networks with attachments/built-ins fail closed; unassociated networks fail
-  closed while tasks are active and may reconcile only on a verified idle host.
-- Images referenced by containers fail closed; unassociated images fail closed
-  while active and may reconcile on a verified idle host when old enough.
+- Attribution is independent of disposal. Explicit disposable labels, an
+  approved registry record or a matching command-scoped task declaration
+  establish intent. Worktree/volume associations, host idleness and wrapper
+  provenance alone do not. Running-container stops require separate opt-in.
+- A verified terminal run, no live execution and applicable grace are required.
+  Attachments, protected roles, unknown metadata and conflicts prevent deletion.
 - Volumes are classified separately and never removed merely because they are
   unreferenced. Persistent/unclassified named volumes, non-local drivers,
   restart-policy workloads, protected roles/labels and shared/survive/pinned
@@ -156,115 +143,31 @@ blocks dedicated lifecycle cleanup rather than being overwritten.
 
 ## Automatic Docker attribution architecture
 
-Without attribution support the only evidence for unlabelled resources is
-worktree/scratch mounts, worktree `working_dir`, volume attachments and
-verified idle-host reconciliation. To cover the common agent Docker/Compose
-workflows, the installer writes transparent wrappers at
-`<base>/agent-bin/docker` and `<base>/agent-bin/docker-compose`. It does not
-change PATH or the T3 service environment; activation is an explicit operator
-step (prepend the directory before `/usr/bin`). `t3-maintenance attribution`
-reports wrapper existence/executability/symlink markers, PATH precedence,
-whether the wrapper is active, discovered real Docker CLI and optional ledger
-state.
-
-Attribution resolution:
-
-1. `T3CODE_THREAD_ID` is authoritative when present and safe (non-empty,
-   bounded, no NUL/newlines).
-2. Otherwise `OPENCODE_SESSION_ID` is checked read-only against T3
-   `orchestration_v2_projection_provider_threads.payload_json`.
-   `nativeThreadRef.nativeId` must match exactly one conversation that exists in
-   the thread projection; ambiguity, missing/malformed state or unreadable
-   database leaves the command unattributed.
-3. No resolved task means the original command is passed through untouched with
-   no invented labels.
-4. Conflicting existing task-id/provenance labels fail closed with a wrapper
-   error; valid matching labels are preserved.
-
-The Docker wrapper identifies labelable create/build actions while preserving
-global options and all non-target commands byte-for-byte. For container
-creation with a resolved task, missing named volumes referenced by `-v`/`--mount`
-are pre-created with `<prefix>.task-id`/`<prefix>.provenance` plus explicit
-disposable/test labels from the command (never relabeling an existing volume).
-Other volume/network/image creates and `docker build`/`docker buildx build`
-receive injected labels.
-
-The Compose wrapper runs the real `docker compose config --format json`
-read-only, validates existing labels, generates a temporary YAML override that
-labels services and managed (non-external) volumes/networks, preserves explicit
-files and reproduces Compose auto-discovery (`compose.yaml`, override files,
-`COMPOSE_FILE`, `--project-directory`) because appending `-f` disables default
-discovery, then invokes Compose with the override and removes it after exit.
-The real resolved config is validated by the integration suite.
-
-Labels are evidence, not deletion authorization: lifecycle classification still
-requires verified task completion/grace, safe mounts and roles, no persistent
-volume/restart/shared/malformed/protected conditions, retention and fresh
-revalidation. Named volumes carrying only wrapper provenance are protected.
-An optional state event ledger (`provenance-events.json`) can ingest sanitized
-wrapper-labelled Docker event records under a lock; it keeps bounded history
-and never authorizes deletion. Unlabelled external events are skipped.
-
-Attribution can be impossible when PATH activation is absent, the resource was
-created outside T3/wrapper environments, worktree evidence disappeared, or
-ownership is ambiguous. Such resources fail closed; the operator can
-`adopt` exact resources for a completed/retired task (or apply explicit
-protected labels/roles for intentional keeps).
+`provenance.py` resolves a task from the command environment or a unique read-only
+SQLite session mapping. It handles only known native Docker creation forms.
+Attribution is bound to an allowlisted Unix host argument after verifying the
+local native daemon, and verified again before `exec`. Unsupported CLI globals,
+remote sockets, label files, image builds and Compose pass through unchanged.
+No auxiliary resource or temporary Compose file is created. A task-scoped
+`T3_MAINT_DISPOSABLE_TASK` can set the disposal label for container creation
+only. Producer-side labels and adoption remain the paths for other resources.
 
 ## Host resource lifecycle
 
-Dedicated host stages are disabled unless the stage flag is enabled:
+npm/npx, pnpm, pip, Corepack, APT, OpenCode storage/caches, T3 compilation caches,
+logs, runtime versions and Playwright/Chromium are inventory only. A process
+scan, inode fingerprint, or non-blocking file lock cannot coordinate
+noncooperating writers, bind mounts, late opens, downloads, or upgrades. Use
+owner-native tools according to their locking contracts. Automated maintenance
+uses only native `uv cache prune`. Neither worktrees nor scratch nor general
+system temp directories are deletion targets.
 
-- **Package caches**: shared inventory discovers npm/npx/pnpm/uv/pip/Corepack/
-  APT/T3 compile/OpenCode cache locations. Dedicated cleanup enforces per-cache
-  budgets and retention by deleting exact cache entries with instance/mtime/size
-  guards. Only uv uses the native `uv cache prune` command (native cache lock).
-  Persistent OpenCode data and UV Python/tool installations are report-only.
-  Excluded paths stay protected without blocking unrelated cache cleanup.
-- **Logs**: T3 and OpenCode log roots are walked without following symlinks.
-  Active files are never compressed/removed. Rotated files are compressed after
-  the compression threshold, expired rotated/compressed files are deleted past
-  retention, and managed rotated logs are removed oldest-first to meet the total
-  budget. Excluded/protected logs remain visible and protected but are excluded
-  from managed budget pressure; a remaining managed overage is reported as a
-  blocker.
-- **T3 runtime versions**: current running/recorded runtime versions plus the
-  newest rollback versions (`runtime_versions_keep`, minimum 2) are protected.
-  Older versions past retention may be deleted. If the current version cannot
-  be determined, every version is protected and the scan fails closed.
-- **Playwright browsers**: references are collected from every T3 runtime
-  version manifest, project/worktree manifests and `.links` metadata. Any
-  unresolved, malformed, symlinked or unreadable link/manifest protects all
-  browsers; duplicate/custom installations are reported. Only unreferenced
-  browser revision directories past retention may be deleted.
-
-Host concurrency and activity safety:
-
-- `/proc` inspection scans processes for open files/current working
-  directory, mappings, executable and command-line usage; cache, log, runtime
-  and browser planning protects in-use entries. As root (the installed systemd
-  service runs as root) all UIDs are inspected; unprivileged runs inspect their
-  own UID and skip other-UID processes as a documented limitation. Unknown
-  inspection fails closed. Cache/log roots owned by other users remain
-  protected by managed-root/ownership checks.
-- Package-cache deletion revalidates entry token, mtime, size and fresh activity
-  immediately before deletion; native `uv cache prune` keeps uv's lock. Manual-
-  only shared npm/pnpm/pip actions remain report-only/manual-only where activity
-  cannot be proven.
-- Log compression/appends are guarded by a non-blocking lock, `O_NOFOLLOW`/`fstat`
-  consistency checks, CRC+size round-trip decompression verification and
-  directory fsync before source unlink. Partial targets are removed on failure
-  and source logs are retained. Active/open/downloading or concurrently changing
-  logs are skipped/protected rather than deleted.
-- Cache/log/runtime/browser mutations use a guarded quarantine rename where
-  applicable, recheck activity/inode after rename, and restore on pre-delete
-  failure; runtime/browser actions re-read current process/manifest references
-  and re-plan eligibility.
-
-Every host mutation re-validates symlink-safe ancestors, managed-root
-containment, protected/excluded paths, instance tokens, mtime/size and (for
-caches) re-measured entry size immediately before acting. Cache and log roots
-cannot be the managed root itself or broad protected roots.
+The offline quarantine helper accepts only single-link regular files, pins the
+parent and source descriptors, writes a durable recovery sidecar, and uses
+Linux `renameat2(RENAME_NOREPLACE)` for both move and restore. It has no
+fallback to overwrite rename. Interruption or a collision leaves artifacts for
+manual recovery; unknown orphans are never scavenged. Non-native automated
+stages never call the helper.
 
 ## Staged pressure orchestration
 
@@ -301,7 +204,7 @@ so it bounds races with ordered checks:
   refreshes the T3 snapshot immediately before the stop/removal call and
   revalidates task completion/activity proof plus registry/daemon/resource
   identity.
-- A running disposable container is stopped gracefully with
+- Only when explicitly opted in, a running disposable container is stopped with
   `docker stop --time` (no force), re-inspected and re-assessed; a stop failure
   or still-running state blocks removal.
 - After a successful Docker mutation,
@@ -452,7 +355,9 @@ consistent.
 
 The state directory is created with mode `0700`; JSON files are mode `0600`.
 `maintenance.json` records last attempt and last successful maintenance (with
-dry runs never overwriting last success). Reports never include conversation
+dry runs never overwriting last success). Inventory keeps ten outcomes per
+record and caps absent history at 5,000 records; present records are retained.
+Reports never include conversation
 content.
 
 ## Revalidation and race handling
@@ -465,9 +370,9 @@ Every destructive action performs just-in-time revalidation:
   running descendants first if required, re-assess the stopped container, then
   re-prove daemon identity/locality before exact-ID removal. A failure blocks
   all remaining Docker actions in the sweep.
-- Dedicated host filesystem actions: re-check symlinks/ancestors/containment/
-  exclusions, instance tokens and mtime/size, re-measure cache entries, re-read
-  runtime/browser references and re-plan eligibility before deletion/compression.
+- Native uv prune: pin the inspected absolute cache path and verify the
+  directory instance and protection rules immediately before invoking uv.
+  Other host filesystem stages are report-only.
 - Shared owned Docker actions: preserve the ordered recheck of exact resource,
   T3 state, registry/ownership, protection, daemon locality and disk target.
 

@@ -53,35 +53,8 @@ active and `automatic_cleanup=true`.
 
 ## Dedicated-host mode (explicit opt-in)
 
-Use dedicated mode only for a single-tenant host where the operator accepts
-managed lifecycle for completed test workloads and host caches. It adds
-task-aware Docker cleanup, verified disposable test-volume removal, package/log/
-runtime/browser lifecycle and staged pressure recovery. It never auto-enables
-from migration and does not require manual labels on every resource, though
-labels/registry adoption and attribution wrappers remain preferred evidence and
-protection controls.
-
-Enable deliberately:
-
-1. Keep shared mode and run `audit`, `status`, `resources` and
-   `cleanup --dry-run` to learn current inventory and reasons.
-2. Back up the host/config if needed and review `config.example.json`.
-3. Edit `config.json`: set `"host_mode": "dedicated"`, keep
-   `"lifecycle_dry_run": true`, and enable only the stages you have reviewed:
-   `abandoned-containers`, `unused-networks`, `disposable-volumes`,
-   `unused-images`, `package-caches`, `logs`, `runtime-versions`,
-   `browser-caches` (plus `docker-build-cache` if you want verified local
-   BuildKit budget pruning). Set `"automatic_cleanup": true` only when you want
-   the timer to run enabled stages (maintenance-only below pressure and staged
-   recovery under pressure).
-4. Review `t3-maintenance cleanup --dry-run` and `audit`. Confirm protected
-   reasons (active/recent tasks, persistent volumes, restart policies, shared
-   bind mounts, manifest references, current runtime, exclusions/capabilities).
-5. Disable `lifecycle_dry_run` only after the plan matches expectations, then
-   keep `automatic_cleanup` off for a manual reviewed run or enable it for the
-   timer.
-
-Recommended initial dedicated profile:
+Start with the shared defaults and read `audit`, `resources` and
+`cleanup --dry-run`. Back up the configuration before editing. Initial profile:
 
 ```json
 {
@@ -89,103 +62,96 @@ Recommended initial dedicated profile:
   "lifecycle_dry_run": true,
   "automatic_cleanup": false,
   "automatic_stages": {
-    "package-caches": true,
-    "logs": true,
-    "runtime-versions": true,
-    "browser-caches": true,
     "abandoned-containers": true,
-    "unused-networks": true,
     "disposable-volumes": true,
+    "unused-networks": true,
     "unused-images": true,
-    "docker-build-cache": false
+    "docker-build-cache": true,
+    "package-caches": true
+  },
+  "dedicated": {
+    "allow_unsynchronized_container_stop": false,
+    "allow_unsynchronized_volume_removal": false
   }
 }
 ```
 
-Dedicated defaults: completed-task grace 30m, stopped containers 1h,
-disposable volumes/networks 1h, unused images 24h, BuildKit 24h/2048 MiB,
-package-cache retention 168h with per-cache budgets, logs 256 MiB total/24h
-compression, runtime keeps current + rollback (`runtime_versions_keep` >= 2),
-Playwright browser retention 30d. Critical-pressure retention values and
-`critical_escalate_safe_caches` can shorten retention only for disposable
-resources and safe cache entries.
+Run `sudo t3-maintenance cleanup --automatic --dry-run` after setting
+`automatic_cleanup=true` in a reviewed setup, or use `cleanup --dry-run` for a
+manual plan. Confirm task activity, persistent and excluded resources, daemon
+identity, and BuildKit builder. Turn off `lifecycle_dry_run` only after review.
+`package-caches` executes only native uv prune. Log, runtime, and browser stages
+are inventory/report-only even when requested. Defaults: cleanup 70%, critical
+85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
+volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
 
-Safety properties to verify in reports:
+## Attribution setup and verification
 
-- volume removal is limited to verified disposable test volumes (explicit,
-  anonymous attached only to disposable test containers, same-instance prior
-  proof, or pending after those containers are removed); unclassified/persistent
-  volumes, restart-policy database workloads and shared bind mounts stay
-  protected. Explicit protection always wins, including for anonymous volumes;
-- fresh BuildKit/tagged images remain protected by the freshest of config
-  `Created` and daemon `LastTagTime`;
-- running containers require completion + activity grace and are stopped
-  gracefully before re-check/removal; stop failure blocks Docker removal;
-- unassociated Docker resources fail closed while tasks are active and only
-  reconcile on a verified idle host with explicit disposable proof (unused
-  networks/unreferenced old images on proven idle host);
-- worktrees, scratch folders, persistent OpenCode data, UV Python/tool installs
-  and custom browser installs remain report-only;
-- cache/log/runtime/browser targets revalidate path containment/symlinks,
-  metadata tokens and references immediately before mutation.
-
-Use `capabilities` to disable a lifecycle domain entirely and `exclusions`
-(container/volume/image/network names/patterns and paths) for intentional
-protections. Excluded/protected logs and caches do not count against managed
-budgets and remain visible in reports.
-
-## Automatic Docker attribution activation (recommended)
-
-The installer writes transparent wrappers to `<base>/agent-bin/docker` and
-`<base>/agent-bin/docker-compose`, but deliberately does not edit PATH or the
-T3 Code service environment. To let task-created raw Docker and Compose
-resources carry task-id/provenance labels from `T3CODE_THREAD_ID` (or a unique
-read-only mapping of `OPENCODE_SESSION_ID` to a T3 conversation), prepend that
-directory before `/usr/bin` in the T3 service and its agent/terminal children,
-for example in a systemd drop-in or launcher environment:
+Prefer task-local activation first. In the actual task shell:
 
 ```sh
-# Example only: choose the environment file/service that launches T3 Code.
-# PATH=/opt/t3-maintenance/agent-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-sudo t3-maintenance attribution
+saved_path=$PATH
+export PATH=/opt/t3-maintenance/agent-bin:$PATH
+command -v docker
+t3-maintenance attribution
+# Restore after the test:
+export PATH=$saved_path
 ```
 
-Verify `attribution` reports both wrappers present, executable and marked, PATH
-precedence active (wrapper `docker` is first on PATH), and `path_modified` is
-`false` for the tool itself. The wrappers pass non-create commands through,
-pre-create only missing named volumes with matching labels (never relabeling an
-existing volume), generate a temporary Compose override from the resolved
-`docker compose config --format json` while preserving explicit/auto-discovered
-compose inputs, and refuse conflicting task/provenance labels. Unresolved
-attribution leaves the original command untouched with no invented task labels.
+`attribution` reports the caller's PATH. Running it via `sudo` does not prove
+an agent's environment. Verify from actual provider tool subprocesses and
+terminals. Absolute Docker paths, direct Engine API use, independently launched
+providers, Compose and Buildx bypass injection. Do not activate PATH globally
+until provider inheritance has been verified. The installed config is private
+and peer verification needs access to root-owned daemon process metadata. The
+root service/agent path was inspected; non-root attribution is not supported
+when either check cannot be performed. The wrapper then passes through without
+adding labels. Do not relax file or process protection to enable attribution. If the administrator later chooses a
+systemd override, preserve the unit's existing PATH, prepend the wrapper path in
+an isolated named drop-in, and review the change before daemon-reload or restart.
+Rollback removes only that drop-in and restores the previous PATH at the next
+approved restart. No installer step writes that drop-in or restarts T3.
 
-Wrappers never authorize deletion by themselves: the lifecycle still requires a
-verified completed task past grace, safe volumes/mounts/roles, no restart or
-shared/persistent protections, retention and fresh revalidation. Named volumes
-created through Compose/raw Docker get task/provenance labels only; they remain
-protected unless they also carry an explicit disposable/test role or are adopted
-for a completed task. An optional locked event ledger
-(`state/provenance-events.json`) records sanitized wrapper-labelled Docker
-event evidence; it is not required for normal attribution.
-
-Limitations and manual adoption:
-
-- Attribution cannot be proven when PATH activation is absent, the resource was
-  created by an external/non-T3 process, worktree evidence disappeared, or
-  multiple tasks/sessions are ambiguous. Such resources stay protected while
-  tasks are active.
-- For those cases, adopt the exact resource for a completed/retired task with a
-  disposable test role (and adopt its named volume explicitly) before cleanup.
-  Never adopt persistent databases or shared infrastructure as test resources.
-- Use explicit protected roles/`disposable=false` for intentional keeps rather
-  than relying on wrapper provenance.
+For a test-only task command, substitute its verified T3 thread ID when direct
+`T3CODE_THREAD_ID` is unavailable:
 
 ```sh
-sudo t3-maintenance adopt --kind container --name <exact-name> \
-  --task-id <completed-task-id> --role test --apply
-sudo t3-maintenance adopt --kind volume --name <exact-volume-name> \
-  --task-id <completed-task-id> --role test --apply
+T3_MAINT_DISPOSABLE_TASK="$T3CODE_THREAD_ID" docker create --name my-test-redis redis:7-alpine
 ```
+
+A matching value in dedicated mode authorizes classification of that
+container's writable layer and eligible anonymous mounts, not a stop or an
+immediate deletion. A stopped test resource is the safe default. For Compose,
+put explicit task/disposable labels in a test-only Compose file or shared test
+label template. For a named temporary volume, define its own labels at creation
+or adopt the exact instance. Do not retrofit database or cache data as disposable.
+Existing adopted volumes whose tokens predate the stronger volume fingerprint
+must be re-adopted only after reviewing the current exact instance.
+
+## Live compatibility evidence
+
+Read-only inspection on the dedicated host found `t3code.service` running as
+root under `/usr/bin/node`, with a separate Claude drop-in and no maintenance
+wrapper directory on the running service or sampled agent PATHs. Sampled
+OpenCode tools/shells had `OPENCODE_SESSION_ID` but not `T3CODE_THREAD_ID`;
+three distinct sampled native IDs each mapped uniquely in
+`/opt/t3code/userdata/statev2.sqlite`. T3 Code v0.1.16 sources describe direct
+thread environment for terminal, ACP and Codex paths; live inheritance was not
+verified across those providers. No supported public Docker lifecycle hook,
+shared lease, or execution lock was found. Service startup/configuration were
+inspected, not modified, and no live restart was performed.
+
+## Quarantine recovery
+
+Inspect `quarantine.entries` in `resources`, `audit`, or cleanup reports. Entries
+are discovered at managed roots and one directory level below; deeper legacy
+log directories may need a separate read-only search. The `.json` sidecar, when
+present, gives original and quarantine paths and the previous identity. A sidecar
+can also remain after restoration or a crash before the move. Older orphan
+contents without metadata are never treated as disposable. Stop cooperating
+writers before recovery, compare both paths, and preserve both versions. Never
+use an overwrite rename to restore. If uncertain, copy the retained data to a
+new reviewed recovery path and leave the original intact.
 
 ## Race and concurrency expectations
 
@@ -198,17 +164,13 @@ window can receive the graceful stop, but post-stop validation prevents
 removal; an already issued removal cannot be recalled. Keep retention/grace
 conservative and use dry-run before enabling automatic cleanup.
 
-Host cache/log/runtime/browser cleanup inspects `/proc` activity, revalidates
-metadata and references and fails closed on unknown activity. The installed
-root service inspects all UIDs; an unprivileged run inspects only its own UID,
-making other-UID activity a documented limitation. If `/proc` access is denied
-for a process in scope, affected cleanup stays blocked; do not disable the
-activity check to force cleanup. Log compression verifies compressed data with
-CRC and size checks after decompression,
-locks/checks target metadata and preserves the source on failure; active logs
-are never compressed or deleted. If safety cannot be established (for example
-shared manual-only package-manager operations), the action remains report-only/
-manual-only.
+Caches other than uv, logs, runtimes and browsers are inventory only. An
+activity scan cannot exclude a late writer. The native uv command uses the
+inspected cache path explicitly and refuses overlapping protected/excluded
+paths. Volume removal is separately opt-in because Docker removes by name
+without compare-and-delete. Enable it only if test volume names are unique and
+operators and agents will not reuse names during maintenance. Do not enable
+running stops for workloads that must resume with their running state intact.
 
 ## Automatic settlement authorization
 
@@ -465,8 +427,10 @@ runtime, or incomplete/corrupt persisted inventory.
 ### Dedicated volume never selected
 
 Unreferenced does not mean disposable. A named volume needs explicit disposable
-labels/adoption or same-instance previously verified disposable history; an
-anonymous volume qualifies only through a verified disposable test container.
+labels or adoption. An anonymous volume can also qualify through a verified
+disposable test container that mounted it anonymously, or daemon-bound history
+for that same instance. Mounting an existing anonymous volume by name does
+not inherit disposal intent. The separate removal opt-in must also be enabled.
 Persistent/unclassified/non-local/restart-policy/shared volumes remain
 protected. A volume still referenced by a disposable container is reported
 protected/pending until the container stage removes it and the volume is

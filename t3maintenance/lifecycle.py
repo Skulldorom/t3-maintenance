@@ -373,7 +373,16 @@ def _association_from_labels(item, cfg: dict, snapshot, *, kind: str | None = No
             )
         else:
             result["disposable"] = label_disposable == "true"
-    role = result["role"] or _label(labels, prefix, "role")
+    label_role = _label(labels, prefix, "role")
+    if (
+        label_role is not None
+        and result["role"] is not None
+        and label_role.strip() != result["role"].strip()
+    ):
+        result["reasons"].append(
+            "role label disagrees with ownership record; resource protected"
+        )
+    role = label_role if label_role is not None else result["role"]
     if role is not None:
         if len(role) > 128 or any(char in role for char in "\0\r\n"):
             result["reasons"].append("invalid resource role label")
@@ -388,6 +397,14 @@ def _association_from_labels(item, cfg: dict, snapshot, *, kind: str | None = No
         result["reasons"].append("resource is marked shared across tasks")
     if result["survive_completion"]:
         result["reasons"].append("resource is marked survive-completion")
+    scoped_disposal = _label(labels, prefix, "disposable-task")
+    if scoped_disposal is not None and kind == "container":
+        if not scoped_disposal or scoped_disposal != result["task_id"]:
+            result["reasons"].append(
+                "disposable-task label does not match task attribution"
+            )
+        elif result["disposable"] is None and not result["reasons"]:
+            result["disposable"] = True
     if result["disposable"] is None:
         if label_disposable is not None:
             result["disposable"] = label_disposable == "true"
@@ -397,30 +414,6 @@ def _association_from_labels(item, cfg: dict, snapshot, *, kind: str | None = No
             # require a verified task completion proof; unassociated resources
             # are only reconciled on a verified idle host.
             result["disposable"] = True
-    if (
-        result["disposable"] is None
-        and kind in {"container", "network", "image"}
-        and cfg.get("host_mode") == "dedicated"
-        and result["provenance"] in {"cli-wrapper", "compose-wrapper"}
-        and result["task_id"]
-        and not result["reasons"]
-    ):
-        # The wrapper is an attribution mechanism, not blind deletion
-        # permission. It proves the container/network/image was created as part
-        # of a T3 task execution; completion/grace, restart policy, data volume,
-        # mount, ownership and explicit protection checks still apply. Named
-        # volumes are deliberately excluded: a Docker volume can hold
-        # persistent database data that is indistinguishable from test data
-        # without an explicit disposable/test role or manual adoption.
-        result["disposable"] = True
-        result["evidence"] = "; ".join(
-            part
-            for part in [
-                result["evidence"],
-                "wrapper-attributed task-scoped resource",
-            ]
-            if part
-        )
     if result["disposable"] is False:
         result["reasons"].append("resource is not marked disposable")
     return result
@@ -591,6 +584,16 @@ def assess_container(
     # named volume or a bind path outside its completed task worktree/scratch is
     # never treated as disposable.
     volume_names = _container_volume_names(container)
+    for mount in container.mounts or []:
+        if not isinstance(mount, dict) or (
+            mount.get("Type") not in {"bind", "tmpfs", "volume"}
+            or (mount.get("Type") == "volume" and not mount.get("Name"))
+            or (
+                mount.get("Type") == "bind"
+                and not str(mount.get("Source", "")).startswith("/")
+            )
+        ):
+            reasons.append("container has unknown or incomplete mount metadata")
     for name in volume_names:
         volume = (volumes_by_name or {}).get(name)
         if volume is None:
@@ -598,8 +601,12 @@ def assess_container(
             survive = True
             continue
         explicit = _volume_explicit(volume, cfg, snapshot, critical=critical)
-        anonymous = bool(getattr(volume, "anonymous", False))
+        anonymous = volume.anonymous and name not in container.named_volume_mounts
         vol_disposable = explicit["disposable"]
+        other_referrers = set(volume.attached) - {container.id}
+        if other_referrers:
+            reasons.append(f"volume {name} is referenced by another container")
+            survive = True
         if explicit["reasons"]:
             reasons.append(
                 f"mounts protected volume {name}: " + "; ".join(explicit["reasons"])
@@ -667,28 +674,6 @@ def assess_container(
             reasons.append(f"bind mount {path} belongs to a different task worktree")
             survive = True
 
-    # Unlabelled containers can still be associated reliably through their
-    # task worktree/scratch bind mounts. In dedicated mode that association plus
-    # the absence of persistent mounts, restart policies and protected labels
-    # classifies the container as a disposable task resource without requiring
-    # an ownership label.
-    if (
-        cfg.get("host_mode") == "dedicated"
-        and disposable is None
-        and task_id is not None
-        and source == "worktree_mount"
-        and not reasons
-    ):
-        disposable = True
-        evidence = "; ".join(
-            part
-            for part in [
-                evidence,
-                "inferred disposable: task worktree/scratch mount with no persistent volumes, "
-                "restart policy, or protected labels",
-            ]
-            if part
-        )
     if disposable is not True and not any(
         "not marked disposable" in reason for reason in reasons
     ):
@@ -739,6 +724,14 @@ def assess_container(
     activity_ts = parse_timestamp(last_activity) if last_activity else None
 
     if container.running:
+        if container.auto_remove:
+            reasons.append("Docker AutoRemove would bypass post-stop and volume checks")
+        if not cfg.get("dedicated", {}).get(
+            "allow_unsynchronized_container_stop", False
+        ):
+            reasons.append(
+                "automatic shutdown requires allow_unsynchronized_container_stop"
+            )
         # A running container's activity must be proven old from its latest
         # start (or creation) timestamp; if start time is missing or malformed,
         # fail closed rather than trusting an old creation timestamp.
@@ -857,21 +850,15 @@ def _volume_explicit(volume, cfg: dict, snapshot, *, critical: bool = False) -> 
     shared = labels_assoc["shared"]
     survive_completion = labels_assoc["survive_completion"]
     recreatable = labels_assoc["recreatable"]
-    if source is None:
-        prefix = cfg["ownership"]["label_prefix"]
-        raw_role = _label(volume.labels or {}, prefix, "role")
-        if raw_role:
-            role = raw_role
-            role_norm = raw_role.strip().lower()
-            if role_norm in PROTECTED_ROLES:
-                reasons.append(f"protected resource role: {role_norm}")
-            elif role_norm in DISPOSABLE_ROLES:
-                disposable = True
     exclusion = exclusion_match("volume", volume.name, volume.name, cfg)
     if exclusion:
         reasons.append(exclusion)
-    if volume.driver and volume.driver != "local":
-        reasons.append(f"volume uses non-local driver {volume.driver!r}")
+    if volume.driver != "local":
+        reasons.append(f"volume uses non-local or unknown driver {volume.driver!r}")
+    if volume.driver_options not in (None, {}):
+        reasons.append(
+            "volume uses custom driver options; backing storage is unverified"
+        )
     if not reasons and task_id:
         if snapshot is None:
             reasons.append("T3 state unavailable; task completion is unverified")
@@ -901,6 +888,7 @@ def assess_volume(
     containers_by_id: dict | None = None,
     container_assessments: dict | None = None,
     inventory_record: dict | None = None,
+    daemon_id: str | None = None,
     critical: bool = False,
     now=None,
 ) -> dict:
@@ -977,7 +965,16 @@ def assess_volume(
             # are classified disposable only when the container itself is a
             # verified task-associated disposable test resource.
             if attached_assessments and all(
-                item.get("cleanup_eligible") and item.get("disposable") is True
+                item.get("cleanup_eligible")
+                and item.get("disposable") is True
+                and (
+                    containers_by_id is None
+                    or (
+                        item["id"] in containers_by_id
+                        and volume.name
+                        not in containers_by_id[item["id"]].named_volume_mounts
+                    )
+                )
                 for item in attached_assessments
             ):
                 disposable = True
@@ -1005,7 +1002,18 @@ def assess_volume(
             )
             prev_disposable = bool(previous_details.get("verified_disposable"))
             prev_task = previous.get("task_id")
-            if prev_disposable and prev_task and same_token:
+            if (
+                prev_disposable
+                and prev_task
+                and same_token
+                and volume.anonymous
+                and previous_details.get("disposal_proof_version") == 3
+                and daemon_id
+                and previous_details.get("daemon_id") == daemon_id
+                and previous.get("present") is True
+                and not explicit["reasons"]
+                and task_id in (None, prev_task)
+            ):
                 task_id = prev_task
                 disposable = True
                 source = "inventory_history"
@@ -1059,6 +1067,8 @@ def assess_volume(
     if volume.anonymous and explicit["owned"] and disposable is False:
         reasons.append("anonymous volume ownership is not disposable")
 
+    if not cfg.get("dedicated", {}).get("allow_unsynchronized_volume_removal", False):
+        reasons.append("volume removal requires allow_unsynchronized_volume_removal")
     reference_only = "volume is still referenced by a container"
     pending_after_removal = bool(
         volume.attached
@@ -1072,7 +1082,12 @@ def assess_volume(
     hard_reasons = [
         reason
         for reason in reasons
-        if reason != reference_only and not reason.startswith("volume age ")
+        if reason
+        not in {
+            reference_only,
+            "volume removal requires allow_unsynchronized_volume_removal",
+        }
+        and not reason.startswith("volume age ")
     ]
     verified_disposable = bool(disposable is True and not hard_reasons)
     return _with_categories(
@@ -1144,9 +1159,7 @@ def assess_network(
         if disposable is not True:
             reasons.append("network is not proven disposable")
     else:
-        # Unassociated resources fail closed while tasks are active. On a
-        # verified idle host an unused, non-builtin network past retention is
-        # eligible only when no protected label forbids it.
+        # Idleness does not establish disposal intent.
         if snapshot is None or not snapshot.verified:
             reasons.append("T3 state unavailable; unassociated network is protected")
         elif not snapshot.is_idle():
@@ -1159,8 +1172,8 @@ def assess_network(
                 evidence
                 or "verified idle host reconciliation of unused non-builtin network"
             )
-            if disposable is None:
-                disposable = True
+            if disposable is not True:
+                reasons.append("resource is not explicitly proven disposable")
     age_minutes = _minutes_age(network.created, now)
     retention = retention_minutes(cfg, "networks", critical=critical)
     if age_minutes is None:
@@ -1239,9 +1252,7 @@ def assess_image(
         if disposable is not True:
             reasons.append("image is not proven disposable")
     else:
-        # Unassociated images fail closed while tasks are active and may only
-        # be reconciled on a verified idle host when unreferenced and past
-        # retention without protected labels.
+        # An unreferenced image can be the only copy of a local build.
         if snapshot is None or not snapshot.verified:
             reasons.append("T3 state unavailable; unassociated image is protected")
         elif not snapshot.is_idle():
@@ -1251,8 +1262,8 @@ def assess_image(
         else:
             source = source or "idle_host"
             evidence = evidence or "verified idle host reconciliation of unused image"
-            if disposable is None:
-                disposable = True
+            if disposable is not True:
+                reasons.append("resource is not explicitly proven disposable")
     age_hours = image.age_hours
     if age_hours is None:
         created_age = age_hours_fallback(image.created, now)
@@ -1287,7 +1298,7 @@ def assess_image(
             "association_evidence": evidence,
             "shared": labels_assoc["shared"],
             "survive_completion": labels_assoc["survive_completion"],
-            "recreatable": True,
+            "recreatable": labels_assoc["recreatable"],
             "disposable": disposable,
             "role": labels_assoc["role"],
             "size_bytes": image.size_bytes,
@@ -1340,7 +1351,14 @@ def assess_inventory_volumes(inv, cfg, snapshot, *, critical=False, now=None) ->
 
 
 def assess_all_docker(
-    inv, cfg: dict, snapshot, *, critical: bool = False, previous_records=None, now=None
+    inv,
+    cfg: dict,
+    snapshot,
+    *,
+    critical: bool = False,
+    previous_records=None,
+    daemon_id=None,
+    now=None,
 ) -> dict:
     now = now or utcnow()
     previous_records = previous_records or {}
@@ -1356,15 +1374,17 @@ def assess_all_docker(
             now=now,
         )
     volumes = {}
+    containers_by_id = {item.id: item for item in inv.containers}
     for item in inv.volumes:
         key = f"volume:{item.name}"
         volumes[item.name] = assess_volume(
             item,
             cfg,
             snapshot,
-            containers_by_id={entry.id: entry for entry in inv.containers},
+            containers_by_id=containers_by_id,
             container_assessments=containers,
             inventory_record=previous_records.get(key),
+            daemon_id=daemon_id,
             critical=critical,
             now=now,
         )
@@ -1384,7 +1404,7 @@ def assess_all_docker(
     }
 
 
-def docker_observations(assessments: dict, inv) -> list[dict]:
+def docker_observations(assessments: dict, inv, *, daemon_id=None) -> list[dict]:
     """Convert assessments into persistent inventory observations."""
     observations = []
     for kind, items in (
@@ -1409,6 +1429,8 @@ def docker_observations(assessments: dict, inv) -> list[dict]:
                 "verified_disposable": bool(
                     item.get("verified_disposable", item.get("disposable"))
                 ),
+                "disposal_proof_version": 3,
+                "daemon_id": daemon_id,
                 "role": item.get("role"),
                 "anonymous": item.get("anonymous", False),
                 "running": item.get("running"),

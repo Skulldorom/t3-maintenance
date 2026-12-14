@@ -54,14 +54,20 @@ BASE_IMAGES = (REDIS, POSTGRES)
 
 
 class _DockerIntegrationBase(unittest.TestCase):
+    @staticmethod
+    def unavailable(reason):
+        if os.environ.get("T3_MAINT_REQUIRE_REAL_DOCKER") == "1":
+            raise RuntimeError(reason)
+        raise unittest.SkipTest(reason)
+
     @classmethod
     def setUpClass(cls):
         if not sys.platform.startswith("linux"):
-            raise unittest.SkipTest("real isolated Docker tests require Linux")
+            cls.unavailable("real isolated Docker tests require Linux")
         if os.geteuid() != 0:
-            raise unittest.SkipTest("real isolated Docker tests require root")
+            cls.unavailable("real isolated Docker tests require root")
         if not Path(DOCKER).is_file() or not Path(DOCKERD).is_file():
-            raise unittest.SkipTest("docker CLI or dockerd is not installed")
+            cls.unavailable("docker CLI or dockerd is not installed")
         cls._image_dir = Path(tempfile.mkdtemp(prefix="t3m-docker-images-"))
         cls.addClassCleanup(shutil.rmtree, cls._image_dir, True)
         cls._image_tars = {}
@@ -83,10 +89,8 @@ class _DockerIntegrationBase(unittest.TestCase):
             )
             if save.returncode == 0 and target.is_file():
                 cls._image_tars[image] = target
-        if not cls._image_tars:
-            raise unittest.SkipTest(
-                "no local redis/postgres image is available to load into the isolated daemon"
-            )
+        if len(cls._image_tars) != len(BASE_IMAGES):
+            cls.unavailable("both local redis and postgres fixture images are required")
 
     def setUp(self):
         self._old_environ = os.environ.copy()
@@ -159,6 +163,7 @@ class _DockerIntegrationBase(unittest.TestCase):
         )
         os.environ.clear()
         os.environ.update(test_env)
+        self._write_config()
 
     def tearDown(self):
         try:
@@ -177,8 +182,12 @@ class _DockerIntegrationBase(unittest.TestCase):
         pidfile = self.tmp / "run" / "dockerd.pid"
         data_root.mkdir()
         exec_root.mkdir()
+        daemon_config = self.tmp / "daemon.json"
+        daemon_config.write_text("{}\n", encoding="utf-8")
         command = [
             DOCKERD,
+            "--config-file",
+            str(daemon_config),
             "--data-root",
             str(data_root),
             "--exec-root",
@@ -232,9 +241,7 @@ class _DockerIntegrationBase(unittest.TestCase):
                 )
             except OSError:
                 pass
-            raise unittest.SkipTest(
-                "isolated dockerd could not start: " + log_text[-800:]
-            )
+            self.unavailable("isolated dockerd could not start: " + log_text[-800:])
 
     def _stop_daemon(self):
         proc_handle = getattr(self, "_daemon", None)
@@ -288,7 +295,7 @@ class _DockerIntegrationBase(unittest.TestCase):
 
     def _require_image(self, image):
         if image not in self._image_tars:
-            self.skipTest(f"required image {image!r} is unavailable locally")
+            self.unavailable(f"required image {image!r} is unavailable locally")
         if image not in self._loaded_images:
             self._docker("image", "load", "-i", str(self._image_tars[image]))
             self._loaded_images.add(image)
@@ -320,13 +327,17 @@ class _DockerIntegrationBase(unittest.TestCase):
         cwd=None,
         check=True,
         timeout=180,
+        disposable_task=None,
     ):
+        env = self._wrapper_env(task_id, opencode_session)
+        if disposable_task:
+            env["T3_MAINT_DISPOSABLE_TASK"] = disposable_task
         script = self.agent_bin / ("docker" if mode == "docker" else "docker-compose")
         return self._run(
             [str(script), *args],
             check=check,
             timeout=timeout,
-            env=self._wrapper_env(task_id, opencode_session),
+            env=env,
             cwd=cwd,
         )
 
@@ -543,6 +554,8 @@ class _DockerIntegrationBase(unittest.TestCase):
         exclusions=None,
         lifecycle_dry_run=False,
         stop_timeout_seconds=2,
+        allow_stop=False,
+        allow_volume_removal=True,
     ):
         cfg = copy.deepcopy(config.DEFAULT_CONFIG)
         cfg["host_mode"] = host_mode
@@ -571,6 +584,8 @@ class _DockerIntegrationBase(unittest.TestCase):
         if capabilities:
             cfg["capabilities"].update(capabilities)
         cfg["dedicated"]["stop_timeout_seconds"] = stop_timeout_seconds
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = allow_stop
+        cfg["dedicated"]["allow_unsynchronized_volume_removal"] = allow_volume_removal
         if retention:
             cfg["dedicated"]["retention_minutes"].update(retention)
         if critical_retention:
@@ -618,8 +633,21 @@ class _DockerIntegrationBase(unittest.TestCase):
             if action.get("kind") == kind and action.get("resource") == resource
         ]
 
+    def _test_volume(self, name, task):
+        self._docker(
+            "volume",
+            "create",
+            "--label",
+            "io.t3code.disposable=true",
+            "--label",
+            f"io.t3code.task-id={task}",
+            name,
+        )
+
     def _wrapped_run(self, name, task_id, *, image=REDIS, extra=(), opencode=None):
         args = ["run", "-d", "--name", name, *extra, image]
+        if not any(arg.startswith("io.t3code.disposable=") for arg in extra):
+            args[1:1] = ["--label", "io.t3code.disposable=true"]
         if image == REDIS:
             args.extend(["redis-server", "--save", "", "--appendonly", "no"])
         if opencode:
@@ -639,8 +667,8 @@ class DockerIncidentIntegrationTests(_DockerIntegrationBase):
         self._create_thread("tec-pr703")
         self._create_thread("task-prod")
 
-        # Raw Docker PostgreSQL test database with a wrapper-precreated named
-        # test volume (explicit disposable/test role copied by the wrapper).
+        # Explicit named test volumes are created by the caller, not the wrapper.
+        self._test_volume("tec-ci709-pgdata", "tec-ci709")
         self._run_wrapper(
             "docker",
             [
@@ -661,7 +689,7 @@ class DockerIncidentIntegrationTests(_DockerIntegrationBase):
             task_id="tec-ci709",
         )
         # Raw Redis created through OpenCode session mapping, with a Docker
-        # anonymous volume and no maintenance-specific disposable labels.
+        # anonymous volume and a command-scoped disposal declaration.
         self._run_wrapper(
             "docker",
             [
@@ -679,6 +707,7 @@ class DockerIncidentIntegrationTests(_DockerIntegrationBase):
                 "no",
             ],
             opencode_session="opencode-ci709",
+            disposable_task="tec-ci709",
         )
         redis_anon = self._container_volume_names("tec-ci709-redis")
         self.assertEqual(len(redis_anon), 1, redis_anon)
@@ -700,9 +729,16 @@ services:
     labels:
       io.t3code.disposable: "true"
       io.t3code.role: test
+      io.t3code.task-id: tec-pr703
+networks:
+  default:
+    labels:
+      io.t3code.disposable: "true"
+      io.t3code.task-id: tec-pr703
 volumes:
   pgtest:
     labels:
+      io.t3code.task-id: tec-pr703
       io.t3code.disposable: "true"
       io.t3code.role: test
 """.lstrip(),
@@ -725,7 +761,7 @@ volumes:
         compose_network = "tec-pr703-pg_default"
 
         # Persistent PostgreSQL infrastructure created by a completed task via
-        # the wrapper: restart policy + unclassified named data volume protect
+        # the wrapper without a restart policy: unclassified named data protects
         # both the service and its data even though the task completed.
         self._run_wrapper(
             "docker",
@@ -734,8 +770,6 @@ volumes:
                 "-d",
                 "--name",
                 "prod-postgres",
-                "--restart",
-                "unless-stopped",
                 "-e",
                 "POSTGRES_PASSWORD=prod",
                 "-v",
@@ -759,7 +793,7 @@ volumes:
             "tec-pr703",
         )
         self.assertNotIn("io.t3code.disposable", self._volume_labels("prod-pgdata"))
-        self.assertIn("io.t3code.provenance", self._volume_labels("prod-pgdata"))
+        self.assertNotIn("io.t3code.provenance", self._volume_labels("prod-pgdata"))
 
         # 1) Default retention/grace must protect freshly created running
         # containers and freshly created volumes even though the task completed
@@ -810,7 +844,10 @@ volumes:
         # 2) Past explicit retention override: gracefully stop and remove the
         # abandoned test containers, then remove their now-unreferenced volumes.
         zero = self._zero_retention()
-        fast_cfg = self._write_config(retention=zero)
+        protected_cfg = self._write_config(retention=zero, allow_volume_removal=False)
+        self._cleanup(protected_cfg)
+        self.assertTrue(self._container_running("tec-ci709-redis"))
+        fast_cfg = self._write_config(retention=zero, allow_stop=True)
         report = self._cleanup(fast_cfg)
         for name in ("tec-ci709-pg", "tec-ci709-redis", "tec-pr703-pg"):
             self.assertFalse(self._container_exists(name), name)
@@ -900,19 +937,47 @@ volumes:
         self.assertEqual(len(anon), 1, anon)
         self.assertEqual(self._container_labels("raw-unlabelled"), {})
         container_id = self._container_id("raw-unlabelled")
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         report = self._cleanup(cfg)
-        self.assertFalse(self._container_exists("raw-unlabelled"))
-        self.assertFalse(self._volume_exists(anon[0]))
-        expected = {("container", container_id), ("volume", anon[0])}
-        executed = {
-            (action.get("kind"), action.get("resource"))
-            for action in report["executed"]
-        }
-        self.assertTrue(expected <= executed, (expected, report["executed"]))
+        self.assertTrue(self._container_exists("raw-unlabelled"))
+        self.assertTrue(self._volume_exists(anon[0]))
+        action = self._actions_for(report, "container", container_id)[0]
+        self.assertEqual(action["task_id"], "task-bind")
+        self.assertEqual(action["status"], "protected")
 
 
 class DockerProtectionIntegrationTests(_DockerIntegrationBase):
+    def test_scoped_intent_leaves_auto_remove_and_reused_anonymous_mount_running(self):
+        self._require_image(REDIS)
+        self._create_thread("task-scoped")
+        self._docker("create", "--name", "original", REDIS)
+        (volume,) = self._container_volume_names("original")
+        self._docker("rm", "original")
+        for name, options in (
+            ("auto", ["--rm"]),
+            ("reused", ["-v", f"{volume}:/data"]),
+        ):
+            self._run_wrapper(
+                "docker",
+                ["run", "-d", "--name", name, *options, REDIS],
+                task_id="task-scoped",
+                disposable_task="task-scoped",
+            )
+        report = self._cleanup(
+            self._write_config(retention=self._zero_retention(), allow_stop=True)
+        )
+        for name, reason in (
+            ("auto", "AutoRemove"),
+            ("reused", "volume is not proven disposable"),
+        ):
+            self.assertTrue(self._container_running(name), report)
+            actions = self._actions_for(report, "container", self._container_id(name))
+            self.assertTrue(
+                any(reason in " ".join(row.get("reasons", [])) for row in actions),
+                actions,
+            )
+        self.assertTrue(self._volume_exists(volume))
+
     def test_shared_restart_unknown_and_excluded_resources_protected(self):
         self._require_image(REDIS)
         self._create_thread("task-a")
@@ -1117,7 +1182,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         self._create_thread("task-resume")
         self._wrapped_run("resume-plan", "task-resume")
 
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         # First sweep: resume after planning but before the pre-stop refresh.
         base_disk = make_disk(percent=80, available_kib=4 * 1024 * 1024)
         calls = {"count": 0}
@@ -1187,6 +1252,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
     def test_resume_after_container_removal_blocks_volume_cleanup(self):
         self._require_image(REDIS)
         self._create_thread("task-resume-vol")
+        self._test_volume("resume-vol-data", "task-resume-vol")
         self._run_wrapper(
             "docker",
             [
@@ -1209,7 +1275,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
             ],
             task_id="task-resume-vol",
         )
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         original_remove_container = engine.remove_container
 
         def remove_then_resume(session, identity):
@@ -1244,6 +1310,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         self._require_image(REDIS)
         self._create_thread("task-identity")
         self._create_thread("task-identity-container")
+        self._test_volume("identity-vol", "task-identity")
         self._run_wrapper(
             "docker",
             [
@@ -1268,7 +1335,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         )
         self._wrapped_run("identity-original", "task-identity-container")
         original_id = self._container_id("identity-original")
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
 
         # Replace the container between planning and its action.
         base_disk = make_disk(percent=80, available_kib=4 * 1024 * 1024)
@@ -1310,6 +1377,13 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
             ),
             actions,
         )
+
+        # Release the first test container's reference before setting up the volume race.
+        if self._container_exists("identity-container"):
+            self._docker("stop", "identity-container")
+            self._docker("rm", "identity-container")
+        if not self._volume_exists("identity-vol"):
+            self._test_volume("identity-vol", "task-identity")
 
         # Replace the named volume after the container is removed. The planned
         # volume action must fail its instance-token check and leave the new
@@ -1399,6 +1473,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         fast_cfg = self._write_config(
             stages=["abandoned-containers", "disposable-volumes"],
             critical_retention=critical_zero,
+            allow_stop=True,
         )
         report = self._cleanup(fast_cfg, disk_percent=90)
         self.assertTrue(report["critical_pressure"])
@@ -1415,7 +1490,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         self._require_image(REDIS)
         self._create_thread("task-discovery")
         self._wrapped_run("discovery-protected", "task-discovery")
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         calls = []
 
         def failing_docker(args, timeout=60, env=None):
@@ -1467,7 +1542,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         self.assertTrue(self._container_exists("discovery-protected"))
         self.assertTrue(self._container_running("discovery-protected"))
 
-    def test_wrapper_built_image_attribution_and_buildkit_prune(self):
+    def test_wrapper_preserves_unclassified_local_build_and_prunes_buildkit(self):
         self._require_image(REDIS)
         self._create_thread("task-build")
         context = self.tmp / "build-context"
@@ -1481,8 +1556,8 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
             task_id="task-build",
         )
         labels = self._image_labels("task-build-image:1")
-        self.assertEqual(labels.get("io.t3code.task-id"), "task-build")
-        self.assertEqual(labels.get("io.t3code.provenance"), "cli-wrapper")
+        self.assertNotIn("io.t3code.task-id", labels)
+        self.assertNotIn("io.t3code.provenance", labels)
         image_id = self._docker(
             "image", "inspect", "--format", "{{.Id}}", "task-build-image:1"
         ).stdout.strip()
@@ -1515,18 +1590,18 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
             retention=self._zero_retention(),
             capabilities={"buildkit": True},
         )
-        report = self._cleanup(fast_cfg)
-        self.assertFalse(self._image_exists("task-build-image:1"))
+        # A caller's selected builder/config must not influence maintenance.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "BUILDX_BUILDER": "not-the-local-default",
+                "BUILDX_CONFIG": str(self.tmp / "invalid-builder-state"),
+                "DOCKER_CONFIG": str(self.tmp / "caller-cli-state"),
+            },
+        ):
+            report = self._cleanup(fast_cfg)
+        self.assertTrue(self._image_exists("task-build-image:1"))
         self.assertTrue(self._image_exists(REDIS))
-        self.assertTrue(
-            any(
-                action.get("kind") == "image"
-                and action.get("resource") == image_id
-                and action.get("status") == "executed"
-                for action in report["executed"]
-            ),
-            report["executed"],
-        )
         prune_actions = [
             action
             for action in report["executed"]
@@ -1556,6 +1631,7 @@ services:
     labels:
       io.t3code.disposable: "true"
       io.t3code.role: test
+      io.t3code.task-id: task-compose
   keepredis:
     image: redis:7-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -1565,6 +1641,7 @@ services:
 volumes:
   testdata:
     labels:
+      io.t3code.task-id: task-compose
       io.t3code.disposable: "true"
       io.t3code.role: test
   keepdata: {}
@@ -1593,11 +1670,10 @@ volumes:
             "io.t3code.disposable",
             self._volume_labels("compose-labels_keepdata"),
         )
-        self.assertEqual(
-            self._volume_labels("compose-labels_keepdata").get("io.t3code.provenance"),
-            "compose-wrapper",
+        self.assertNotIn(
+            "io.t3code.provenance", self._volume_labels("compose-labels_keepdata")
         )
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         report = self._cleanup(cfg)
         self.assertFalse(self._container_exists("compose-testredis"))
         self.assertFalse(self._volume_exists("compose-labels_testdata"))
@@ -1670,6 +1746,7 @@ volumes:
         self._create_thread("task-two")
         self._create_thread("task-live")
         self._set_thread_active("task-live")
+        self._test_volume("task-one-data", "task-one")
         self._run_wrapper(
             "docker",
             [
@@ -1709,11 +1786,12 @@ volumes:
                 "no",
             ],
             task_id="task-two",
+            disposable_task="task-two",
         )
         task_two_anon = self._container_volume_names("task-two-redis")
         self.assertEqual(len(task_two_anon), 1, task_two_anon)
         self._wrapped_run("task-live-redis", "task-live")
-        cfg = self._write_config(retention=self._zero_retention())
+        cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         report = self._cleanup(cfg)
         self.assertFalse(self._container_exists("task-one-redis"))
         self.assertFalse(self._container_exists("task-two-redis"))

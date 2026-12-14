@@ -51,23 +51,13 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   can retain the base image's old `Created` timestamp. Resources without
   reliable task association fail closed while tasks are active; verified
   idle-host reconciliation still requires explicit disposable proof.
-- **Automatic attribution wrappers.** The installer writes transparent
-  `docker`/`docker-compose` wrappers under `<base>/agent-bin` that inject
-  task-id/provenance labels from `T3CODE_THREAD_ID` or a unique read-only
-  OpenCode-session mapping in T3 state. Raw Docker runs pre-create missing named
-  volumes with those labels (existing volumes are never relabeled); Compose runs
-  merge a generated override over the resolved config. Labels remain evidence,
-  never blind deletion permission, and named volumes still require an explicit
-  disposable/test role or adoption. PATH is never modified automatically; the
-  operator activates wrappers explicitly and can inspect status with
-  `t3-maintenance attribution`.
-- **Bounded concurrency safety.** Dedicated Docker actions refresh T3 state
-  immediately before stopping/removing and re-block remaining destructive
-  Docker actions if a task resumes or an idle host becomes active after a
-  mutation. Host cache/log/runtime/browser actions inspect `/proc` activity,
-  revalidate metadata and references, lock/compress logs safely with integrity
-  verification, and preserve source files on failed compression. The residual
-  non-atomic race is documented below.
+- **Optional Docker attribution.** The PATH wrapper annotates supported local
+  Docker create commands only. It does not create volumes, rewrite Compose or
+  touch Buildx commands. Attribution never declares resources disposable.
+- **Bounded concurrency.** No T3 hook or lock coordinates cleanup with a
+  resumed task. Running-container shutdown is separately gated and off by
+  default. Host filesystem cleanup other than native uv prune is report-only.
+
 - **Explicit protection fixes.** Anonymous-volume protection can no longer be
   bypassed by a disposable container: explicit, shared, persistent, pinned,
   restart-policy and unclassified protections always win. Reports and inventory
@@ -84,24 +74,12 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   proof), no remaining references and fresh revalidation. Volumes pending
   removal of their referencing containers are reported protected until those
   containers are removed and the volume is re-verified.
-- **Graceful abandoned-container handling.** A running disposable container
-  belonging to a completed task can be stopped gracefully with
-  `docker stop --time <timeout>` only after its activity is past grace, then
-  re-assessed before `docker rm`. There is no forced removal; a stop failure
-  blocks remaining Docker actions.
-- **Staged pressure orchestration.** Dedicated cleanup orders safe stages:
-  abandoned containers, unused networks, pending/disposable volumes, unused
-  images, BuildKit cache, package caches, logs, browser installations and old
-  runtime versions. It measures actual `df` recovery before/after actions, stops
-  once both percent and minimum-free targets are met, and shortens retention
-  only for already-disposable resources under critical pressure.
-- **Budgets and host maintenance.** BuildKit has a 2 GiB default budget; package
-  caches have per-cache budgets and entry-by-entry age/budget cleanup (only uv
-  uses its native `uv cache prune`); logs are rotated/compressed and expired
-  with a total budget; T3 runtime versions retain the active version plus
-  rollback; unreferenced Playwright browser revisions are removed only when no
-  manifest or `.links` reference remains. Persistent OpenCode data and UV
-  Python/tool installations are always protected.
+- **Staged pressure recovery.** Stopped test containers and proven disposable
+  volumes, networks and images are eligible after grace and retention. Local
+  BuildKit cache has a 2 GiB budget. Pressure cannot override protections.
+- **Host inventory.** Package caches, logs, browsers and runtime versions are
+  inventoried. Native `uv cache prune` is the only package-cache mutation.
+
 - **Richer status, audit and cleanup reporting.** Reports include host mode,
   disk/pressure/target, inventory totals and managed/unmanaged/protected counts,
   protected reasons, reclaimable estimates by category, active-task
@@ -385,8 +363,8 @@ pruning and named-volume pruning are never used.
 
 `dedicated` configures retention/budgets (completed-task grace 30m, disposable
 stopped containers 1h, volumes/networks 1h, images 24h, BuildKit 24h, cache
-retention 168h, log max 256 MiB with 24h compression, runtime keep current +
-rollback, browser retention). `capabilities` can disable a stage, and
+retention 168h, report-only log budget 256 MiB, runtime current + rollback
+inventory, browser retention). `capabilities` can disable a stage, and
 `exclusions` protects matching resources or paths from cleanup. Excluded or
 protected logs/caches are reported separately and are not counted against
 managed cleanup budgets.
@@ -402,50 +380,23 @@ Enabling dedicated mode is a deliberate operator edit after reviewing
 
 ## Task attribution wrappers (optional PATH activation)
 
-T3 Code exports `T3CODE_THREAD_ID` to agent/terminal children. Some provider
-runtimes, such as a shared OpenCode server, launch tools without that variable
-but export `OPENCODE_SESSION_ID`; T3's read-only state database maps that native
-session id uniquely back to a conversation. The installer creates two wrapper
-files under `/opt/t3-maintenance/agent-bin/` (`docker` and `docker-compose`) but
-does **not** modify PATH or the T3 service environment.
+The installer places wrappers under `/opt/t3-maintenance/agent-bin` without
+changing service or agent PATH. From the actual task shell, prepend the directory
+and check `command -v docker` and `t3-maintenance attribution`. The wrapper takes
+`T3CODE_THREAD_ID` or a unique read-only `OPENCODE_SESSION_ID` mapping from T3
+state. Unqualified local `docker run/create`, `container run/create`,
+`network create` and `volume create` can receive task and provenance labels after
+allowlist and native Unix peer verification. Explicit contexts, custom CLI
+configs, remote and uncertain endpoints, label files, Compose and image builds
+pass through. Named volumes are never pre-created or relabelled.
 
-To activate attribution for task-created resources, prepend that directory to
-`PATH` in the T3 Code service and/or agent/terminal environment before
-`/usr/bin`, then verify:
-
-```sh
-sudo t3-maintenance attribution
-```
-
-The wrappers:
-
-- inject `<label_prefix>.task-id` and `<label_prefix>.provenance`
-  (`cli-wrapper` or `compose-wrapper`) on container/network/volume create and
-  build actions; non-create commands pass through unchanged;
-- pre-create a missing named volume with matching labels before raw
-  `docker run/create` so the daemon uses that labelled volume; an existing
-  volume is never modified or relabeled;
-- for Compose `up/create/run`, resolve `docker compose config --format json`,
-  generate a temporary override that adds the labels to services and managed
-  (non-external) volumes/networks, preserve explicit/auto-discovered compose
-  files and global options, then execute the real Docker CLI;
-- pass the original command untouched when no task can be resolved or when
-  attribution is ambiguous; conflicting existing task/provenance labels fail
-  with a non-zero wrapper error instead of guessing;
-- never delete anything. Labels are attribution evidence only. A named volume
-  with only wrapper task/provenance labels remains protected until it carries
-  an explicit disposable/test role or is adopted for a completed task.
-
-An optional locked Docker event ledger (`state/provenance-events.json`) can be
-populated from sanitized, wrapper-labelled Docker events by the provenance API.
-It is audit evidence, not required for attribution, and raw unlabelled events
-are skipped. If PATH activation is not possible, or a resource was created by an
-external/non-T3 process or its worktree mount is gone, automatic attribution may
-be impossible: use explicit `adopt` with the exact resource and completed task
-(or mark an intentional keep with a protected role/`disposable=false`). A
-container with no labels and no verified worktree/scratch mount is only treated
-as disposable on a proven idle host when explicit disposable proof exists;
-otherwise it stays protected.
+For a test-only invocation in dedicated mode, set `T3_MAINT_DISPOSABLE_TASK`
+to the resolved task ID. A supported container create then declares its
+writable layer and eligible anonymous test volumes disposable. Keep the setting
+scoped to that invocation or a known test script. Never set it service-wide.
+It does not cover named volumes, networks or images. For those, use intentional
+labels or exact adoption. Compose can declare intent directly in its normal
+project files. See [Operations](docs/operations.md) for setup and rollback.
 
 ## Commands
 
@@ -503,84 +454,32 @@ versions are report-only. No container is stopped.
 
 ### Dedicated mode (explicit opt-in)
 
-Dedicated mode is intended for a single-tenant T3 Code host where the operator
-accepts lifecycle management for abandoned test workloads and host caches. It
-still reuses the shared ownership registry, release ledger, locking, audit,
-daemon locality and fail-closed checks, and it never requires manual labels for
-every Docker resource.
+Dedicated mode combines independent evidence: ownership, attribution,
+completion, disposal intent, reconstructability and current authorization.
+A task label or worktree bind mount establishes association only. Neither it,
+host idleness nor an unreferenced state proves data can be discarded. Explicit
+protection always wins. Named volumes require explicit disposal intent; volumes
+with other referrers, custom driver options or uncertain backing stay protected.
+Unknown workloads, including databases without restart policies and locally
+built images without explicit disposal intent, stay protected.
 
-Resource association uses reliable evidence only:
+Stopped test containers, unused disposable networks/images, and detached proven
+volumes are eligible after a terminal run, no live activity, completion grace
+(default 30m), and applicable retention (1h for stopped containers, volumes and
+networks; 24h for images). Anonymous volumes can inherit intent only from a
+verified disposable container, with fresh reference and identity checks.
+Volume removal requires `dedicated.allow_unsynchronized_volume_removal`, off
+by default because Docker cannot delete a volume by immutable ID. Do not reuse
+disposable volume names while that policy is enabled.
+`dedicated.allow_unsynchronized_container_stop` defaults to `false`. When
+explicitly enabled, Docker may stop a verified test container after activity
+grace, then re-evaluate before any removal. Docker may send SIGKILL after the
+stop timeout; maintenance never issues forced removal or a blind restart.
 
-- ownership labels (including transparent wrapper task-id/provenance labels) or
-  an adopted registry record;
-- task worktree/scratch bind mounts or compose `working_dir` matching verified
-  T3 thread worktrees;
-- volumes attached to a task-associated container;
-- verified idle-host reconciliation for explicitly disposable unassociated
-  containers/volumes, and for unused non-builtin networks/unreferenced images
-  only when the host is proven idle.
-
-Anything ambiguous (conflicting labels, malformed safety labels, multiple task
-owners, missing T3 state, unknown mount, unverified instance identity) fails
-closed and is reported with a reason. A shared, `survive-completion`, pinned,
-protected-role or `disposable=false` resource is always protected. Named
-persistent/unclassified volumes, restart-policy services, bind mounts outside a
-verified task worktree/scratch and non-local volume drivers protect both the
-container and volume. Worktrees and scratch folders are never deleted.
-
-Task completion requires a verified terminal latest run with no live execution,
-provider, runtime-request or background work, not snoozed/reopened after
-settlement, and past `dedicated.retention_minutes.completed_task_grace` (30m by
-default, measured from the latest verified completion/activity timestamp). A
-running disposable container additionally requires its latest start/activity to
-be past grace before a graceful `docker stop --time` and immediate re-check;
-stopped containers require `stopped_containers` retention (1h).
-
-Volumes are removed only when verification proves a disposable test volume and
-all references are gone. An unreferenced volume is not automatically disposable:
-it needs explicit disposable classification or previously verified same-instance
-inventory history; anonymous volumes attached only to a verified disposable test
-container can qualify. A volume still attached to containers becomes a pending
-candidate only when those containers are planned/removed in the same sweep, and
-is re-verified immediately before `docker volume rm`. Unclassified, persistent,
-pinned, shared, survive-completion or non-local volumes and volumes used by
-protected workloads are never removed. Disposable volumes older than retention
-(1h) may be removed from their creation time; persistent database volumes remain
-protected.
-
-Host lifecycle stages maintain:
-
-- **package caches**: per-cache budgets and retention with entry-by-entry cleanup
-  for npm/npx/pnpm/pip/Corepack/APT/T3 compile/OpenCode caches; only uv uses its
-  concurrency-safe native `uv cache prune`. Persistent OpenCode data and UV
-  Python/tool installations are report-only.
-- **logs**: active files are never removed/compressed; rotated files are
-  compressed after the compression threshold, expired compressed/rotated files
-  beyond retention are deleted, and managed rotated logs are pruned oldest-first
-  to meet `log_max_total_mib`. Excluded/protected logs are excluded from managed
-  budget pressure.
-- **runtime versions**: current running/recorded T3 version plus at least one
-  rollback version (`runtime_versions_keep`, minimum 2) are retained; older
-  versions past retention may be removed. Unknown current version fails closed
-  and protects all versions.
-- **browser caches**: unreferenced Playwright browser revisions past retention
-  may be removed. Any manifest reference from runtime versions, project roots or
-  worktrees, or any unresolved/malformed/symlinked `.links` metadata protects all
-  browsers. Custom/unrecognized installations are report-only.
-
-Every filesystem mutation re-validates the target just before deletion:
-symlink/ancestor checks, managed-root containment, protected/excluded path
-checks, instance token and mtime/size re-check, and fresh reference
-re-evaluation for runtime/browser resources. Runtime and browser cleanup also
-rechecks directory change time to catch inode reuse. Cache/log cleanup inspects
-`/proc`, protects active/open/downloading/partial entries and
-fails closed when activity cannot be determined; when maintenance runs
-unprivileged, other-UID processes are outside the scanner's visibility and are
-a documented limitation (root scans all UIDs). Log compression uses
-`O_NOFOLLOW`/`fstat`, non-blocking `flock`, CRC+size round-trip decompression
-verification, directory fsync before unlinking the source, and removes a partial
-target while preserving the source on failure. One Docker revalidation failure
-blocks all remaining Docker actions in the sweep.
+Non-native cache cleanup, log deletion/compression, runtime and browser removal
+are report-only. Process and file identity observations cannot exclude a late
+writer or launcher. Persistent files, T3 state, worktrees, scratch and arbitrary
+temporary directories are never deletion targets.
 
 ## Ownership model
 
@@ -768,7 +667,8 @@ disabled capability or exclusion also makes a category report-only.
 - Host-wide BuildKit pruning additionally requires a verified local Docker
   driver builder whose endpoint is the verified daemon, a healthy registry and
   T3 snapshot, a successful fresh inventory and
-  `allow_host_buildkit_prune=true`. Any missing safeguard disables the stage.
+  explicit stage enablement for automation (plus `allow_host_buildkit_prune=true`
+  in shared mode). The default builder uses an isolated CLI config.
 - Registry reads and every read-modify-write (adopt, release, revoke) happen
   while holding the single maintenance `flock`. Commands that read the registry
   also hold the lock, so a concurrent adoption or release cannot be missed.
@@ -778,10 +678,8 @@ disabled capability or exclusion also makes a category report-only.
 - A corrupted ownership registry, corrupted persisted inventory or unavailable
   T3 state blocks lifecycle/ownership-sensitive deletion in the affected sweep.
   Incomplete category scans are recorded as unknown and never imply deletion.
-- Dedicated host mutations re-validate filesystem containment, symlinks,
-  exclusions/protected paths, instance tokens and mtime/size metadata immediately
-  before acting. Runtime and browser actions also re-read T3/process references
-  and Playwright manifests. Any uncertainty protects the resource.
+- Host filesystem cleanup is native uv prune only. Quarantine remnants from
+  interrupted or earlier maintenance are reported and never scavenged.
 - Protected/excluded paths, secrets, T3 state databases, conversation history,
   credentials, active worktrees/scratch and persistent data volumes are never
   deletion targets. Volumes are not considered disposable merely because they
@@ -809,8 +707,7 @@ disabled capability or exclusion also makes a category report-only.
 - Dedicated task association relies on verified labels, mounts/worktrees and
   volume attachments. A misconfigured shared bind mount or unknown task fails
   closed. Unassociated resources are only reconciled on a proven idle host and
-  only with explicit disposable proof (except idle unused non-builtin
-  networks/unreferenced images past retention). Automatic wrapper attribution
+  only with explicit disposable proof. Automatic wrapper attribution
   requires the wrapper directory to be ahead of `/usr/bin` on PATH; resources
   created outside that environment, or whose worktree evidence is gone, need
   manual adoption/classification or stay protected.

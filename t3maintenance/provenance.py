@@ -18,14 +18,12 @@ import fcntl
 import json
 import os
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-from . import config
+from . import config, docker
 from .util import (
     MaintenanceError,
     atomic_write_json,
@@ -54,29 +52,13 @@ DOCKER_GLOBAL_VALUE_OPTIONS = {
     "--tlscert",
     "--tlskey",
 }
-DOCKER_GLOBAL_BOOL_OPTIONS = {"-D", "--debug", "--tls", "--tlsverify"}
-COMPOSE_GLOBAL_VALUE_OPTIONS = {
-    "-f",
-    "--file",
-    "-p",
-    "--project-name",
-    "--project-directory",
-    "--env-file",
-    "--profile",
-    "--ansi",
-    "--progress",
-    "--parallel",
-}
-COMPOSE_GLOBAL_BOOL_OPTIONS = {"--compatibility", "--dry-run", "--verbose"}
-
-CONTAINER_CREATE_COMMANDS = {"run", "create"}
-NETWORK_CREATE_ACTIONS = {"create"}
-VOLUME_CREATE_ACTIONS = {"create"}
-IMAGE_BUILD_ACTIONS = {"build", "buildx"}
-COMPOSE_CREATE_SUBCOMMANDS = {"up", "create", "run"}
-PROVENANCE_SOURCE_LABELS = {
-    "cli-wrapper",
-    "compose-wrapper",
+RAW_CREATE_POSITIONS = {
+    ("run",): "container",
+    ("create",): "container",
+    ("container", "run"): "container",
+    ("container", "create"): "container",
+    ("network", "create"): "network",
+    ("volume", "create"): "volume",
 }
 
 
@@ -129,26 +111,19 @@ def resolve_task_id(env=None, state_db=None) -> tuple[str | None, str | None, st
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
-        rows = conn.execute(
-            "SELECT thread_id, payload_json FROM "
-            "orchestration_v2_projection_provider_threads"
-        ).fetchall()
-        matches = set()
-        for row in rows:
-            payload = row["payload_json"]
-            if not isinstance(payload, str) or session_id not in payload:
-                continue
-            try:
-                parsed = json.loads(payload)
-            except ValueError:
-                return None, None, "T3 provider thread payload is malformed"
-            ref = parsed.get("nativeThreadRef") if isinstance(parsed, dict) else None
-            native_id = ref.get("nativeId") if isinstance(ref, dict) else None
-            if native_id == session_id:
-                task = _safe_task_id(row["thread_id"])
-                if not task:
-                    return None, None, "T3 provider thread lacks a valid thread id"
-                matches.add(task)
+        conn.execute("BEGIN")
+        matches = {
+            row["thread_id"]
+            for row in conn.execute(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads "
+                "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? LIMIT 3",
+                (session_id,),
+            )
+        }
+        if any(
+            not _safe_task_id(task) or _safe_task_id(task) != task for task in matches
+        ):
+            return None, None, "T3 provider thread lacks a valid thread id"
         if len(matches) != 1:
             return (
                 None,
@@ -258,536 +233,117 @@ def _docker_command_index(args: list[str]) -> int | None:
         ):
             index += 1
             continue
-        if token in DOCKER_GLOBAL_BOOL_OPTIONS or not token.startswith("-"):
+        if not token.startswith("-"):
             return index
-        index += 1
-    return None
-
-
-def _compose_subcommand_index(args: list[str], start: int) -> int | None:
-    index = start
-    while index < len(args):
-        token = args[index]
-        if token in COMPOSE_GLOBAL_VALUE_OPTIONS:
-            index += 2
-            continue
-        if any(
-            token.startswith(option + "=") for option in COMPOSE_GLOBAL_VALUE_OPTIONS
-        ):
-            index += 1
-            continue
-        if token in COMPOSE_GLOBAL_BOOL_OPTIONS:
-            index += 1
-            continue
-        if token.startswith("-"):
-            # Unknown compose flag before the subcommand: fail closed rather
-            # than guessing where to inject override arguments.
-            return None
-        return index
-    return None
-
-
-def _action_context(args: list[str]) -> dict | None:
-    """Identify a labelable Docker create/build/compose action."""
-    cmd_index = _docker_command_index(args)
-    if cmd_index is None or cmd_index >= len(args):
-        return None
-    command = args[cmd_index]
-    rest = args[cmd_index + 1 :]
-    global_args = args[:cmd_index]
-    if command in CONTAINER_CREATE_COMMANDS:
-        return {
-            "kind": "container",
-            "insert_at": cmd_index + 1,
-            "options": rest,
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "container" and rest and rest[0] in CONTAINER_CREATE_COMMANDS:
-        return {
-            "kind": "container",
-            "insert_at": cmd_index + 2,
-            "options": rest[1:],
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "network" and rest and rest[0] in NETWORK_CREATE_ACTIONS:
-        return {
-            "kind": "network",
-            "insert_at": cmd_index + 2,
-            "options": rest[1:],
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "volume" and rest and rest[0] in VOLUME_CREATE_ACTIONS:
-        return {
-            "kind": "volume",
-            "insert_at": cmd_index + 2,
-            "options": rest[1:],
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "build":
-        return {
-            "kind": "image",
-            "insert_at": cmd_index + 1,
-            "options": rest,
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "image" and rest and rest[0] == "build":
-        return {
-            "kind": "image",
-            "insert_at": cmd_index + 2,
-            "options": rest[1:],
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "buildx" and rest and rest[0] == "build":
-        return {
-            "kind": "image",
-            "insert_at": cmd_index + 2,
-            "options": rest[1:],
-            "global_args": global_args,
-            "compose": False,
-        }
-    if command == "compose":
-        sub_index = _compose_subcommand_index(args, cmd_index + 1)
-        if sub_index is not None:
-            subcommand = args[sub_index]
-            if subcommand not in COMPOSE_CREATE_SUBCOMMANDS:
-                return None
-            return {
-                "kind": "compose",
-                "compose_command_index": cmd_index,
-                "compose_subcommand_index": sub_index,
-                "compose_global_start": cmd_index + 1,
-                "compose_global_end": sub_index,
-                "options": args[sub_index:],
-                "compose": True,
-                "compose_subcommand": subcommand,
-            }
         return None
     return None
 
 
-def _existing_option_labels(options: list[str]) -> dict[str, str]:
-    labels = {}
-    index = 0
-    while index < len(options):
-        token = options[index]
-        value = None
-        if token in {"--label", "-l"} and index + 1 < len(options):
-            value = options[index + 1]
-            index += 2
-        elif token.startswith("--label="):
-            value = token.split("=", 1)[1]
-            index += 1
-        else:
-            index += 1
-            continue
-        if value and "=" in value:
-            key, label_value = value.split("=", 1)
-            labels[key] = label_value
-    return labels
+def _action_context(args: list[str]) -> int | None:
+    index = _docker_command_index(args)
+    if index is not None:
+        for words in RAW_CREATE_POSITIONS:
+            if tuple(args[index : index + len(words)]) == words:
+                return index + len(words)
+    return None
 
 
-def _merge_injected_labels(
-    args: list[str],
-    action: dict,
-    prefix: str,
-    source: str,
-    task_id: str | None,
-) -> list[str]:
-    if action["kind"] not in {"container", "network", "volume", "image"}:
-        return args
-    existing = _existing_option_labels(action["options"])
-    task_key = f"{prefix}.task-id"
-    provenance_key = f"{prefix}.{PROVENANCE_LABEL}"
-    if task_id and existing.get(task_key) not in (None, task_id):
-        raise MaintenanceError(
-            f"conflicting {task_key} label in command; refusing ambiguous attribution"
-        )
-    if existing.get(provenance_key) not in (None, *VALID_PROVENANCE):
-        raise MaintenanceError(
-            f"unrecognized existing {provenance_key} label; refusing to overwrite it"
-        )
-    if existing.get(provenance_key) not in (None, source):
-        raise MaintenanceError(
-            f"conflicting existing {provenance_key} label "
-            f"{existing.get(provenance_key)!r}; expected {source!r}"
-        )
-    injected = []
-    for key, value in labels_for_task(prefix, source, task_id).items():
-        if key in existing:
-            continue
-        injected.extend(["--label", f"{key}={value}"])
-    if not injected:
-        return args
-    insert_at = action["insert_at"]
-    return [*args[:insert_at], *injected, *args[insert_at:]]
+def _labels_safe(args: list[str], prefix: str) -> bool:
+    # Deliberately over-match, including in entrypoint arguments. A bypass
+    # costs attribution only. Never read a label file or guess CLI flag arity.
+    for arg in args:
+        if arg == "-" or arg.startswith("--label-file"):
+            return False
+        if arg.startswith("-") and not arg.startswith("--") and "l" in arg:
+            return False
+        if any(f"{prefix}.{name}" in arg for name in ("task-id", PROVENANCE_LABEL)):
+            return False
+    return True
 
 
-def _volume_mount_names(options: list[str]) -> list[str]:
-    names = []
-    index = 0
-    while index < len(options):
-        token = options[index]
-        value = None
-        if token in {"-v", "--volume", "--mount"} and index + 1 < len(options):
-            value = options[index + 1]
-            index += 2
-        elif token.startswith("--volume="):
-            value = token.split("=", 1)[1]
-            index += 1
-        elif token.startswith("--mount="):
-            value = token.split("=", 1)[1]
-            index += 1
-        else:
-            index += 1
-            continue
-        if not value:
-            continue
-        if token in {"-v", "--volume"} or token.startswith("--volume="):
-            source = value.split(":", 1)[0]
-            if (
-                source
-                and not source.startswith(("/", "."))
-                and "/" not in source
-                and source not in {"~"}
-                and not source.startswith("$")
-            ):
-                names.append(source)
-        else:
-            parts = {}
-            for piece in value.split(","):
-                if "=" in piece:
-                    key, item = piece.split("=", 1)
-                    parts[key.strip()] = item.strip()
-            if parts.get("type", "volume") == "volume" and (
-                parts.get("source") or parts.get("src")
-            ):
-                source = parts.get("source") or parts.get("src")
-                if "/" not in source and not source.startswith("."):
-                    names.append(source)
-    return sorted(set(names))
+def _verified_connection(argv: list[str], env: dict, real_docker: str):
+    """Pin supported CLI invocations to exactly the socket we verify.
 
-
-def _precreate_named_volumes(
-    command: list[str],
-    action: dict,
-    env: dict,
-    prefix: str,
-    source: str,
-    task_id: str | None,
-    explicit_labels: dict[str, str],
-) -> list[dict]:
-    """Label missing named volumes before raw ``docker run/create``.
-
-    Existing volumes are never modified or relabeled. If creation fails the
-    original Docker command still runs, preserving normal CLI behaviour.
+    Explicit contexts, custom CLI configs, TLS, and builder selectors are
+    bypassed, not normalized. In particular a plugin can select a different
+    endpoint from the Docker CLI; builds are never rewritten.
     """
-    if action["kind"] != "container":
-        return []
-    records = []
-    volume_labels = labels_for_task(prefix, source, task_id)
-    for key in ("disposable", "role"):
-        label_key = f"{prefix}.{key}"
-        if label_key in explicit_labels:
-            volume_labels[label_key] = explicit_labels[label_key]
-    global_args = list(action.get("global_args") or [])
-    docker_cli = command[0]
-    for name in _volume_mount_names(action["options"]):
-        try:
-            inspect = subprocess.run(
-                [docker_cli, *global_args, "volume", "inspect", name],
+    index = _docker_command_index(argv)
+    if index is None or index >= len(argv):
+        return None
+    if any(
+        env.get(key)
+        for key in (
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+            "BUILDX_BUILDER",
+            "BUILDX_CONFIG",
+        )
+    ):
+        return None
+    options = argv[:index]
+    host = env.get("DOCKER_HOST")
+    if options:
+        if host:
+            return None
+        if len(options) == 2 and options[0] in {"-H", "--host"}:
+            host = options[1]
+        elif len(options) == 1 and options[0].startswith("--host="):
+            host = options[0].split("=", 1)[1]
+        else:
+            return None
+    try:
+        if not host:
+            selection = subprocess.run(
+                [real_docker, "context", "show"],
                 env=env,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=30,
+                timeout=5,
             )
-            if inspect.returncode == 0:
-                continue
-            create = [docker_cli, *global_args, "volume", "create"]
-            for key, value in sorted(volume_labels.items()):
-                create.extend(["--label", f"{key}={value}"])
-            create.append(name)
-            proc = subprocess.run(
-                create, env=env, text=True, capture_output=True, timeout=30
+            if selection.returncode or selection.stdout.strip() != "default":
+                return None
+            host = "unix:///var/run/docker.sock"
+        if not host.startswith("unix:///") or any(c in host for c in "\0\r\n?#"):
+            return None
+        endpoint = "unix://" + str(Path(host[7:]).resolve())
+        cfg = config.load_config()
+        pinned_env = dict(env)
+        pinned_env.pop("DOCKER_HOST", None)
+
+        def runner(args, timeout=30, **_kwargs):
+            return subprocess.run(
+                [real_docker, "--host", endpoint, *args[1:]],
+                env=pinned_env,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
             )
-            records.append(
-                {
-                    "volume": name,
-                    "created": proc.returncode == 0,
-                    "error": (proc.stderr or "").strip()[:256]
-                    if proc.returncode != 0
-                    else "",
-                    "labels": dict(volume_labels),
-                    "at": iso(),
-                }
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            records.append(
-                {
-                    "volume": name,
-                    "created": False,
-                    "error": str(exc)[:256],
-                    "labels": dict(volume_labels),
-                    "at": iso(),
-                }
-            )
-    return records
 
-
-def _yaml_quote(value: str) -> str:
-    return json.dumps(str(value))
-
-
-def _normalized_compose_labels(raw) -> dict[str, str]:
-    result: dict[str, str] = {}
-    if isinstance(raw, dict):
-        for key, value in raw.items():
-            if value is None:
-                value = ""
-            if isinstance(key, str) and isinstance(value, (str, int, float, bool)):
-                result[key] = str(value)
-        return result
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, str) and "=" in item:
-                key, value = item.split("=", 1)
-                result[key] = value
-    return result
-
-
-def _check_compose_conflicts(
-    name: str, labels_config, prefix: str, expected: dict[str, str]
-) -> None:
-    existing = _normalized_compose_labels(labels_config)
-    if not existing:
-        return
-    task_key = f"{prefix}.task-id"
-    provenance_key = f"{prefix}.{PROVENANCE_LABEL}"
-    existing_task = existing.get(task_key)
-    expected_task = expected.get(task_key)
-    if (
-        existing_task is not None
-        and expected_task is not None
-        and existing_task != expected_task
+        session = docker.DockerSession(cfg, runner=runner)
+        if endpoint not in session._allowed_endpoints():
+            return None
+        local, _reason = docker.verify_local_daemon(endpoint)
+        if not local:
+            return None
+        session.endpoint = endpoint
+        if not session._info():
+            return None
+        session.verified = True
+        return ["--host", endpoint, *argv[index:]], pinned_env, session
+    except (
+        MaintenanceError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
     ):
-        raise MaintenanceError(
-            f"compose entry {name!r} carries a conflicting {task_key} label: "
-            f"{existing_task!r} != {expected_task!r}"
-        )
-    existing_provenance = existing.get(provenance_key)
-    if existing_provenance is not None:
-        if existing_provenance not in VALID_PROVENANCE:
-            raise MaintenanceError(
-                f"compose entry {name!r} carries an unrecognized {provenance_key} label"
-            )
-        if existing_provenance != expected.get(provenance_key):
-            raise MaintenanceError(
-                f"compose entry {name!r} carries a conflicting {provenance_key} label: "
-                f"{existing_provenance!r} != {expected.get(provenance_key)!r}"
-            )
-
-
-def _compose_override_text(
-    config_data: dict, labels: dict[str, str], prefix: str = DEFAULT_PREFIX
-) -> tuple[str, list[dict]]:
-    services = config_data.get("services")
-    if not isinstance(services, dict) or not services:
-        raise MaintenanceError("compose config returned no services")
-    for name, service in services.items():
-        if isinstance(service, dict):
-            _check_compose_conflicts(str(name), service.get("labels"), prefix, labels)
-    lines = ["services:"]
-    for name in sorted(services):
-        lines.append(f"  {_yaml_quote(str(name))}:")
-        lines.append("    labels:")
-        for key, value in sorted(labels.items()):
-            lines.append(f"      {_yaml_quote(key)}: {_yaml_quote(value)}")
-    for section in ("volumes", "networks"):
-        entries = config_data.get(section)
-        if not isinstance(entries, dict) or not entries:
-            continue
-        managed = []
-        for name, item in sorted(entries.items()):
-            if isinstance(item, dict) and item.get("external"):
-                continue
-            if isinstance(item, dict):
-                _check_compose_conflicts(
-                    f"{section}.{name}", item.get("labels"), prefix, labels
-                )
-            managed.append(str(name))
-        if not managed:
-            continue
-        lines.append(f"{section}:")
-        for name in managed:
-            lines.append(f"  {_yaml_quote(name)}:")
-            lines.append("    labels:")
-            for key, value in sorted(labels.items()):
-                lines.append(f"      {_yaml_quote(key)}: {_yaml_quote(value)}")
-    return "\n".join(lines) + "\n"
-
-
-def _compose_global_value(global_args: list[str], names: set[str]) -> str | None:
-    index = 0
-    result = None
-    while index < len(global_args):
-        token = global_args[index]
-        if token in names and index + 1 < len(global_args):
-            result = global_args[index + 1]
-            index += 2
-            continue
-        matched = False
-        for name in names:
-            if token.startswith(name + "="):
-                result = token.split("=", 1)[1]
-                matched = True
-                break
-        index += 1 if matched else 1
-    return result
-
-
-def _compose_has_explicit_files(global_args: list[str]) -> bool:
-    index = 0
-    while index < len(global_args):
-        token = global_args[index]
-        if token in {"-f", "--file"}:
-            return True
-        if token.startswith("--file=") or (
-            token.startswith("-f") and token != "-f" and not token.startswith("--")
-        ):
-            return True
-        if token in COMPOSE_GLOBAL_VALUE_OPTIONS:
-            index += 2
-            continue
-        index += 1
-    return False
-
-
-def _discover_compose_files(env: dict, global_args: list[str]) -> list[str]:
-    """Resolve the compose files Compose would auto-discover.
-
-    Passing any ``-f`` on the command line disables Compose's default file
-    discovery. Since the attribution wrapper appends its own file, it must
-    explicitly pass the files Compose would otherwise have loaded.
-    """
-    configured = env.get("COMPOSE_FILE")
-    if configured:
-        separator = env.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-        return [item for item in configured.split(separator) if item]
-    project_dir = _compose_global_value(global_args, {"--project-directory"})
-    base_dir = Path(project_dir) if project_dir else Path.cwd()
-    if not base_dir.is_absolute():
-        base_dir = Path.cwd() / base_dir
-    base_names = (
-        "compose.yaml",
-        "compose.yml",
-        "docker-compose.yaml",
-        "docker-compose.yml",
-    )
-    override_names = (
-        "compose.override.yml",
-        "compose.override.yaml",
-        "docker-compose.override.yml",
-        "docker-compose.override.yaml",
-    )
-    files = []
-    for name in base_names:
-        candidate = base_dir / name
-        if candidate.is_file():
-            files.append(str(candidate))
-            break
-    for name in override_names:
-        candidate = base_dir / name
-        if candidate.is_file():
-            files.append(str(candidate))
-            break
-    return files
-
-
-def _prepare_compose(
-    argv: list[str],
-    action: dict,
-    env: dict,
-    real_docker: str,
-    prefix: str,
-    source: str,
-    task_id: str | None,
-) -> tuple[list[str], list[Path], list[dict]]:
-    labels = labels_for_task(prefix, source, task_id)
-    cmd_index = action["compose_command_index"]
-    sub_index = action["compose_subcommand_index"]
-    global_args = argv[action["compose_global_start"] : action["compose_global_end"]]
-    prefix_args = argv[:cmd_index]
-    subcommand_and_rest = argv[sub_index:]
-    # Load the resolved compose model (read-only) to enumerate services and
-    # top-level volumes/networks without attempting to parse YAML ourselves.
-    config_command = [
-        real_docker,
-        *prefix_args,
-        "compose",
-        *global_args,
-        "config",
-        "--format",
-        "json",
-    ]
-    try:
-        proc = subprocess.run(
-            config_command, env=env, text=True, capture_output=True, timeout=60
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MaintenanceError(
-            f"could not inspect compose configuration for attribution: {exc}"
-        )
-    if proc.returncode != 0:
-        raise MaintenanceError(
-            "could not inspect compose configuration for attribution: "
-            + (proc.stderr or proc.stdout).strip()[:512]
-        )
-    try:
-        config_data = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise MaintenanceError(f"compose config returned malformed JSON: {exc}")
-    if not isinstance(config_data, dict):
-        raise MaintenanceError("compose config returned a non-object")
-    override_text = _compose_override_text(config_data, labels, prefix=prefix)
-    fd, temp_name = tempfile.mkstemp(prefix="t3m-compose-", suffix=".yml")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(override_text)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except Exception:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
-        raise
-    override_path = Path(temp_name)
-    # Preserve existing compose global options and append our override file so
-    # Compose merges labels onto every service and managed volume/network.
-    explicit_inputs = []
-    if not _compose_has_explicit_files(global_args):
-        for input_path in _discover_compose_files(env, global_args):
-            explicit_inputs.extend(["-f", input_path])
-    new_args = [
-        *prefix_args,
-        "compose",
-        *global_args,
-        *explicit_inputs,
-        "-f",
-        str(override_path),
-        *subcommand_and_rest,
-    ]
-    return (
-        new_args,
-        [override_path],
-        [{"override": str(override_path), "labels": labels}],
-    )
+        return None
 
 
 def build_wrapped_command(
@@ -800,95 +356,71 @@ def build_wrapped_command(
     task_id: str | None = None,
     task_source: str | None = None,
 ) -> dict:
-    """Build a transparently attributed command without executing it."""
+    """Plan attribution without creating any Docker resources."""
     env = dict(os.environ if env is None else env)
     if mode == "compose" and (not argv or argv[0] != "compose"):
         argv = ["compose", *argv]
-    if not real_docker:
-        real_docker = find_real_docker(env)
-    action = _action_context(argv)
-    resolved_task = task_id
-    resolved_source = task_source
-    resolution_reason = ""
-    if action is None:
-        return {
-            "command": [real_docker, *argv],
-            "argv": [real_docker, *argv],
-            "cleanup_paths": [],
-            "attribution": None,
-            "task_id": resolved_task,
-            "task_source": resolved_source,
-            "resolution_reason": "docker command is not a labelable create/build action",
-            "records": [],
-        }
-    if resolved_task is None and not task_id:
-        resolved_task, resolved_source, resolution_reason = resolve_task_id(env)
-    source = "compose-wrapper" if action["kind"] == "compose" else "cli-wrapper"
-    prefix = prefix or DEFAULT_PREFIX
-    if action["kind"] == "compose":
-        if resolved_task is None:
-            # Never invent task attribution for an unresolved compose project.
-            return {
-                "command": [real_docker, *argv],
-                "argv": argv,
-                "cleanup_paths": [],
-                "attribution": None,
-                "task_id": None,
-                "task_source": resolved_source,
-                "resolution_reason": resolution_reason
-                or "no attributable T3 task environment available",
-                "records": [],
-                "provenance_source": source,
-            }
-        effective_env = env.copy()
-        new_args, cleanup_paths, records = _prepare_compose(
-            argv,
-            action,
-            effective_env,
-            real_docker,
-            prefix,
-            source,
-            resolved_task,
-        )
-        command = [real_docker, *new_args]
-    else:
-        if resolved_task is None:
-            # Preserve explicit labels and normal Docker behavior even when no
-            # attribution environment is available, but never invent a task.
-            injected = argv
-        else:
-            injected = _merge_injected_labels(
-                argv, action, prefix, source, resolved_task
-            )
-        command = [real_docker, *injected]
-        cleanup_paths = []
-        explicit = _existing_option_labels(action.get("options", []))
-        records = []
-        if resolved_task is not None and action["kind"] == "container":
-            records = _precreate_named_volumes(
-                command,
-                action,
-                env,
-                prefix,
-                source,
-                resolved_task,
-                explicit,
-            )
-        else:
-            records = []
-    return {
-        "command": command,
+    real_docker = real_docker or find_real_docker(env)
+    original = [real_docker, *argv]
+    plan = {
+        "command": original,
         "argv": argv,
-        "cleanup_paths": cleanup_paths,
-        "attribution": labels_for_task(prefix, source, resolved_task)
-        if resolved_task
-        else None,
-        "task_id": resolved_task,
-        "task_source": resolved_source,
-        "resolution_reason": resolution_reason,
-        "records": records,
-        "provenance_source": source,
+        "original": original,
+        "env": env,
+        "original_env": env,
+        "cleanup_paths": [],
+        "attribution": None,
+        "task_id": None,
+        "task_source": None,
+        "resolution_reason": "command or endpoint not supported for attribution",
+        "records": [],
     }
+    insert_at = _action_context(argv)
+    if insert_at is None or not _labels_safe(argv[insert_at:], prefix):
+        return plan
+    task, task_source, reason = (
+        (_safe_task_id(task_id), task_source, "explicit task")
+        if task_id
+        else resolve_task_id(env)
+    )
+    if not task:
+        plan["resolution_reason"] = reason
+        return plan
+    connection = _verified_connection(argv, env, real_docker)
+    if connection is None:
+        return plan
+    pinned, pinned_env, session = connection
+    insert_at = _action_context(pinned)
+    labels = labels_for_task(prefix, "cli-wrapper", task)
+    # A command-scoped declaration, independent of provenance. Only container
+    # writable layers and their proven anonymous mounts are in scope. Explicit
+    # labels (including valueless keep flags) always take precedence.
+    if (
+        env.get("T3_MAINT_DISPOSABLE_TASK") == task
+        and session.cfg.get("host_mode") == "dedicated"
+        and pinned[insert_at - 1] in {"run", "create"}
+        and pinned[2] in {"run", "create", "container"}
+        and not any(
+            f"{prefix}.disposable" in arg or f"{prefix}.role" in arg
+            for arg in pinned[insert_at:]
+        )
+    ):
+        # A separate label preserves a negative disposition inherited from the
+        # image. Lifecycle validates the marker against the resolved task.
+        labels[f"{prefix}.disposable-task"] = task
+    injected = [
+        arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")
+    ]
+    plan.update(
+        command=[real_docker, *pinned[:insert_at], *injected, *pinned[insert_at:]],
+        env=pinned_env,
+        session=session,
+        attribution=labels,
+        task_id=task,
+        task_source=task_source,
+        resolution_reason=reason,
+    )
+    return plan
 
 
 def run_wrapped(
@@ -909,43 +441,16 @@ def run_wrapped(
             prefix=prefix,
             task_id=task_id,
         )
-    except MaintenanceError as exc:
+        if plan.get("session"):
+            try:
+                plan["session"].assert_daemon_identity()
+            except (MaintenanceError, OSError, ValueError, subprocess.SubprocessError):
+                plan["command"], plan["env"] = plan["original"], plan["original_env"]
+        os.execvpe(plan["command"][0], plan["command"], plan["env"])
+    except (MaintenanceError, OSError) as exc:
         print(f"t3-docker: {exc}", file=sys.stderr)
-        return 2
-    child_env = None if env is None else dict(env)
-    child = None
-    previous_handlers = {}
-    try:
-        child = subprocess.Popen(plan["command"], env=child_env)
-
-        def _forward(signum, _frame):
-            if child.poll() is None:
-                try:
-                    child.send_signal(signum)
-                except OSError:
-                    pass
-
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            try:
-                previous_handlers[signum] = signal.getsignal(signum)
-                signal.signal(signum, _forward)
-            except (OSError, ValueError):
-                pass
-        return child.wait()
-    except OSError as exc:
-        print(f"t3-docker: could not execute Docker CLI: {exc}", file=sys.stderr)
         return 127
-    finally:
-        for signum, handler in previous_handlers.items():
-            try:
-                signal.signal(signum, handler)
-            except (OSError, ValueError):
-                pass
-        for path in plan.get("cleanup_paths", []):
-            try:
-                Path(path).unlink()
-            except OSError:
-                pass
+    return 127  # exec never returns
 
 
 # ---------------------------------------------------------------------------
@@ -1148,8 +653,8 @@ def wrapper_paths(prefix: str = DEFAULT_PREFIX, base: Path | None = None) -> dic
         "label_prefix": prefix,
         "activation": (
             "Add the wrapper directory to the PATH of the T3 Code service and "
-            "agent/terminal environments before /usr/bin so Docker/Compose commands "
-            "created by tasks carry attribution labels."
+            "agent/terminal environments before /usr/bin after verifying the caller's "
+            "permissions; only supported raw Docker create commands receive labels."
         ),
         "path_modified": False,
     }
@@ -1256,10 +761,23 @@ def provenance_summary(prefix: str = DEFAULT_PREFIX) -> dict:
         "docker_compose": _wrapper_file_state(Path(wrappers["docker_compose"])),
     }
     path_state = _path_precedence(Path(wrappers["directory"]))
+    task, source, reason = resolve_task_id()
+    try:
+        config.load_config()
+        config_readable = True
+    except (MaintenanceError, OSError):
+        config_readable = False
+    wrappers["caller"] = {
+        "config_readable": config_readable,
+        "task_resolved": task is not None,
+        "task_source": source,
+        "task_resolution": reason,
+        "note": "Attribution also requires an allowlisted native Docker peer visible to this caller.",
+    }
     wrappers["files"] = wrapper_state
     wrappers["path"] = path_state
     return {
-        "primary_mechanism": "Docker labels injected by t3-maintenance agent-bin CLI/Compose wrappers",
+        "primary_mechanism": "Attribution labels on supported local Docker create commands; Compose and builds pass through",
         "task_environment": [
             "T3CODE_THREAD_ID",
             "OPENCODE_SESSION_ID->T3 provider thread",

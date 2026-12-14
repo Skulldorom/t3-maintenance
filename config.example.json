@@ -74,6 +74,8 @@
     "log_compress_after_hours": 24,
     "runtime_versions_keep": 2,
     "stop_timeout_seconds": 10,
+    "allow_unsynchronized_container_stop": false,
+    "allow_unsynchronized_volume_removal": false,
     "critical_escalate_safe_caches": true
   },
   "capabilities": {

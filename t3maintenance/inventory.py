@@ -20,6 +20,7 @@ from .util import (
 
 SCHEMA = 1
 MAX_OUTCOMES = 10
+MAX_ABSENT_RECORDS = 5000
 ALL_CATEGORIES = {
     "docker-containers",
     "docker-volumes",
@@ -227,6 +228,20 @@ class ResourceInventory:
             )
         ensure_private_dir(self.path.parent)
         self.updated_at = iso()
+        absent = [
+            key
+            for key, record in self.resources.items()
+            if record.get("present") is False
+        ]
+        if len(absent) > MAX_ABSENT_RECORDS:
+            absent.sort(
+                key=lambda key: (
+                    str(self.resources[key].get("last_missing_at") or ""),
+                    key,
+                )
+            )
+            for key in absent[:-MAX_ABSENT_RECORDS]:
+                del self.resources[key]
         payload = {
             "schema": SCHEMA,
             "updated_at": self.updated_at,
@@ -244,7 +259,7 @@ class ResourceInventory:
         """Merge live observations without losing tracking metadata.
 
         A complete scan marks records in the scanned categories that were not
-        observed as ``present: false`` but never deletes their history. An
+        observed as ``present: false``. Saving caps this absent history. An
         incomplete scan preserves every previous record untouched except for the
         resources actually observed. A changed instance token (recreated image,
         reused volume name, container/network recreated) resets tracking so old
@@ -267,6 +282,8 @@ class ResourceInventory:
                     same_instance = old_token == new_token
                 else:
                     same_instance = True
+                if existing.get("present") is False:
+                    same_instance = False
             if existing is None or not same_instance:
                 clean["first_seen_at"] = now
                 clean["last_seen_at"] = now

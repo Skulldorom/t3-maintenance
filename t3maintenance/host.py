@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import gzip
+import json
 import os
 import re
 import shutil
@@ -651,74 +654,207 @@ def _assert_safe_target(path: Path, root: Path, cfg: dict) -> None:
             raise MaintenanceError(f"refusing broad protected root: {path}")
 
 
-def _quarantine_remove(action: dict, cfg: dict, *, runner=None) -> tuple[bool, str]:
-    """Guard, move out of the live namespace, re-check, then remove.
+QUARANTINE_PREFIX = ".t3-maintenance-quarantine-"
+HOST_REPORT_ONLY = (
+    "report-only: no supported lock shared with writers, installers and launchers"
+)
 
-    Renaming prevents new path-based opens while final process-activity and
-    inode checks run. If those checks fail before deletion starts the target
-    is moved back to its original path; if deletion itself fails partway the
-    remaining bytes stay at the quarantine path and are reported.
-    """
-    path = Path(action.get("path") or "")
+
+def _rename_noreplace(parent_fd: int, source: str, destination: str) -> None:
+    # Linux renameat2 checks destination occupancy atomically, including
+    # dangling symlinks and empty directories. No check-then-rename fallback.
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, "atomic no-replace rename unavailable") from None
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename.restype = ctypes.c_int
+    if rename(parent_fd, os.fsencode(source), parent_fd, os.fsencode(destination), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def _mount_id(fd: int) -> str:
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return line.split(":", 1)[1].strip()
+    raise MaintenanceError("cannot verify mount identity")
+
+
+def _open_directory_nofollow(path: Path) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for name in path.parts[1:]:
+            if name == "..":
+                raise MaintenanceError("parent traversal is not allowed")
+            next_fd = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _quarantine_remove(action: dict, cfg: dict, *, runner=None) -> tuple[bool, str]:
+    """Offline helper only. Automatic sweeps cannot prove writer exclusion."""
+    path = Path(action["path"]).absolute()
     problems = action_integrity_problems(action, cfg, runner=runner)
     if problems:
         return False, "; ".join(problems)
-    try:
-        before = path.lstat()
-    except OSError as exc:
-        return False, str(exc)
-    quarantine = path.with_name(
-        f".t3-maintenance-quarantine-{os.getpid()}-{os.urandom(8).hex()}"
+    quarantine = path.with_name(QUARANTINE_PREFIX + os.urandom(16).hex())
+    metadata = quarantine.with_name(quarantine.name + ".json")
+    recovery = (
+        f"original: {path}; quarantine: {quarantine}; metadata: {metadata}; "
+        "inspect both paths offline; never overwrite the original or delete unknown contents"
     )
+    fd = source_fd = None
+    moved = False
+    journal = False
+    deleting = False
     try:
-        if quarantine.exists() or quarantine.is_symlink():
-            return False, f"quarantine path already exists: {quarantine}"
-        os.rename(path, quarantine)
-    except OSError as exc:
-        return False, f"could not move target to quarantine: {exc}"
-    deletion_started = False
-    try:
-        info = quarantine.lstat()
-        if info.st_dev != before.st_dev or info.st_ino != before.st_ino:
+        fd = _open_directory_nofollow(path.parent)
+        source_fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+        before = os.fstat(source_fd)
+        _, prefix = _action_shape(action)
+        token = f"{prefix}:{path}:{before.st_dev}:{before.st_ino}"
+        if action.get("instance_token") != token:
+            raise MaintenanceError("resource instance changed since planning")
+        for key, field in (
+            ("mtime_ns", "mtime_ns"),
+            ("ctime_ns", "ctime_ns"),
+            ("size_bytes", "size"),
+        ):
+            expected = action.get(f"source_{key}")
+            if expected is not None and getattr(before, f"st_{field}") != expected:
+                raise MaintenanceError("resource changed since planning")
+        root_fd = _open_directory_nofollow(Path(action["root"]).absolute())
+        try:
+            if _mount_id(source_fd) != _mount_id(fd) or _mount_id(fd) != _mount_id(
+                root_fd
+            ):
+                raise MaintenanceError(
+                    "target is a mount or crosses a filesystem boundary"
+                )
+        finally:
+            os.close(root_fd)
+        if not (stat.S_ISREG(before.st_mode) and before.st_nlink == 1):
+            # No recursive deletion, including same-device bind mounts.
+            raise MaintenanceError(
+                "offline quarantine only handles single-link regular files"
+            )
+        log_fd = os.open(
+            metadata.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        journal = True
+        with os.fdopen(log_fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "original": str(path),
+                    "quarantine": str(quarantine),
+                    "device": before.st_dev,
+                    "inode": before.st_ino,
+                    "created_at": iso(),
+                    "recovery": recovery,
+                },
+                handle,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.fsync(fd)
+        _rename_noreplace(fd, path.name, quarantine.name)
+        moved = True
+        os.fsync(fd)
+        info = os.stat(quarantine.name, dir_fd=fd, follow_symlinks=False)
+        if not os.path.samestat(info, before):
             raise MaintenanceError("target identity changed during quarantine")
         scan = path_activity([path, quarantine], exclude_pids={os.getpid()})
-        reasons = []
-        if not scan.get("known", False):
-            reasons.append(
+        if not scan.get("known"):
+            raise MaintenanceError(
                 "process activity could not be verified before removal: "
                 + (scan.get("error") or "process table unavailable")
             )
-        else:
-            keys = {str(path.absolute()), str(quarantine.absolute())}
-            matches = [
-                item for item in scan.get("active", []) if item.get("target") in keys
-            ]
-            if matches:
-                pids = sorted({item["pid"] for item in matches})
-                reasons.append(
-                    "target became active before removal: process(es) "
-                    + ", ".join(str(pid) for pid in pids[:5])
-                )
-        if reasons:
-            raise MaintenanceError("; ".join(reasons))
-        deletion_started = True
-        if stat.S_ISDIR(info.st_mode):
-            shutil.rmtree(quarantine)
-        else:
-            quarantine.unlink()
+        if scan.get("active"):
+            raise MaintenanceError("target became active before removal")
+        current = os.stat(quarantine.name, dir_fd=fd, follow_symlinks=False)
+        if (
+            not os.path.samestat(current, info)
+            or current.st_ctime_ns != info.st_ctime_ns
+            or current.st_mtime_ns != before.st_mtime_ns
+            or current.st_size != before.st_size
+        ):
+            raise MaintenanceError("quarantined file changed before removal")
+        deleting = True
+        os.unlink(quarantine.name, dir_fd=fd)
+        os.fsync(fd)
+        os.unlink(metadata.name, dir_fd=fd)
+        os.fsync(fd)
         return True, ""
     except (MaintenanceError, OSError) as exc:
-        message = str(exc)
-        if not deletion_started:
+        if moved and not deleting:
             try:
-                if quarantine.exists() or quarantine.is_symlink():
-                    os.rename(quarantine, path)
-            except OSError as restore_exc:
-                message += f"; restore failed ({restore_exc}); retained at {quarantine}"
-        else:
-            if quarantine.exists() or quarantine.is_symlink():
-                message += f"; remaining data retained at {quarantine}"
-        return False, message
+                current = os.stat(quarantine.name, dir_fd=fd, follow_symlinks=False)
+                if not os.path.samestat(current, before):
+                    raise MaintenanceError(
+                        "quarantine identity does not match the original"
+                    )
+                _rename_noreplace(fd, quarantine.name, path.name)
+                os.fsync(fd)
+                return False, f"{exc}; restored original without overwrite; {recovery}"
+            except (MaintenanceError, OSError) as restore_exc:
+                return (
+                    False,
+                    f"{exc}; restore failed ({restore_exc}); retained at {quarantine}; {recovery}",
+                )
+        return False, f"{exc}; {recovery}" if journal else str(exc)
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        if fd is not None:
+            os.close(fd)
+
+
+def quarantine_inventory(roots) -> dict:
+    """Report old and interrupted quarantine entries; never open or remove them."""
+    entries, errors = [], []
+    seen = set()
+    for root in sorted({Path(root).absolute() for root in roots if root}):
+        if root.is_symlink() or not root.is_dir():
+            continue
+
+        def walk_error(exc):
+            errors.append(str(exc))
+
+        for dirpath, dirs, files in os.walk(
+            root, followlinks=False, onerror=walk_error
+        ):
+            for name in dirs + files:
+                if name.startswith(QUARANTINE_PREFIX):
+                    path = str(Path(dirpath) / name)
+                    if path not in seen:
+                        entries.append(path)
+                        seen.add(path)
+            # Do not walk orphan contents. Bound routine discovery; the
+            # operator can search the listed roots offline for deeper entries.
+            dirs[:] = [d for d in dirs if not d.startswith(QUARANTINE_PREFIX)]
+            if len(Path(dirpath).relative_to(root).parts) >= 1:
+                dirs.clear()
+    return {
+        "entries": sorted(entries),
+        "errors": errors,
+        "recovery": "Inspect original and quarantine paths offline. Never overwrite a replacement or delete unknown contents.",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1091,7 +1227,10 @@ def plan_cache_actions(
         if not (over or stale or critical):
             continue
         if entry.get("cleanup_strategy") == "native":
-            command = list(NATIVE_CACHE_COMMANDS[key])
+            try:
+                command = native_cache_command(key, Path(entry["path"]), cfg)
+            except MaintenanceError:
+                continue
             actions.append(
                 {
                     "kind": "cache",
@@ -1135,6 +1274,29 @@ def plan_cache_actions(
     return actions
 
 
+def native_cache_command(key: str, path: Path, cfg: dict) -> list[str]:
+    if key != "uv" or not path.is_absolute():
+        raise MaintenanceError("native cache target is not verified")
+    _assert_safe_target(path, path.parent, cfg)
+    for protected in caches.protected_paths(cfg):
+        if is_within(path, protected) or is_within(protected, path):
+            raise MaintenanceError(f"native cache overlaps protected path: {protected}")
+    for rule in cfg.get("exclusions", {}).get("paths", []):
+        # A wildcard that could match anywhere below the cache is unsafe for
+        # a native command that cannot exclude individual entries.
+        literal = re.split(r"[?*\[]", rule, maxsplit=1)[0]
+        candidate = Path(literal)
+        if literal != rule and not literal.endswith("/"):
+            candidate = candidate.parent
+        if (
+            not candidate.is_absolute()
+            or is_within(path, candidate)
+            or is_within(candidate, path)
+        ):
+            raise MaintenanceError(f"native cache overlaps excluded path rule {rule!r}")
+    return [*NATIVE_CACHE_COMMANDS[key], "--cache-dir", str(path)]
+
+
 def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, dict]:
     if action.get("action") == "command":
         path = Path(action.get("cache_path") or action.get("path") or "")
@@ -1159,7 +1321,10 @@ def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, di
         except (MaintenanceError, OSError) as exc:
             return False, str(exc), {"path": str(path)}
         key = action.get("key") or action.get("id")
-        expected = NATIVE_CACHE_COMMANDS.get(key)
+        try:
+            expected = native_cache_command(key, path, cfg)
+        except MaintenanceError as exc:
+            return False, str(exc), {"path": str(path)}
         command = action.get("command")
         if not expected or not isinstance(command, list) or list(command) != expected:
             return False, "native cache command is not verified", {"path": str(path)}

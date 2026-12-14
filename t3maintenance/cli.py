@@ -119,6 +119,13 @@ def main(argv=None) -> int:
         if args.command == "version":
             print(__version__)
             return 0
+        if args.command == "attribution":
+            try:
+                prefix = config.load_config()["ownership"]["label_prefix"]
+            except (MaintenanceError, OSError):
+                prefix = provenance.DEFAULT_PREFIX
+            _print(provenance.provenance_summary(prefix))
+            return 0
         cfg = config.load_config()
         if args.command == "status":
             with reporting.maintenance_lock():
@@ -132,9 +139,6 @@ def main(argv=None) -> int:
             return 0 if inventory.get("ok", False) else 1
         if args.command == "monitor":
             return engine.monitor(cfg)
-        if args.command == "attribution":
-            _print(provenance.provenance_summary(cfg["ownership"]["label_prefix"]))
-            return 0
         if args.command == "resources":
             with reporting.maintenance_lock():
                 _print(engine.resources_report(cfg))

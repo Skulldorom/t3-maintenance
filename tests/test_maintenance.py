@@ -194,8 +194,10 @@ class FakeRunner:
             "Image": image,
             "Mounts": mounts or [],
         }
-        if restart_policy:
-            record["HostConfig"] = {"RestartPolicy": {"Name": restart_policy}}
+        record["HostConfig"] = {
+            "AutoRemove": False,
+            "RestartPolicy": {"Name": restart_policy or "no"},
+        }
         self.containers.append(record)
 
     def add_network(self, identity, name, *, age_hours=13, labels=None, attached=None):
@@ -329,7 +331,7 @@ class FakeRunner:
             self.networks = [item for item in self.networks if item["Id"] != identity]
             return proc(args, 0 if len(self.networks) < before else 1)
         if args[:3] == ["docker", "image", "rm"]:
-            identity = args[3]
+            identity = args[-1]
             before = len(self.images)
             self.images = [item for item in self.images if item["Id"] != identity]
             return proc(args, 0 if len(self.images) < before else 1)
@@ -523,6 +525,7 @@ class BaseCase(unittest.TestCase):
         self.addCleanup(self.apt_patch.stop)
         self.runner = FakeRunner(self.tmp)
         self.runner.socket.touch()
+        self.runner.uv_cache.mkdir()
 
     def tearDown(self):
         self.env.stop()
@@ -1945,7 +1948,10 @@ class CleanupTests(BaseCase):
         self.assertEqual(
             [action["stage"] for action in report["actions"]], ["uv-cache"]
         )
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
@@ -2120,7 +2126,10 @@ class CleanupTests(BaseCase):
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertTrue(
             any(
                 action["stage"] == "owned-containers" and action["status"] == "skipped"
@@ -2161,7 +2170,10 @@ class CleanupTests(BaseCase):
             self.assertNotEqual(call[:3], ["docker", "network", "rm"])
             self.assertNotEqual(call[:3], ["docker", "image", "rm"])
             self.assertNotEqual(call[:3], ["docker", "buildx", "prune"])
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertTrue(report["failed"])
         self.assertTrue(
             any(
@@ -3836,7 +3848,8 @@ class SettlementTests(BaseCase):
         self.assertIn(["docker", "rm", "c" * 64], self.runner.calls)
         self.assertIn(["docker", "network", "rm", "d" * 64], self.runner.calls)
         self.assertIn(
-            ["docker", "image", "rm", "sha256:" + "b" * 64], self.runner.calls
+            ["docker", "image", "rm", "--no-prune", "sha256:" + "b" * 64],
+            self.runner.calls,
         )
         self.assertEqual(
             {action["resource"] for action in report["executed"]},
@@ -4251,7 +4264,9 @@ class SettlementTests(BaseCase):
             ctx=ctx,
             disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
         )
-        self.assertIn(["docker", "image", "rm", identity], self.runner.calls)
+        self.assertIn(
+            ["docker", "image", "rm", "--no-prune", identity], self.runner.calls
+        )
 
     def test_stale_release_for_recreated_image_is_not_authorized(self):
         cfg = self.write_config(lifecycle_dry_run=False)
@@ -4756,6 +4771,7 @@ class DedicatedHostTests(BaseCase):
     def dcfg(self, stages=(), **overrides):
         cfg = copy.deepcopy(config.DEFAULT_CONFIG)
         cfg["host_mode"] = "dedicated"
+        cfg["dedicated"]["allow_unsynchronized_volume_removal"] = True
         cfg["docker"]["allowed_endpoints"] = [f"unix://{self.runner.socket}"]
         cfg["lifecycle_dry_run"] = False
         cfg["capabilities"]["buildkit"] = False
@@ -4842,7 +4858,7 @@ class DedicatedHostTests(BaseCase):
             **kwargs,
         )
 
-    def test_unlabelled_worktree_container_is_cleaned_only_after_completion(self):
+    def test_unlabelled_worktree_container_is_attributed_but_protected(self):
         cfg = self.dcfg(["abandoned-containers"])
         worktree = self.project / "worktrees" / "task-done"
         source = worktree / "src"
@@ -4856,15 +4872,14 @@ class DedicatedHostTests(BaseCase):
             mounts=[{"Type": "bind", "Source": str(source), "Destination": "/work"}],
         )
         report = self.cleanup_with(cfg, snapshot=snapshot)
-        removals = [call for call in self.runner.calls if call[:2] == ["docker", "rm"]]
-        self.assertEqual(len(removals), 1, report)
-        self.assertEqual(removals[0][2], "c" * 64)
-        self.assertTrue(
-            any(
-                action.get("kind") == "container" and action.get("status") == "executed"
-                for action in report["executed"]
-            )
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
+        action = next(
+            row for row in report["skipped"] if row.get("resource") == "c" * 64
+        )
+        self.assertEqual(action["task_id"], "task-done")
+        self.assertIn("not proven disposable", " ".join(action["reasons"]))
 
     def test_active_or_recently_completed_task_protects_container(self):
         cfg = self.dcfg(["abandoned-containers"])
@@ -4908,6 +4923,7 @@ class DedicatedHostTests(BaseCase):
 
     def test_running_container_requires_old_start_and_uses_graceful_stop(self):
         cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
         snapshot = self.make_snapshot(self.completed_thread("task-old"))
         self.runner.add_container(
             "d" * 64,
@@ -4957,6 +4973,7 @@ class DedicatedHostTests(BaseCase):
 
     def test_graceful_stop_failure_blocks_container_removal(self):
         cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
         snapshot = self.make_snapshot(self.completed_thread("task-old"))
         self.runner.command_failures.add("docker stop")
         self.runner.add_container(
@@ -5008,10 +5025,10 @@ class DedicatedHostTests(BaseCase):
         self.assertTrue(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls), report
         )
-        self.assertTrue(
+        self.assertFalse(
             any(call[:3] == ["docker", "network", "rm"] for call in self.runner.calls)
         )
-        self.assertTrue(
+        self.assertFalse(
             any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
         )
 
@@ -5309,9 +5326,7 @@ class DedicatedHostTests(BaseCase):
                 for action in report["planned"]
             )
         )
-        self.assertTrue(
-            any(action.get("stage") == "package-caches" for action in report["planned"])
-        )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
 
     def test_inventory_persistence_restart_history_and_fail_closed(self):
         path = self.state / "inventory.json"
@@ -5360,7 +5375,7 @@ class DedicatedHostTests(BaseCase):
         reloaded.observe([], complete_categories={"docker-volumes"})
         self.assertFalse(reloaded.resources["volume:vol"]["present"])
         self.assertIsNotNone(reloaded.resources["volume:vol"]["last_missing_at"])
-        # Same-instance observation preserves tracking and outcomes.
+        # Reappearance after observed absence resets tracking even with the same token.
         reloaded.observe(
             [
                 {
@@ -5377,8 +5392,8 @@ class DedicatedHostTests(BaseCase):
         )
         record = reloaded.resources["volume:vol"]
         self.assertTrue(record["present"])
-        self.assertEqual(record["first_seen_at"], first_seen)
-        self.assertEqual(record["previous_outcomes"][0]["result"], "protected")
+        self.assertNotEqual(record["first_seen_at"], first_seen)
+        self.assertEqual(record["previous_outcomes"], [])
         # A recreated instance resets metadata and never inherits history.
         reloaded.observe(
             [
@@ -5504,42 +5519,10 @@ class DedicatedHostTests(BaseCase):
         self.runner.du[str(old)] = 4096
         self.runner.du[str(new)] = 1024
         report = self.cleanup_with(cfg)
-        self.assertFalse(old.exists())
+        self.assertTrue(old.exists())
         self.assertTrue(new.exists())
-        self.assertTrue(
-            any(
-                action.get("stage") == "package-caches"
-                and action.get("status") == "executed"
-                and action.get("path") == str(old)
-                for action in report["executed"]
-            ),
-            report["executed"],
-        )
-        # Critical pressure shortens only the age threshold for recreatable
-        # cache entries, while recent entries stay protected.
-        medium = cache / "medium"
-        recent = cache / "recent"
-        medium.mkdir(parents=True)
-        recent.mkdir(parents=True)
-        medium_time = (utcnow() - timedelta(hours=48)).timestamp()
-        os.utime(medium, (medium_time, medium_time))
-        os.utime(cache, None)
-        self.runner.du[str(medium)] = 2048
-        self.runner.du[str(recent)] = 1024
-        data = host.cache_inventory(cfg, self.runner)
-        self.assertTrue(data["ok"], data)
-        self.assertEqual(host.plan_cache_actions(data, cfg, self.runner), [])
-        critical_actions = host.plan_cache_actions(
-            data, cfg, self.runner, critical=True
-        )
-        self.assertTrue(
-            any(action.get("path") == str(medium) for action in critical_actions),
-            critical_actions,
-        )
-        self.assertFalse(
-            any(action.get("path") == str(recent) for action in critical_actions),
-            critical_actions,
-        )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
+        self.assertFalse(report["executed"])
 
     def test_excluded_cache_is_protected_without_blocking_unrelated_cache(self):
         npm_cache = self.home / ".npm" / "_cacache"
@@ -5585,7 +5568,7 @@ class DedicatedHostTests(BaseCase):
             )
         )
 
-    def test_log_cleanup_compresses_rotated_deletes_expired_and_protects_active(self):
+    def test_log_cleanup_is_report_only_even_for_old_rotated_logs(self):
         cfg = self.dcfg(["logs"])
         logs = self.tmp / "t3" / "userdata" / "logs"
         logs.mkdir(parents=True, exist_ok=True)
@@ -5606,27 +5589,11 @@ class DedicatedHostTests(BaseCase):
         os.utime(expired, (old_expired, old_expired))
         os.utime(recent, None)
         report = self.cleanup_with(cfg)
-        self.assertTrue(active.exists())
-        self.assertFalse(rotated.exists())
-        compressed = logs / "server.log.1.gz"
-        self.assertTrue(compressed.exists())
-        self.assertFalse(expired.exists())
-        self.assertTrue(recent.exists())
-        executed = [
-            action for action in report["executed"] if action.get("stage") == "logs"
-        ]
-        self.assertEqual(
-            sorted(action.get("action") for action in executed),
-            ["compress", "delete"],
-            executed,
-        )
-        self.assertTrue(
-            any(
-                "active log" in reason
-                for reasons in report.get("blockers", {}).values()
-                for reason in reasons
-            )
-        )
+        for path in (active, rotated, expired, recent):
+            self.assertTrue(path.exists())
+        self.assertFalse((logs / "server.log.1.gz").exists())
+        self.assertFalse(report["executed"])
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["logs"])
 
     def test_excluded_logs_do_not_create_budget_pressure_for_managed_logs(self):
         logs = self.tmp / "t3" / "userdata" / "logs"
@@ -5719,17 +5686,10 @@ class DedicatedHostTests(BaseCase):
         for child in versions.iterdir():
             os.utime(child, (old_time, old_time))
         report = self.cleanup_with(cfg)
-        self.assertFalse((versions / "1.0.0").exists())
-        self.assertTrue((versions / "1.1.0").exists())
-        self.assertTrue((versions / "2.0.0").exists())
         self.assertTrue(
-            any(
-                action.get("kind") == "runtime"
-                and action.get("id") == "1.0.0"
-                and action.get("status") == "executed"
-                for action in report["executed"]
-            )
+            all((versions / name).exists() for name in ("1.0.0", "1.1.0", "2.0.0"))
         )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["runtime-versions"])
         # Unknown current version fails closed and protects all versions.
         probe = self.tmp / "runtime-probe"
         for name in ("1.0.0", "2.0.0"):
@@ -5757,9 +5717,13 @@ class DedicatedHostTests(BaseCase):
             cfg, self.runner, runtime_root=versions, proc_root=empty_proc
         )
         self.assertTrue(normal["ok"])
-        self.assertEqual(host.plan_runtime_actions(normal, cfg), [])
+        self.assertEqual(
+            [a["id"] for a in host.plan_runtime_actions(normal, cfg)], ["1.0.0"]
+        )
         critical_actions = host.plan_runtime_actions(normal, cfg, critical=True)
-        self.assertEqual([action.get("id") for action in critical_actions], ["0.9.0"])
+        self.assertEqual(
+            {action.get("id") for action in critical_actions}, {"1.0.0", "0.9.0"}
+        )
 
     def test_playwright_browser_cleanup_respects_manifests_and_unresolved_links(self):
         cfg = self.dcfg(["browser-caches"])
@@ -5779,19 +5743,9 @@ class DedicatedHostTests(BaseCase):
         )
         with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root)}):
             report = self.cleanup_with(cfg)
-        self.assertFalse(old_browser.exists())
+        self.assertTrue(old_browser.exists())
         self.assertTrue(referenced.exists())
-        self.assertTrue(
-            any(
-                action.get("kind") == "browser" and action.get("status") == "protected"
-                for action in report["skipped"]
-            )
-            or any(
-                "referenced" in reason
-                for reasons in report.get("blockers", {}).values()
-                for reason in reasons
-            )
-        )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["browser-caches"])
         # A symlinked/unreadable .links entry fails closed for all browsers.
         unresolved_root = self.home / ".cache" / "ms-playwright-unresolved"
         browser = unresolved_root / "chromium-300"
@@ -5961,6 +5915,8 @@ class DedicatedHostTests(BaseCase):
         os.utime(old, (old_time, old_time))
         os.utime(cache, (old_time, old_time))
         self.runner.du[str(old)] = 4096
+        self.runner.uv_cache.mkdir(exist_ok=True)
+        os.utime(self.runner.uv_cache, (old_time, old_time))
         browser_cfg = self.dcfg(["browser-caches"])
         report = self.cleanup_with(cfg, snapshot=snapshot)
         stages = [

@@ -47,11 +47,8 @@ These rules are enforced in code, not documentation alone:
     persistent, pinned, restart-policy, protected-role, malformed-label,
     unclassified and excluded protections block volume removal even when a
     disposable container attached to it is removed.
-18. Dedicated host actions never delete active logs, protected/excluded paths,
-    symlinks or paths outside their verified managed root; target metadata,
-    same-UID `/proc` activity and references are re-checked immediately before
-    mutation. Compression failure or integrity-check failure never deletes the
-    source log.
+18. Non-native host filesystem cleanup is report-only. Native uv prune is
+    pinned to a reviewed cache path and cannot overlap protected/excluded paths.
 19. Wrapper-injected task-id/provenance labels are attribution evidence, never
     deletion authorization. Named volumes require an explicit disposable/test
     role or adoption; provenance alone cannot authorize named-volume removal.
@@ -104,10 +101,9 @@ Dedicated cleanup protects resources that are:
   current version cannot be verified;
 - active log files or excluded/protected logs/caches/runtime/browser paths.
 
-Only on a verified idle host (no live task activity) may explicitly disposable
-unassociated containers reconcile, and unassociated unused non-builtin
-networks/unreferenced old images reconcile under dedicated retention. Even then,
-malformed/protected labels, references or uncertainty protect the resource.
+An unassociated resource is eligible only with verified idle-host evidence
+and explicit disposal intent. A local image, network or writable layer is not
+marked disposable by age, provenance or idleness.
 
 ## Fail-closed matrix
 
@@ -153,67 +149,36 @@ malformed/protected labels, references or uncertainty protect the resource.
 | Incomplete pre/post disk measurement | No recovery number claimed; run blocked. |
 | Log/cache budget overage remains after safe actions | Reported blocker, not bypassed by deleting active/protected data. |
 | `/proc` activity unknown or active/open/downloading entry | Entry protected/skipped; fail closed on uncertainty (root scans all UIDs; unprivileged runs inspect same UID and document the limitation). |
-| Log compression/verification/lock failure | Partial target removed; source log preserved and reported. |
 | Cache/log entry token/mtime/size/activity changes before action | Action refused; no deletion. |
 | Task resume detected after Docker mutation | Remaining destructive Docker actions blocked, including dependent volume cleanup. |
 
 ## Race handling
 
-Inventory is a snapshot, so every destructive action performs ordered
-just-in-time revalidation.
+Maintenance holds its own lock; agents, T3, and direct Docker clients do not.
+The final checks narrow rather than eliminate the mutation window. Recheck
+current T3/registry/daemon/object evidence immediately before mutation, then
+block remaining Docker work when a resume is detected. Never restart a workload
+automatically to compensate. Stopped-container removal is not forced, and Docker
+protects currently referenced volumes, in-use images and attached networks.
+Docker has no compare-and-delete for volume names; a replacement racing the
+final check or a same-second recreation with identical metadata cannot be ruled
+out. Volume removal is off unless `dedicated.allow_unsynchronized_volume_removal`
+is enabled. Do not reuse disposable volume names during maintenance. Image content IDs are not unique installation identities;
+fresh tag timestamps protect retags when the daemon provides them.
 
-For dedicated Docker resources immediately before mutation:
+Running-container stop is independently gated by
+`dedicated.allow_unsynchronized_container_stop=false` by default. A resume may
+still race an opted-in stop, and Docker can kill a process after its timeout.
+AutoRemove containers are never stopped by maintenance: Docker would bypass
+the post-stop and volume checks.
+BuildKit targets only the built-in Docker driver with a fresh CLI config pinned
+to the verified local endpoint. BuildKit, not maintenance, decides which cache
+records are in use; it is host-wide cache eviction, not per-task proof or a
+promise that future rebuilds remain offline.
 
-1. disk/recovery target is re-measured (cleanup stops once target met);
-2. local daemon identity/locality is re-proven;
-3. fresh Docker inventory is taken;
-4. the T3 snapshot and ownership registry are re-read;
-5. the exact resource instance is re-classified with fresh T3 state and
-   previous inventory history; instance token must match the planned token;
-6. running containers are stopped gracefully with `--time` (never forced), then
-   re-inspected and re-assessed; a stop failure or still-running state blocks
-   removal;
-7. `_final_docker_authorization()` refreshes T3 state immediately before the
-   stop/removal call; `_post_docker_mutation_recheck()` blocks remaining
-   destructive Docker actions if a task resumes or an idle host becomes active;
-8. daemon identity/locality is re-proven again;
-9. only then is the exact identity removed without `--force`. Volume removal
-   re-reads T3, registry and Docker references immediately before acting.
-
-For dedicated host resources immediately before mutation:
-
-1. disk/recovery target is re-measured;
-2. action kind, target path/root and safe containment are rechecked;
-3. symlink ancestors/leaf and protected/excluded paths are rechecked;
-4. instance token, mtime, size and cache entry size are rechecked;
-5. `/proc` activity and fresh cache/log/runtime/browser references are
-   recomputed from T3, process and manifest evidence; unknown inspection fails
-   closed (root inspects all UIDs, unprivileged runs their own UID);
-6. cache deletion uses guarded quarantine rename where applicable and rechecks
-   activity/inode after rename, restoring on pre-delete failure;
-7. log compression uses a non-blocking lock, `O_NOFOLLOW`/`fstat`, CRC+size
-   round-trip verification and directory fsync before source unlink; a partial
-   target is removed and source preserved on any failure;
-8. only then is the exact entry removed/compressed.
-
-For shared owned Docker resources the v2 ordered recheck remains: exact resource
-re-inspection, fresh T3 state, registry/ownership, protection, daemon
-identity/locality, disk target, then exact-ID removal.
-
-One revalidation/resource-recheck failure blocks all remaining Docker and
-BuildKit actions for that sweep. Independent host stages can still report their
-own failures/skips. Between recheck and removal there is an unavoidable tiny
-window because maintenance has no atomic synchronization with T3 or agent
-processes; the Docker daemon refuses unsafe removals, failures are reported,
-never retried with force. A task resume in the final read-to-stop window can
-receive the graceful stop, but post-stop fresh validation prevents removal and
-blocks remaining Docker actions; volume cleanup re-reads T3/registry/Docker
-before deciding. Operators should treat this as a bounded guarantee, not
-mutual exclusion; keep dry-run/grace periods conservative.
-
-The ownership registry has the same protection: every read-modify-write
-(adoption, release, revocation) and command that reads it runs under the single
-maintenance lock. Inventory/report writes are atomic and private.
+No filesystem mutation other than native uv prune is enabled by maintenance.
+A quarantine recovery never overwrites a replacement file, directory or symlink;
+unsupported no-overwrite primitives fail closed. Unknown orphan data is retained.
 
 ## Disk measurement and pressure
 

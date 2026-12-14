@@ -88,6 +88,8 @@ DEFAULT_CONFIG = {
         "log_compress_after_hours": 24,
         "runtime_versions_keep": 2,
         "stop_timeout_seconds": 10,
+        "allow_unsynchronized_container_stop": False,
+        "allow_unsynchronized_volume_removal": False,
         "critical_escalate_safe_caches": True,
     },
     "capabilities": {
@@ -468,6 +470,14 @@ def validate_config(raw) -> tuple[dict, list[str]]:
     _require_bool(
         dedicated["critical_escalate_safe_caches"],
         "dedicated.critical_escalate_safe_caches",
+    )
+    _require_bool(
+        dedicated["allow_unsynchronized_container_stop"],
+        "dedicated.allow_unsynchronized_container_stop",
+    )
+    _require_bool(
+        dedicated["allow_unsynchronized_volume_removal"],
+        "dedicated.allow_unsynchronized_volume_removal",
     )
     cfg["dedicated"] = dedicated
 

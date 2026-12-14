@@ -58,6 +58,7 @@ class _DedicatedHelpers:
     def dcfg(self, stages=(), **overrides):
         cfg = copy.deepcopy(config.DEFAULT_CONFIG)
         cfg["host_mode"] = "dedicated"
+        cfg["dedicated"]["allow_unsynchronized_volume_removal"] = True
         cfg["docker"]["allowed_endpoints"] = [f"unix://{self.runner.socket}"]
         cfg["lifecycle_dry_run"] = False
         cfg["capabilities"]["buildkit"] = False
@@ -282,61 +283,81 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         )
         self.assertIn("active log file is never compressed or removed", problems)
 
-    def test_quarantine_restores_target_when_activity_is_unknown_or_active(self):
-        cache = self.home / ".npm" / "_cacache"
-        entry = cache / "entry"
-        entry.mkdir(parents=True)
-        (entry / "blob").write_text("cache", encoding="utf-8")
-        old = (utcnow() - timedelta(days=10)).timestamp()
-        os.utime(entry, (old, old))
-        os.utime(cache, (old, old))
-        cfg = self.dcfg(["package-caches"], dedicated={"cache_budgets_mib": {"npm": 0}})
-        self.runner.du[str(entry)] = 4096
-        action = host.plan_cache_actions(
-            host.cache_inventory(cfg, self.runner), cfg, self.runner
-        )[0]
-        with (
-            mock.patch.object(host, "action_activity_reasons", return_value=[]),
-            mock.patch.object(
-                host,
-                "path_activity",
-                return_value={
-                    "known": False,
-                    "error": "permission denied",
-                    "active": [],
-                    "skipped_other_uid": 0,
-                },
-            ),
-        ):
-            ok, error, _details = host.execute_cache_action(action, cfg, self.runner)
+    def test_quarantine_rejects_same_device_mount_boundary(self):
+        path = self.tmp / "server.log.1"
+        path.write_bytes(b"original")
+        st = path.stat()
+        action = {
+            "kind": "log",
+            "action": "delete",
+            "root": str(self.tmp),
+            "path": str(path),
+            "instance_token": f"file:{path}:{st.st_dev}:{st.st_ino}",
+        }
+        with mock.patch.object(host, "_mount_id", side_effect=["bind", "parent"]):
+            ok, reason = host._quarantine_remove(action, self.dcfg())
         self.assertFalse(ok)
-        self.assertIn("process activity could not be verified before removal", error)
-        self.assertTrue(entry.exists())
-        self.assertEqual([child.name for child in cache.iterdir()], ["entry"])
-        with (
-            mock.patch.object(host, "action_activity_reasons", return_value=[]),
-            mock.patch.object(
-                host,
-                "path_activity",
-                return_value={
-                    "known": True,
-                    "error": None,
-                    "active": [
-                        {
-                            "target": str(entry.absolute()),
-                            "pid": 4321,
-                            "via": "fd",
-                            "candidate": str(entry),
-                        }
-                    ],
-                    "skipped_other_uid": 0,
-                },
-            ),
-        ):
-            ok, error, _details = host.execute_cache_action(action, cfg, self.runner)
-        self.assertFalse(ok)
-        self.assertIn("target became active before removal", error)
-        self.assertTrue(entry.exists())
+        self.assertIn("filesystem boundary", reason)
+        self.assertEqual(path.read_bytes(), b"original")
+        self.assertFalse(host.quarantine_inventory([self.tmp])["entries"])
+
+    def test_quarantine_restore_preserves_replacements_and_interrupted_data(self):
+        for replacement in ("file", "directory", "symlink", "interrupt", None):
+            with self.subTest(replacement=replacement):
+                root = self.tmp / str(replacement)
+                root.mkdir()
+                path = root / "server.log.1"
+                path.write_bytes(b"original")
+                st = path.stat()
+                action = {
+                    "kind": "log",
+                    "action": "delete",
+                    "root": str(root),
+                    "path": str(path),
+                    "instance_token": f"file:{path}:{st.st_dev}:{st.st_ino}",
+                    "source_ctime_ns": st.st_ctime_ns,
+                }
+
+                def after_move(*args, **kwargs):
+                    if replacement == "file":
+                        path.write_bytes(b"replacement")
+                    elif replacement == "directory":
+                        path.mkdir()
+                    elif replacement == "symlink":
+                        path.symlink_to(root / "absent")
+                    elif replacement == "interrupt":
+                        raise KeyboardInterrupt
+                    return {"known": False, "error": "injected"}
+
+                with (
+                    mock.patch.object(host, "action_activity_reasons", return_value=[]),
+                    mock.patch.object(host, "path_activity", side_effect=after_move),
+                ):
+                    if replacement == "interrupt":
+                        with self.assertRaises(KeyboardInterrupt):
+                            host._quarantine_remove(action, self.dcfg())
+                    else:
+                        ok, error = host._quarantine_remove(action, self.dcfg())
+                        self.assertFalse(ok)
+                        self.assertIn(str(path), error)
+                entries = [
+                    Path(p) for p in host.quarantine_inventory([root])["entries"]
+                ]
+                metadata = next(p for p in entries if p.suffix == ".json")
+                self.assertEqual(
+                    json.loads(metadata.read_text())["original"], str(path)
+                )
+                if replacement is None:
+                    self.assertEqual(path.read_bytes(), b"original")
+                else:
+                    retained = next(p for p in entries if p != metadata)
+                    self.assertEqual(retained.read_bytes(), b"original")
+                    if replacement == "file":
+                        self.assertEqual(path.read_bytes(), b"replacement")
+                    elif replacement == "directory":
+                        self.assertTrue(path.is_dir())
+                    elif replacement == "symlink":
+                        self.assertTrue(path.is_symlink())
 
     def test_compress_log_verifies_data_and_preserves_source_on_any_failure(self):
         cfg = self.dcfg(["logs"])
@@ -579,29 +600,14 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
             report = self.cleanup_with(cfg, snapshot=self.make_snapshot())
         self.assertTrue(entry.exists())
         self.assertTrue(rotated.exists())
-        protected = [
-            action
-            for action in report["skipped"]
-            if action.get("status") == "protected"
-            and any("active process" in reason for reason in action.get("reasons", []))
-        ]
-        self.assertGreaterEqual(len(protected), 2, report["skipped"])
-        with mock.patch.object(
-            host,
-            "action_activity_reasons",
-            return_value=["process activity could not be verified: proc unreadable"],
-        ):
-            report = self.cleanup_with(cfg, snapshot=self.make_snapshot())
-        self.assertTrue(entry.exists())
-        self.assertTrue(rotated.exists())
-        self.assertTrue(
+        self.assertFalse(
             any(
-                "process activity could not be verified" in reason
-                for action in report["skipped"]
-                for reason in action.get("reasons", [])
-            ),
-            report["skipped"],
+                action.get("kind") in {"log", "runtime", "browser"}
+                for action in report["executed"]
+            )
         )
+        for stage in ("package-caches", "logs", "runtime-versions", "browser-caches"):
+            self.assertIn(host.HOST_REPORT_ONLY, report["blockers"][stage])
 
     def test_native_uv_command_is_only_whitelisted_and_ignores_activity_gate(self):
         cfg = self.dcfg(["package-caches"], dedicated={"cache_budgets_mib": {"uv": 0}})
@@ -614,7 +620,10 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         command_action = next(
             action for action in actions if action.get("action") == "command"
         )
-        self.assertEqual(command_action["command"], ["uv", "cache", "prune"])
+        self.assertEqual(
+            command_action["command"],
+            ["uv", "cache", "prune", "--cache-dir", str(uv_cache)],
+        )
         tampered = dict(command_action, command=["sh", "-c", "rm -rf /"])
         ctx = self.ctx(cfg, snapshot=self.make_snapshot())
         status, reasons = engine._revalidate_host_action(
@@ -636,7 +645,7 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
             )
         self.assertTrue(ok, error)
         self.assertEqual(details["strategy"], "native-locked-command")
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(command_action["command"], self.runner.calls)
 
 
 class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
@@ -668,7 +677,7 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
             anonymous=anonymous,
         )
 
-    def test_wrapper_attribution_covers_containers_networks_images_not_named_volumes(
+    def test_wrapper_attribution_never_proves_disposability(
         self,
     ):
         cfg = self.dcfg(
@@ -686,12 +695,12 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
         }
         container = self._container(labels=labels)
         assessment = lifecycle.assess_container(container, cfg, snapshot)
-        self.assertTrue(assessment["cleanup_eligible"], assessment)
-        self.assertTrue(assessment["verified_disposable"], assessment)
+        self.assertFalse(assessment["cleanup_eligible"], assessment)
+        self.assertFalse(assessment["verified_disposable"], assessment)
         self.assertEqual(assessment["task_id"], "task-wrap")
         self.assertEqual(assessment["association_source"], "label")
         self.assertIn(
-            "wrapper-attributed task-scoped resource",
+            "io.t3code.provenance=cli-wrapper",
             assessment["association_evidence"],
         )
         now = utcnow()
@@ -704,7 +713,7 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
             attached=[],
         )
         net_assessment = lifecycle.assess_network(network, cfg, snapshot)
-        self.assertTrue(net_assessment["cleanup_eligible"], net_assessment)
+        self.assertFalse(net_assessment["cleanup_eligible"], net_assessment)
         image = Image(
             id="sha256:" + "d" * 64,
             tags=["example:test"],
@@ -714,7 +723,7 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
             age_hours=25.0,
         )
         image_assessment = lifecycle.assess_image(image, cfg, snapshot)
-        self.assertTrue(image_assessment["cleanup_eligible"], image_assessment)
+        self.assertFalse(image_assessment["cleanup_eligible"], image_assessment)
         volume = self._volume("named-data", labels=dict(labels))
         vol_assessment = lifecycle.assess_volume(volume, cfg, snapshot)
         self.assertFalse(vol_assessment["disposable"], vol_assessment)
@@ -748,6 +757,11 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
         # Anonymous volume attached to a wrapper-disposable container can be
         # reclaimed after the container, but not before it is unreferenced.
         anon = self._volume("anon", anonymous=True, attached=[mount_container.id])
+        assessment = lifecycle.assess_container(
+            self._container(labels={**labels, "io.t3code.disposable": "true"}),
+            cfg,
+            snapshot,
+        )
         anon_assessment = lifecycle.assess_volume(
             anon,
             cfg,
@@ -764,6 +778,115 @@ class AttributionLifecycleTests(_DedicatedHelpers, BaseCase):
         shared_assessment = lifecycle.assess_container(container, shared, snapshot)
         self.assertFalse(shared_assessment["cleanup_eligible"])
         self.assertNotEqual(shared_assessment["disposable"], True)
+
+    def test_anonymous_history_requires_current_daemon_and_present_versioned_proof(
+        self,
+    ):
+        cfg = self.dcfg(["disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-wrap"))
+        volume = self._volume("anon", anonymous=True)
+        volume.instance_token = "volume:unique"
+        prior = {
+            "instance_token": volume.instance_token,
+            "task_id": "task-wrap",
+            "present": True,
+            "details": {
+                "verified_disposable": True,
+                "disposal_proof_version": 3,
+                "daemon_id": "daemon-a",
+            },
+        }
+        for daemon_id, version, present, expected in (
+            ("daemon-a", 3, True, True),
+            ("daemon-b", 3, True, False),
+            ("daemon-a", 2, True, False),
+            ("daemon-a", 3, False, False),
+            (None, 3, True, False),
+        ):
+            with self.subTest(daemon_id=daemon_id, version=version, present=present):
+                prior["present"] = present
+                prior["details"]["disposal_proof_version"] = version
+                assessment = lifecycle.assess_volume(
+                    volume, cfg, snapshot, inventory_record=prior, daemon_id=daemon_id
+                )
+                self.assertEqual(assessment["cleanup_eligible"], expected, assessment)
+
+    def test_container_protects_shared_volume_and_custom_local_backing(self):
+        cfg = self.dcfg(["abandoned-containers", "disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-wrap"))
+        labels = {"io.t3code.task-id": "task-wrap", "io.t3code.disposable": "true"}
+        container = self._container(
+            labels=labels, mounts=[{"Type": "volume", "Name": "data"}]
+        )
+        volume = self._volume("data", labels=labels, attached=[container.id])
+        self.assertTrue(
+            lifecycle.assess_container(
+                container, cfg, snapshot, volumes_by_name={"data": volume}
+            )["cleanup_eligible"]
+        )
+        volume.attached.append("c" * 64)
+        assessment = lifecycle.assess_container(
+            container, cfg, snapshot, volumes_by_name={"data": volume}
+        )
+        self.assertIn("referenced by another container", assessment["cleanup_reason"])
+        volume.attached = []
+        volume.driver_options = {"type": "none", "o": "bind", "device": "/persistent"}
+        self.assertIn(
+            "custom driver options",
+            lifecycle.assess_volume(volume, cfg, snapshot)["cleanup_reason"],
+        )
+        assessment = lifecycle.assess_container(
+            container, cfg, snapshot, volumes_by_name={"data": volume}
+        )
+        self.assertIn("custom driver options", assessment["cleanup_reason"])
+
+    def test_scoped_intent_cannot_override_image_keep_or_autoremove_or_reused_anonymous_data(
+        self,
+    ):
+        cfg = self.dcfg(
+            ["abandoned-containers", "disposable-volumes"],
+            dedicated={"allow_unsynchronized_container_stop": True},
+        )
+        snapshot = self.make_snapshot(self.completed_thread("task-wrap"))
+        labels = {
+            "io.t3code.task-id": "task-wrap",
+            "io.t3code.disposable-task": "task-wrap",
+        }
+        assessment = lifecycle.assess_container(
+            self._container(labels=labels), cfg, snapshot
+        )
+        self.assertTrue(assessment["cleanup_eligible"])
+        kept = self._container(labels={**labels, "io.t3code.disposable": "false"})
+        self.assertFalse(
+            lifecycle.assess_container(kept, cfg, snapshot)["cleanup_eligible"]
+        )
+        started = iso(utcnow() - timedelta(hours=3))
+        auto = self._container(
+            labels=labels, running=True, started_at=started, auto_remove=True
+        )
+        self.assertIn(
+            "AutoRemove",
+            lifecycle.assess_container(auto, cfg, snapshot)["cleanup_reason"],
+        )
+        reused = self._container(
+            labels=labels,
+            mounts=[{"Type": "volume", "Name": "anon"}],
+            named_volume_mounts={"anon"},
+        )
+        volume = self._volume("anon", anonymous=True, attached=[reused.id])
+        assessment = lifecycle.assess_container(
+            reused, cfg, snapshot, volumes_by_name={"anon": volume}
+        )
+        self.assertIn("volume is not proven disposable", assessment["cleanup_reason"])
+        self.assertFalse(
+            lifecycle.assess_volume(
+                volume,
+                cfg,
+                snapshot,
+                containers_by_id={reused.id: reused},
+                container_assessments={reused.id: assessment},
+            )["verified_disposable"]
+        )
 
     def test_wrapper_attribution_blocks_missing_task_unverified_state_and_conflicts(
         self,
@@ -1011,6 +1134,7 @@ class ConcurrencyRaceTests(_DedicatedHelpers, BaseCase):
 
     def test_resume_after_final_authorization_before_shutdown_prevents_stop(self):
         cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
         completed = self.make_snapshot(self.completed_thread("task-race"))
         active = self.make_snapshot(self.active_thread("task-race"))
         self.runner.add_container(
@@ -1043,6 +1167,7 @@ class ConcurrencyRaceTests(_DedicatedHelpers, BaseCase):
 
     def test_resume_between_graceful_shutdown_and_removal_preserves_container(self):
         cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
         completed = self.make_snapshot(self.completed_thread("task-race"))
         active = self.make_snapshot(self.active_thread("task-race"))
         identity = "a2" * 32
@@ -1321,338 +1446,83 @@ class ProvenanceTests(BaseCase):
     def t3_db_path(self):
         return self.tmp / "t3" / "userdata" / "statev2.sqlite"
 
-    def test_label_validation_and_docker_command_parsing(self):
-        self.assertEqual(
-            provenance.labels_for_task("io.t3code", "cli-wrapper", "task-1"),
-            {
-                "io.t3code.provenance": "cli-wrapper",
-                "io.t3code.task-id": "task-1",
-            },
+    def test_bound_local_creation_preserves_arguments_and_has_no_side_effects(self):
+        cfg = copy.deepcopy(config.DEFAULT_CONFIG)
+        cfg["host_mode"] = "dedicated"
+        endpoint = f"unix://{self.runner.socket}"
+        cfg["docker"]["allowed_endpoints"] = [endpoint]
+        env = {"T3CODE_THREAD_ID": "task-1", "DOCKER_HOST": endpoint}
+        argv = [
+            "run",
+            "-it",
+            "-v",
+            "pg:/data",
+            "--entrypoint",
+            "sh",
+            "img",
+            "-c",
+            "exit 7",
+        ]
+        info = json.dumps(
+            {"ID": "test-daemon", "Name": "test", "DockerRootDir": "/docker"}
         )
-        with self.assertRaises(MaintenanceError):
-            provenance.labels_for_task("io.t3code", "invalid", "task-1")
-        env = {"T3CODE_THREAD_ID": "task-1", "PATH": "/usr/bin:/bin"}
-        plan = provenance.build_wrapped_command(
-            [
-                "--context",
-                "remote",
-                "run",
-                "--name",
-                "pg",
-                "postgres:16",
-            ],
-            env=env,
-            real_docker="/usr/bin/docker",
-        )
-        self.assertEqual(
-            plan["command"][:5],
-            ["/usr/bin/docker", "--context", "remote", "run", "--label"],
-        )
-        self.assertIn("io.t3code.task-id=task-1", plan["command"])
-        self.assertIn("io.t3code.provenance=cli-wrapper", plan["command"])
-        self.assertEqual(
-            plan["attribution"],
-            {
-                "io.t3code.provenance": "cli-wrapper",
-                "io.t3code.task-id": "task-1",
-            },
-        )
-        # container run, network/volume create, build/image build/buildx.
-        for argv in (
-            ["container", "run", "img"],
-            ["container", "create", "img"],
-            ["network", "create", "net"],
-            ["volume", "create", "vol"],
-            ["build", "."],
-            ["image", "build", "."],
-            ["buildx", "build", "."],
+        with (
+            mock.patch.object(config, "load_config", return_value=cfg),
+            mock.patch.object(
+                provenance.subprocess, "run", return_value=proc([], 0, info)
+            ) as runner,
         ):
-            wrapped = provenance.build_wrapped_command(
+            plan = provenance.build_wrapped_command(
                 argv, env=env, real_docker="/usr/bin/docker"
             )
-            self.assertIsNotNone(wrapped["attribution"], argv)
-            self.assertIn("io.t3code.provenance=cli-wrapper", wrapped["command"])
-        # Commands that do not create resources are passed through unchanged.
-        passthrough = provenance.build_wrapped_command(
-            ["ps", "-a"], env=env, real_docker="/usr/bin/docker"
-        )
-        self.assertEqual(passthrough["command"], ["/usr/bin/docker", "ps", "-a"])
-        self.assertIsNone(passthrough["attribution"])
-        # Reservation of explicit labels and conflict refusal.
-        explicit = provenance.build_wrapped_command(
-            [
-                "run",
-                "--label",
-                "io.t3code.task-id=task-1",
-                "--label",
-                "io.t3code.provenance=cli-wrapper",
-                "img",
-            ],
-            env=env,
-            real_docker="/usr/bin/docker",
-        )
-        self.assertEqual(explicit["command"].count("io.t3code.task-id=task-1"), 1)
-        with self.assertRaises(MaintenanceError):
-            provenance.build_wrapped_command(
-                ["run", "--label", "io.t3code.task-id=other", "img"],
-                env=env,
-                real_docker="/usr/bin/docker",
-            )
-        with self.assertRaises(MaintenanceError):
-            provenance.build_wrapped_command(
-                ["run", "--label", "io.t3code.provenance=bogus", "img"],
-                env=env,
-                real_docker="/usr/bin/docker",
-            )
-        with self.assertRaises(MaintenanceError):
-            provenance.build_wrapped_command(
-                ["run", "--label", "io.t3code.provenance=compose-wrapper", "img"],
-                env=env,
-                real_docker="/usr/bin/docker",
-            )
-
-    def test_unresolved_task_passes_original_command_without_attribution(self):
-        env = {"PATH": "/usr/bin:/bin"}
-        raw = provenance.build_wrapped_command(
-            ["run", "--name", "pg", "postgres:16"],
-            env=env,
-            real_docker="/usr/bin/docker",
-        )
-        self.assertEqual(
-            raw["command"], ["/usr/bin/docker", "run", "--name", "pg", "postgres:16"]
-        )
-        self.assertIsNone(raw["attribution"])
-        self.assertIsNone(raw["task_id"])
-        compose = provenance.build_wrapped_command(
-            ["compose", "up", "-d"], env=env, real_docker="/usr/bin/docker"
-        )
-        self.assertEqual(compose["command"], ["/usr/bin/docker", "compose", "up", "-d"])
-        self.assertEqual(compose["argv"], ["compose", "up", "-d"])
-        self.assertIsNone(compose["attribution"])
-        self.assertEqual(compose["cleanup_paths"], [])
-
-    def test_raw_docker_precreates_missing_named_volumes_without_relabeling(self):
-        env = {"T3CODE_THREAD_ID": "task-1"}
-        calls = []
-
-        def fake_run(command, **kwargs):
-            calls.append(command)
-            if "inspect" in command:
-                return proc(command, 1, "", "No such volume")
-            return proc(command, 0, command[-1])
-
-        with mock.patch.object(provenance.subprocess, "run", side_effect=fake_run):
-            plan = provenance.build_wrapped_command(
-                [
-                    "--context",
-                    "ctx",
-                    "run",
-                    "--label",
-                    "io.t3code.disposable=true",
-                    "--label",
-                    "io.t3code.role=test",
-                    "--volume",
-                    "pgdata:/var/lib/postgresql/data",
-                    "--mount",
-                    "type=volume,source=rediscache,target=/data",
-                    "postgres:16",
-                ],
-                env=env,
-                real_docker="/usr/bin/docker",
-            )
-        self.assertEqual(
-            calls[0],
-            ["/usr/bin/docker", "--context", "ctx", "volume", "inspect", "pgdata"],
-        )
-        self.assertEqual(
-            calls[1][:5], ["/usr/bin/docker", "--context", "ctx", "volume", "create"]
-        )
-        self.assertIn("--label", calls[1])
-        self.assertIn("io.t3code.provenance=cli-wrapper", calls[1])
-        self.assertIn("io.t3code.task-id=task-1", calls[1])
-        self.assertIn("io.t3code.disposable=true", calls[1])
-        self.assertIn("io.t3code.role=test", calls[1])
-        self.assertEqual(calls[1][-1], "pgdata")
-        self.assertEqual(calls[2][-2:], ["inspect", "rediscache"])
-        created = [record["volume"] for record in plan["records"]]
-        self.assertEqual(created, ["pgdata", "rediscache"])
-        self.assertTrue(all(record["created"] for record in plan["records"]))
-        # Existing volumes are never relabeled or modified.
-        calls.clear()
-
-        def existing_run(command, **kwargs):
-            calls.append(command)
-            return proc(command, 0, "[]")
-
-        with mock.patch.object(provenance.subprocess, "run", side_effect=existing_run):
-            plan = provenance.build_wrapped_command(
-                ["run", "--volume", "existing:/data", "postgres:16"],
-                env=env,
-                real_docker="/usr/bin/docker",
-            )
-        self.assertEqual(len(calls), 1)
-        self.assertIn("inspect", calls[0])
-        self.assertTrue(plan["attribution"])
-
-    def test_compose_override_labels_services_and_managed_resources_only(self):
-        config_data = {
-            "services": {
-                "db": {
-                    "image": "postgres:16",
-                    "labels": {"existing": "kept"},
-                },
-                "redis": {"image": "redis:7"},
-            },
-            "volumes": {
-                "pgdata": {},
-                "external_data": {"external": True},
-            },
-            "networks": {"default": {}, "external_net": {"external": True}},
-        }
-        labels = {
-            "io.t3code.provenance": "compose-wrapper",
-            "io.t3code.task-id": "task-1",
-        }
-        text = provenance._compose_override_text(
-            config_data, labels, prefix="io.t3code"
-        )
-        self.assertIn('"db":', text)
-        self.assertIn('"redis":', text)
-        self.assertIn('"pgdata":', text)
-        self.assertIn('"default":', text)
-        self.assertNotIn('"external_data":', text)
-        self.assertNotIn('"external_net":', text)
-        self.assertIn('"io.t3code.task-id": "task-1"', text)
-        with self.assertRaises(MaintenanceError):
-            provenance._compose_override_text(
-                {
-                    "services": {
-                        "db": {"labels": {"io.t3code.task-id": "different-task"}}
-                    }
-                },
-                labels,
-                prefix="io.t3code",
-            )
-        with self.assertRaises(MaintenanceError):
-            provenance._compose_override_text(
-                {
-                    "services": {
-                        "db": {"labels": {"io.t3code.provenance": "cli-wrapper"}}
-                    }
-                },
-                labels,
-                prefix="io.t3code",
-            )
-        with self.assertRaises(MaintenanceError):
-            provenance._compose_override_text({"services": {}}, labels)
-
-    def test_compose_build_preserves_global_args_and_auto_discovered_files(self):
-        project = self.tmp / "compose-project"
-        project.mkdir()
-        (project / "compose.yaml").write_text(
-            "services:\n  db:\n    image: postgres:16\n", encoding="utf-8"
-        )
-        (project / "compose.override.yaml").write_text(
-            "services:\n  db:\n    environment:\n      A: B\n",
-            encoding="utf-8",
-        )
-        previous = os.getcwd()
-        os.chdir(project)
-        try:
-
-            def fake_run(command, **kwargs):
-                self.assertIn("config", command)
-                return proc(
-                    command,
-                    0,
-                    json.dumps(
-                        {
-                            "services": {"db": {"image": "postgres:16"}},
-                            "volumes": {"pgdata": {}},
-                        }
-                    ),
-                )
-
-            with mock.patch.object(provenance.subprocess, "run", side_effect=fake_run):
-                plan = provenance.build_wrapped_command(
-                    [
-                        "compose",
-                        "--project-directory",
-                        str(project),
-                        "-p",
-                        "proj",
-                        "up",
-                        "-d",
-                    ],
-                    env={"T3CODE_THREAD_ID": "task-1"},
-                    real_docker="/usr/bin/docker",
-                )
-            self.assertEqual(len(plan["cleanup_paths"]), 1)
-            override = Path(plan["cleanup_paths"][0])
-            self.assertTrue(override.exists())
-            override_text = override.read_text(encoding="utf-8")
-            self.assertIn("io.t3code.task-id", override_text)
-            command = plan["command"]
-            self.assertIn(str(project / "compose.yaml"), command)
-            self.assertIn(str(project / "compose.override.yaml"), command)
-            self.assertIn(str(override), command)
-            self.assertLess(command.index("--project-directory"), command.index("-p"))
-            self.assertIn("-p", command)
-            self.assertIn("proj", command)
+            self.assertTrue(plan["attribution"])
+            self.assertNotIn("io.t3code.disposable=true", plan["command"])
+            self.assertEqual(plan["command"][-len(argv[1:]) :], argv[1:])
             self.assertEqual(
-                plan["attribution"]["io.t3code.provenance"], "compose-wrapper"
+                runner.call_args.args[0][:4],
+                ["/usr/bin/docker", "--host", endpoint, "info"],
             )
-            override.unlink()
-        finally:
-            os.chdir(previous)
-        # Explicit -f is not duplicated and COMPOSE_FILE is honored.
-        with mock.patch.object(
-            provenance.subprocess,
-            "run",
-            return_value=proc(
-                ["config"],
-                0,
-                json.dumps({"services": {"db": {"image": "postgres:16"}}}),
-            ),
-        ):
-            explicit = provenance.build_wrapped_command(
-                ["compose", "-f", "custom.yml", "up"],
-                env={"T3CODE_THREAD_ID": "task-1"},
+            self.assertEqual(runner.call_count, 1)
+            env["T3_MAINT_DISPOSABLE_TASK"] = "task-1"
+            plan = provenance.build_wrapped_command(
+                argv, env=env, real_docker="/usr/bin/docker"
+            )
+            self.assertIn("io.t3code.disposable-task=task-1", plan["command"])
+            plan = provenance.build_wrapped_command(
+                ["run", "--label=io.t3code.disposable=false", "img"],
+                env=env,
                 real_docker="/usr/bin/docker",
             )
-        self.assertEqual(explicit["command"].count("custom.yml"), 1)
-        self.assertTrue(Path(explicit["cleanup_paths"][0]).exists())
-        for path in explicit["cleanup_paths"]:
-            Path(path).unlink()
-        files = provenance._discover_compose_files(
-            {"COMPOSE_FILE": "a.yml" + os.pathsep + "b.yml"}, []
-        )
-        self.assertEqual(files, ["a.yml", "b.yml"])
+            self.assertNotIn("io.t3code.disposable=true", plan["command"])
 
-    def test_compose_inspection_failures_fail_closed_without_mutation(self):
-        for result in (
-            proc(["config"], 1, "", "bad compose file"),
-            proc(["config"], 0, "not-json"),
-            proc(["config"], 0, "[]"),
-        ):
-            with mock.patch.object(provenance.subprocess, "run", return_value=result):
-                with self.assertRaises(MaintenanceError):
-                    provenance.build_wrapped_command(
-                        ["compose", "up"],
-                        env={"T3CODE_THREAD_ID": "task-1"},
-                        real_docker="/usr/bin/docker",
-                    )
-        with mock.patch.object(
-            provenance.subprocess,
-            "run",
-            side_effect=OSError("exec failed"),
-        ):
-            with self.assertRaises(MaintenanceError):
-                provenance.build_wrapped_command(
-                    ["compose", "up"],
-                    env={"T3CODE_THREAD_ID": "task-1"},
-                    real_docker="/usr/bin/docker",
+    def test_ambiguous_remote_plugins_and_label_files_bypass_without_probe(self):
+        cases = [
+            (["--context", "remote", "run", "img"], {}),
+            (["run", "img"], {"DOCKER_HOST": "tcp://127.0.0.1:2375"}),
+            (
+                ["run", "img"],
+                {"DOCKER_CONTEXT": "default", "DOCKER_HOST": "unix:///run/docker.sock"},
+            ),
+            (["run", "img"], {"DOCKER_CONFIG": "/custom"}),
+            (["buildx", "build", "--builder", "external", "."], {}),
+            (["compose", "--profile", "ci", "-f", "-", "up"], {}),
+            (["run", "--label-file=x", "img"], {}),
+            (["run", "-itlkeep", "img"], {}),
+            (["run", "--label", "io.t3code.task-id=other", "img"], {}),
+        ]
+        for argv, extra in cases:
+            env = {"T3CODE_THREAD_ID": "task-1", **extra}
+            with (
+                self.subTest(argv=argv, extra=extra),
+                mock.patch.object(provenance.subprocess, "run") as runner,
+            ):
+                plan = provenance.build_wrapped_command(
+                    argv, env=env, real_docker="/usr/bin/docker"
                 )
+                self.assertEqual(plan["command"], ["/usr/bin/docker", *argv])
+                self.assertEqual(plan["env"], env)
+                self.assertIsNone(plan["attribution"])
+                runner.assert_not_called()
 
     def test_real_docker_locator_rejects_wrappers_and_honors_override(self):
         bin_dir = self.tmp / "docker-bin"
@@ -1685,47 +1555,18 @@ class ProvenanceTests(BaseCase):
             )
         self.assertNotEqual(found, str(wrapper))
 
-    def test_run_wrapped_forwards_environment_waits_and_cleans_temp_files(self):
-        temp_file = self.tmp / "override.yml"
-        temp_file.write_text("x", encoding="utf-8")
-        plan = {
-            "command": ["/usr/bin/docker", "version"],
-            "cleanup_paths": [str(temp_file)],
-        }
-        child = mock.Mock()
-        child.wait.return_value = 7
-        child.poll.return_value = None
-        env = {"T3CODE_THREAD_ID": "task-1"}
+    def test_exec_passthrough_after_identity_change(self):
+        session = mock.Mock(unsafe=True)
+        session.assert_daemon_identity.side_effect = MaintenanceError("changed")
+        args = ["/usr/bin/docker", "run", "img"]
+        env = {"DOCKER_HOST": "unix:///run/docker.sock"}
+        plan = {"session": session, "original": args, "original_env": env}
         with (
             mock.patch.object(provenance, "build_wrapped_command", return_value=plan),
-            mock.patch.object(
-                provenance.subprocess, "Popen", return_value=child
-            ) as popen,
+            mock.patch.object(provenance.os, "execvpe") as execute,
         ):
-            code = provenance.run_wrapped(
-                ["version"], env=env, real_docker="/usr/bin/docker"
-            )
-        self.assertEqual(code, 7)
-        self.assertEqual(popen.call_args[0][0], plan["command"])
-        self.assertEqual(popen.call_args[1]["env"], env)
-        self.assertFalse(temp_file.exists())
-        with mock.patch.object(
-            provenance,
-            "build_wrapped_command",
-            side_effect=MaintenanceError("bad labels"),
-        ):
-            self.assertEqual(provenance.run_wrapped(["run", "img"]), 2)
-        with (
-            mock.patch.object(
-                provenance,
-                "build_wrapped_command",
-                return_value={"command": ["/missing"], "cleanup_paths": []},
-            ),
-            mock.patch.object(
-                provenance.subprocess, "Popen", side_effect=OSError("no exe")
-            ),
-        ):
-            self.assertEqual(provenance.run_wrapped(["version"]), 127)
+            provenance.run_wrapped(args[1:])
+        execute.assert_called_once_with(args[0], args, env)
 
     def test_event_ledger_sanitizes_locked_validates_and_refuses_corruption(self):
         ledger = self.state / "events.json"

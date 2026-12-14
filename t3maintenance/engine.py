@@ -30,7 +30,6 @@ from .registry import Registry
 from .t3state import T3Snapshot, load_t3_snapshot
 from .util import (
     MaintenanceError,
-    failure,
     human_kib,
     iso,
     run,
@@ -145,7 +144,7 @@ CONCURRENCY_MODEL = {
     ),
     "bounded_guarantees": [
         "T3 state, ownership registry and Docker inventory are re-read before planning and immediately before every destructive action",
-        "running containers are gracefully stopped before removal and re-assessed after the stop",
+        "running containers are protected by default; explicitly enabled stops are followed by re-assessment",
         "task completion/idle-host proof is re-verified immediately before stop and removal",
         "dependent volume cleanup re-reads T3 state and Docker references after container removal",
         "a post-mutation T3 re-check blocks all remaining destructive Docker actions if a task resumed or the host became active during the sweep",
@@ -154,7 +153,8 @@ CONCURRENCY_MODEL = {
         "no atomic synchronization exists between the final T3/registry read and the Docker mutation subprocess; a resume in that narrow window cannot be prevented",
         "for a running container a resume in the final read-to-stop window can still receive a graceful stop signal; post-stop revalidation prevents its removal",
         "untracked Docker commands that bypass the wrappers and are not explicitly labelled/adopted cannot be attributed automatically",
-        "named volumes lacking an explicit disposable/test role or manual adoption remain protected even when wrapper-attributed",
+        "wrapper provenance never authorizes disposal; named volumes require explicit labels or adoption",
+        "non-native filesystem operations are report-only because activity scans do not exclude late writers",
     ],
 }
 DEDICATED_MANUAL_ONLY = (
@@ -174,8 +174,8 @@ DEDICATED_MANUAL_ONLY = (
         "command": None,
     },
     {
-        "resource": "Custom T3 browser installations",
-        "reason": "report-only; only unreferenced Playwright browser cache directories are removed",
+        "resource": "Browser installations, logs and T3 runtimes",
+        "reason": host.HOST_REPORT_ONLY,
         "command": None,
     },
 )
@@ -418,8 +418,15 @@ def _scan_host_state(
             ctx.snapshot,
             critical=critical,
             previous_records=previous_records or {},
+            daemon_id=ctx.session.daemon_id if ctx.session.verified else None,
         )
-        observations.extend(lifecycle.docker_observations(assessments, docker_inv))
+        observations.extend(
+            lifecycle.docker_observations(
+                assessments,
+                docker_inv,
+                daemon_id=ctx.session.daemon_id if ctx.session.verified else None,
+            )
+        )
     cache_data = host.cache_inventory(cfg, ctx.runner)
     log_data = host.log_inventory(cfg, ctx.runner)
     runtime_data = host.runtime_inventory(cfg, ctx.runner)
@@ -429,29 +436,30 @@ def _scan_host_state(
     browser_data = host.playwright_inventory(
         cfg, ctx.runner, worktree_paths=worktree_paths
     )
-    observations.extend(
-        host.host_observations(cache_data, log_data, runtime_data, browser_data)
-    )
-    log_actions = (
-        host.plan_log_actions(log_data, cfg, critical=critical)
-        if log_data.get("ok")
-        else []
-    )
-    log_action_map = {str(action.get("id")): action for action in log_actions}
-    for observation in observations:
-        if observation.get("kind") != "log":
+    host_rows = host.host_observations(cache_data, log_data, runtime_data, browser_data)
+    for row in host_rows:
+        if (
+            row.get("kind") == "cache"
+            and row.get("details", {}).get("cleanup_strategy") == "native"
+        ):
             continue
-        action = log_action_map.get(str(observation.get("id")))
-        if action:
-            observation["cleanup_eligible"] = True
-            observation["protection_status"] = "managed"
-            observation["protected_reasons"] = []
-            observation["cleanup_reason"] = (
-                action.get("reason") or "rotated log eligible"
-            )
-            observation["reclaimable_estimate_bytes"] = action.get(
-                "reclaimable_estimate_bytes", observation.get("size_bytes")
-            )
+        row["cleanup_eligible"] = False
+        row["protection_status"] = "protected"
+        row["protected_reasons"] = list(row.get("protected_reasons") or []) + [
+            host.HOST_REPORT_ONLY
+        ]
+        row["reclaimable_estimate_bytes"] = None
+    observations.extend(host_rows)
+    quarantine = host.quarantine_inventory(
+        [
+            *host.log_roots(),
+            *host._cache_path_roots(),
+            *[entry.get("path") for entry in cache_data.get("entries", [])],
+            host.config.t3_runtime_dir(),
+            browser_data.get("path"),
+            browser_data.get("root"),
+        ]
+    )
     tree = worktrees.worktree_inventory(ctx.snapshot, ctx.runner)
     scratch = worktrees.scratch_inventory(ctx.snapshot, ctx.runner)
     observations.extend(_worktree_observations(ctx.snapshot, tree, scratch))
@@ -485,6 +493,7 @@ def _scan_host_state(
         "assessments": assessments,
         "cache_data": cache_data,
         "log_data": log_data,
+        "quarantine": quarantine,
         "runtime_data": runtime_data,
         "browser_data": browser_data,
         "worktrees": tree,
@@ -806,6 +815,7 @@ def _decorate_inventory_report(
     report: dict, ctx: Context, cfg: dict, store, scan: dict
 ) -> None:
     report["inventory"] = _inventory_payload(store, scan)
+    report["quarantine"] = scan["quarantine"]
     report["lifecycle"] = _lifecycle_summary(store, scan)
     report["reclaimable_by_category"] = _reclaimable_by_category(store)
     report["active_task_protections"] = _active_task_protections(store, ctx.snapshot)
@@ -896,7 +906,7 @@ def _dedicated_docker_action(
     elif kind == "volume":
         command = f"docker volume rm {identity}"
     else:
-        command = f"docker image rm {identity}"
+        command = f"docker image rm --no-prune {identity}"
     reason = item.get("cleanup_reason") or ""
     if pending:
         reason = "will be verified for cleanup after referenced disposable containers are removed"
@@ -1085,8 +1095,15 @@ def _plan_dedicated_stage(
                 _add_blocker(
                     report, stage, f"{entry.get('resource')}: {entry.get('error')}"
                 )
+        native_only = {
+            "entries": [
+                entry
+                for entry in cache_data.get("entries", [])
+                if entry.get("cleanup_strategy") == "native"
+            ]
+        }
         actions = host.plan_cache_actions(
-            cache_data, cfg, ctx.runner, critical=critical_host
+            native_only, cfg, ctx.runner, critical=critical_host
         )
         for entry in cache_data.get("entries", []):
             if entry.get("activity_error"):
@@ -1095,6 +1112,8 @@ def _plan_dedicated_stage(
                     stage,
                     f"{entry.get('resource')}: {entry.get('activity_error')}",
                 )
+        actions = [action for action in actions if action.get("action") == "command"]
+        _add_blocker(report, stage, host.HOST_REPORT_ONLY)
         actions.sort(
             key=lambda action: (
                 -(action.get("reclaimable_estimate_bytes") or 0),
@@ -1105,94 +1124,28 @@ def _plan_dedicated_stage(
             _append_action(report, action)
         return
 
-    if stage == "logs":
-        log_data = scan.get("log_data") or {}
-        if not log_data.get("ok"):
-            reason = "log inventory is incomplete: " + (
-                log_data.get("error") or "log scan failed"
-            )
-            report["failures"].append(f"{stage}: {reason}")
-            _add_blocker(report, stage, reason)
-            _append_action(
-                report, {"stage": stage, "status": "skipped", "reasons": [reason]}
-            )
-            return
-        actions = host.plan_log_actions(log_data, cfg, critical=critical_host)
-        actions.sort(
-            key=lambda action: (
-                -(action.get("reclaimable_estimate_bytes") or 0),
-                str(action.get("id")),
-            )
+    if stage in DEDICATED_HOST_STAGES:
+        _add_blocker(report, stage, host.HOST_REPORT_ONLY)
+        if stage == "browser-caches" and scan["browser_data"].get(
+            "unresolved_references"
+        ):
+            _add_blocker(report, stage, "unresolved Playwright references")
+        if stage == "logs":
+            log_data = scan["log_data"]
+            for item in log_data.get("files", []):
+                for reason in item.get("protected_reasons", []):
+                    _add_blocker(report, stage, reason)
+            remaining, budget = host.log_budget_remaining(log_data, [], cfg)
+            if remaining > budget:
+                _add_blocker(
+                    report,
+                    stage,
+                    "managed log bytes still exceed the configured budget",
+                )
+        _append_action(
+            report,
+            {"stage": stage, "status": "protected", "reasons": [host.HOST_REPORT_ONLY]},
         )
-        for action in actions:
-            _append_action(report, action)
-        for item in log_data.get("files", []):
-            if item.get("protected"):
-                for reason in item.get("protected_reasons") or []:
-                    _add_blocker(report, stage, f"protected log: {reason}")
-        remaining, max_bytes = host.log_budget_remaining(log_data, actions, cfg)
-        if remaining > max_bytes:
-            _add_blocker(
-                report,
-                stage,
-                f"managed log bytes ({remaining // 1024} KiB) still exceed the "
-                f"{cfg.get('dedicated', {}).get('log_max_total_mib', 256)} MiB "
-                "budget after planned actions; active or non-rotated logs remain",
-            )
-        return
-
-    if stage == "browser-caches":
-        browser_data = scan.get("browser_data") or {}
-        if not browser_data.get("ok"):
-            reason = "browser inventory is incomplete: " + (
-                browser_data.get("error") or "browser scan failed"
-            )
-            report["failures"].append(f"{stage}: {reason}")
-            _add_blocker(report, stage, reason)
-            _append_action(
-                report, {"stage": stage, "status": "skipped", "reasons": [reason]}
-            )
-            return
-        actions = host.plan_browser_actions(browser_data, cfg, critical=critical_host)
-        actions.sort(
-            key=lambda action: (
-                -(action.get("reclaimable_estimate_bytes") or 0),
-                str(action.get("id")),
-            )
-        )
-        for action in actions:
-            _append_action(report, action)
-        for entry in browser_data.get("browsers", []):
-            for reason in entry.get("protected_reasons") or []:
-                _add_blocker(report, stage, f"{entry.get('name')}: {reason}")
-        return
-
-    if stage == "runtime-versions":
-        runtime_data = scan.get("runtime_data") or {}
-        if not runtime_data.get("ok"):
-            reason = "runtime inventory is incomplete: " + (
-                runtime_data.get("error") or "runtime scan failed"
-            )
-            report["failures"].append(f"{stage}: {reason}")
-            _add_blocker(report, stage, reason)
-            _append_action(
-                report, {"stage": stage, "status": "skipped", "reasons": [reason]}
-            )
-            return
-        actions = host.plan_runtime_actions(runtime_data, cfg, critical=critical_host)
-        actions.sort(
-            key=lambda action: (
-                -(action.get("reclaimable_estimate_bytes") or 0),
-                str(action.get("id")),
-            )
-        )
-        for action in actions:
-            _append_action(report, action)
-        for entry in runtime_data.get("entries", []):
-            if not entry.get("cleanup_eligible"):
-                for reason in entry.get("protected_reasons") or []:
-                    _add_blocker(report, stage, f"{entry.get('version')}: {reason}")
-        return
 
 
 def _lstat_token(prefix: str, path) -> str:
@@ -1229,7 +1182,10 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
                 return "missing", [str(exc)]
             except MaintenanceError as exc:
                 return "protected", [str(exc)]
-            expected = host.NATIVE_CACHE_COMMANDS.get(action.get("key"))
+            try:
+                expected = host.native_cache_command(action.get("key"), path, cfg)
+            except MaintenanceError as exc:
+                return "protected", [str(exc)]
             command = action.get("command")
             if (
                 not expected
@@ -1425,7 +1381,12 @@ def _prepare_dedicated_docker(
         raise MaintenanceError(f"Docker inventory failed: {fresh_inv.error}")
     previous = store.resources if store is not None and not store.load_failed else {}
     assessments = lifecycle.assess_all_docker(
-        fresh_inv, cfg, ctx.snapshot, critical=critical, previous_records=previous
+        fresh_inv,
+        cfg,
+        ctx.snapshot,
+        critical=critical,
+        previous_records=previous,
+        daemon_id=ctx.session.daemon_id,
     )
     kind = action.get("kind")
     key_map = {
@@ -1443,6 +1404,8 @@ def _prepare_dedicated_docker(
         raise MaintenanceError("resource instance identity is unavailable")
     if planned_token != fresh_token:
         raise MaintenanceError("resource instance identity changed since planning")
+    if action.get("task_id") != fresh.get("task_id"):
+        raise MaintenanceError("resource task association changed since planning")
     return fresh, fresh_inv
 
 
@@ -1503,6 +1466,8 @@ def _final_docker_authorization(ctx: Context, cfg: dict, fresh: dict, critical: 
     source = fresh.get("association_source")
     if source == "idle_host" and not snapshot.is_idle():
         reasons.append("host is no longer idle; idle reconciliation cancelled")
+    if not snapshot.verified:
+        reasons.append("T3 state unavailable; resource is protected")
     if task_id:
         if task_id not in snapshot.threads:
             reasons.append("associated task is no longer present in verified T3 state")
@@ -1512,8 +1477,6 @@ def _final_docker_authorization(ctx: Context, cfg: dict, fresh: dict, critical: 
             )
             if not ok:
                 reasons.append(reason)
-    elif not snapshot.verified:
-        reasons.append("T3 state unavailable; unassociated resource is protected")
     return not reasons, reasons
 
 
@@ -1717,6 +1680,7 @@ def audit_report(cfg: dict, runner=None) -> dict:
         "caches": cache_data,
         "host_caches": scan["cache_data"],
         "logs": scan["log_data"],
+        "quarantine": scan["quarantine"],
         "runtime_versions": scan["runtime_data"],
         "playwright": playwright,
         "global_software": globals_data,
@@ -1797,6 +1761,7 @@ def resources_report(cfg: dict, runner=None, use_lock: bool = False) -> dict:
             },
             "docker": _ownership_summary(ctx),
             "docker_error": registry_error,
+            "quarantine": scan["quarantine"],
             "t3": _snapshot_summary(ctx.snapshot),
             "inventory": _inventory_payload(store, scan),
             "lifecycle": _lifecycle_summary(store, scan),
@@ -2072,7 +2037,7 @@ def _eligible_owned_actions(ctx: Context, report: dict, inv, stage: str) -> None
                 "reasons": [],
                 "command": f"docker {kind} rm {item.id}"
                 if kind != "image"
-                else f"docker image rm {item.id}",
+                else f"docker image rm --no-prune {item.id}",
             }
             _append_action(report, action)
         elif ownership and (ownership.malformed or ownership.conflict):
@@ -2122,7 +2087,7 @@ def _buildkit_gate(ctx: Context, inv) -> tuple[bool, list[str], dict]:
     ).get("buildkit", True):
         reasons.append("capability 'buildkit' is disabled in configuration")
     details = {}
-    if ctx.session.verified:
+    if not reasons:
         ok, reason, details = verify_buildx_builder(ctx.session)
         if not ok:
             reasons.append(reason)
@@ -2292,6 +2257,12 @@ def cleanup(
                     f"{stage}: skipped because the recovery target is met"
                 )
                 break
+            if not dedicated_mode and (reason := _capability_reason(cfg, stage)):
+                _add_blocker(report, stage, reason)
+                _append_action(
+                    report, {"stage": stage, "status": "skipped", "reasons": [reason]}
+                )
+                continue
             if dedicated_mode and stage in LEGACY_SHARED_ONLY_STAGES:
                 reason = (
                     "legacy shared-mode stage is not used in dedicated mode; "
@@ -2388,12 +2359,29 @@ def cleanup(
                         },
                     )
                     continue
+                path = Path(uv["path"])
+                try:
+                    uv_command = host.native_cache_command("uv", path, cfg)
+                    if not path.is_dir():
+                        raise MaintenanceError("uv cache directory does not exist")
+                    token = _lstat_token("path", path)
+                except (MaintenanceError, OSError) as exc:
+                    _append_action(
+                        report,
+                        {"stage": stage, "status": "protected", "reasons": [str(exc)]},
+                    )
+                    continue
                 _append_action(
                     report,
                     {
                         "stage": stage,
                         "status": "planned",
-                        "command": "uv cache prune",
+                        "kind": "cache",
+                        "key": "uv",
+                        "action": "command",
+                        "path": str(path),
+                        "instance_token": token,
+                        "command": uv_command,
                         "concurrency_safety": "native uv cache lock",
                     },
                 )
@@ -2503,6 +2491,8 @@ def cleanup(
                         break
                     continue
                 if not fresh.get("cleanup_eligible"):
+                    if _post_docker_mutation_recheck(ctx, cfg, fresh, critical):
+                        docker_blocked = True
                     action["status"] = "protected"
                     action["reasons"] = list(
                         fresh.get("protected_reasons")
@@ -2521,6 +2511,7 @@ def cleanup(
                     continue
                 if action.get("kind") == "container" and fresh.get("requires_stop"):
                     try:
+                        ctx.revalidate_docker()
                         allowed, auth_reasons = _final_docker_authorization(
                             ctx, cfg, fresh, critical
                         )
@@ -2530,6 +2521,7 @@ def cleanup(
                             [f"T3 state could not be re-verified before stop: {exc}"],
                         )
                     if not allowed:
+                        docker_blocked = True
                         action["status"] = "protected"
                         action["reasons"] = auth_reasons
                         report["planned"].remove(action)
@@ -2541,7 +2533,6 @@ def cleanup(
                             break
                         continue
                     try:
-                        ctx.revalidate_docker()
                         ok, error = stop_container(
                             ctx.session,
                             fresh["id"],
@@ -2616,6 +2607,7 @@ def cleanup(
                             break
                         continue
                     if not post_stop.get("cleanup_eligible"):
+                        docker_blocked = True
                         action["status"] = "protected"
                         action["reasons"] = list(
                             post_stop.get("protected_reasons")
@@ -2658,6 +2650,7 @@ def cleanup(
                         [f"T3 state could not be re-verified before removal: {exc}"],
                     )
                 if not allowed:
+                    docker_blocked = True
                     action["status"] = "protected"
                     action["reasons"] = auth_reasons
                     report["planned"].remove(action)
@@ -2881,22 +2874,12 @@ def cleanup(
                         error = f"unknown dedicated Docker kind {kind!r}"
                 elif stage in DEDICATED_HOST_STAGES:
                     kind = action.get("kind")
-                    if kind == "cache":
+                    if kind == "cache" and action.get("action") == "command":
                         ok, error, _details = host.execute_cache_action(
                             action, cfg, ctx.runner
                         )
-                    elif kind == "log":
-                        ok, error, _details = host.execute_log_action(action, cfg)
-                    elif kind == "browser":
-                        ok, error, _details = host.execute_browser_action(
-                            action, cfg, ctx.runner
-                        )
-                    elif kind == "runtime":
-                        ok, error, _details = host.execute_runtime_action(
-                            action, cfg, ctx.runner
-                        )
                     else:
-                        error = f"unknown host action kind {kind!r}"
+                        error = host.HOST_REPORT_ONLY
                 elif stage == "owned-containers":
                     ok, error = remove_container(ctx.session, fresh.id)
                 elif stage == "owned-networks":
@@ -2925,9 +2908,10 @@ def cleanup(
                         ok, error, command_args = prune_build_cache(ctx.session, cfg)
                     command = " ".join(command_args) if command_args else command
                 elif stage == "uv-cache":
-                    proc = ctx.runner(["uv", "cache", "prune"], timeout=600)
-                    ok = proc.returncode == 0
-                    error = failure(proc) if not ok else ""
+                    ok, error, details = host.execute_cache_action(
+                        action, cfg, ctx.runner
+                    )
+                    command = details.get("command", command)
                 else:
                     error = f"unknown stage {stage}"
             except MaintenanceError as exc:

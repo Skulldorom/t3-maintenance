@@ -354,7 +354,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "json_extract(payload_json, '$.unsettledAt') AS unsettled_at, "
             "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until "
             "FROM orchestration_v2_projection_threads"
-        ).fetchall():
+        ):
             updated = parse_timestamp(row["updated_at"])
             deleted = parse_timestamp(row["deleted_at"])
             worktree_path = row["worktree_path"]
@@ -394,26 +394,40 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             )
         run_columns = _table_columns(conn, "orchestration_v2_projection_runs")
         completed_expr = "completed_at" if "completed_at" in run_columns else "NULL"
+        # Keep only the latest ordinal per thread in Python. A tied ordinal
+        # without identical lifecycle evidence is not a trustworthy projection.
         latest = {}
         for row in conn.execute(
             f"SELECT thread_id, ordinal, status, {completed_expr} AS completed_at "
             "FROM orchestration_v2_projection_runs"
-        ).fetchall():
+        ):
             ordinal = int(row["ordinal"] or 0)
             current = latest.get(row["thread_id"])
-            if current is None or ordinal >= current[0]:
+            if current is None or ordinal > current[0]:
                 latest[row["thread_id"]] = (
                     ordinal,
                     row["status"] or "",
-                    parse_timestamp(row["completed_at"]),
+                    row["completed_at"],
+                    False,
                 )
-        for thread_id, (_ordinal, status, completed_at) in latest.items():
+            elif (
+                ordinal == current[0]
+                and (row["status"] or "", row["completed_at"]) != current[1:3]
+            ):
+                latest[row["thread_id"]] = (*current[:3], True)
+        for thread_id, (_ordinal, status, completed_at, ambiguous) in latest.items():
             if thread_id in threads:
+                if ambiguous:
+                    raise ValueError(
+                        f"thread {thread_id} has conflicting latest run ordinals"
+                    )
                 threads[thread_id].latest_run_status = status
-                threads[thread_id].latest_run_completed_at = completed_at
+                threads[thread_id].latest_run_completed_at = parse_timestamp(
+                    completed_at
+                )
         for row in conn.execute(
             "SELECT thread_id, status FROM orchestration_v2_projection_provider_sessions"
-        ).fetchall():
+        ):
             thread = threads.get(row["thread_id"])
             if thread is not None and str(row["status"] or "").lower() not in {
                 "stopped",
@@ -427,7 +441,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "json_type(payload_json, '$.pendingBackgroundTasks') AS bg_type, "
             "json_array_length(payload_json, '$.pendingBackgroundTasks') AS bg_count "
             "FROM orchestration_v2_projection_provider_threads"
-        ).fetchall():
+        ):
             thread = threads.get(row["thread_id"])
             if thread is None:
                 continue
@@ -450,7 +464,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
         for row in conn.execute(
             "SELECT thread_id FROM orchestration_v2_projection_runtime_requests "
             "WHERE status = 'pending'"
-        ).fetchall():
+        ):
             thread = threads.get(row["thread_id"])
             if thread is not None:
                 thread.pending_request = True
