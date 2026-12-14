@@ -570,14 +570,13 @@ Host lifecycle stages maintain:
 
 Every filesystem mutation re-validates the target just before deletion:
 symlink/ancestor checks, managed-root containment, protected/excluded path
-checks, instance token and mtime/size/size re-check, and fresh reference
-re-evaluation for runtime/browser resources. Cache/log cleanup inspects `/proc`
-for same-UID activity, protects active/open/downloading/partial entries and
+checks, instance token and mtime/size re-check, and fresh reference
+re-evaluation for runtime/browser resources. Runtime and browser cleanup also
+rechecks directory change time to catch inode reuse. Cache/log cleanup inspects
+`/proc`, protects active/open/downloading/partial entries and
 fails closed when activity cannot be determined; when maintenance runs
-unprivileged, other-UID processes are outside the scanner's visibility, and
-processes protected from `/proc` inspection by ptrace/LSM restrictions
-(`EPERM`/`EACCES`) are counted as skipped; these are documented limitations
-(root scans all UIDs). Log compression uses
+unprivileged, other-UID processes are outside the scanner's visibility and are
+a documented limitation (root scans all UIDs). Log compression uses
 `O_NOFOLLOW`/`fstat`, non-blocking `flock`, CRC+size round-trip decompression
 verification, directory fsync before unlinking the source, and removes a partial
 target while preserving the source on failure. One Docker revalidation failure
@@ -820,9 +819,8 @@ disabled capability or exclusion also makes a category report-only.
   stop/reassessment and post-mutation blocking, not eliminated; a resume in the
   final read-to-stop interval can observe a graceful stop. Host `/proc` activity
   inspection covers all UIDs when running as root and same-UID processes when
-  unprivileged; unprivileged runs cannot inspect other-UID activity, and
-  processes hardened against `/proc` inspection (`EPERM`/`EACCES`) are skipped
-  and counted, which remains a documented limitation.
+  unprivileged; unprivileged runs cannot inspect other-UID activity, which
+  remains a documented limitation.
 - Dedicated mode is not a general host cleaner. It does not manage system
   packages, arbitrary directories, user data, credentials, databases outside its
   classified lifecycle, or caches owned by other users.

@@ -120,7 +120,6 @@ class _ActivityScanner:
         self.error = None
         self.known = True
         self.skipped_other_uid = 0
-        self.skipped_inaccessible = 0
         self._load()
 
     def _unknown(self, message: str) -> None:
@@ -128,17 +127,11 @@ class _ActivityScanner:
             self.known = False
             self.error = message
 
-    def _skip_inaccessible(self, exc: OSError) -> bool:
-        if exc.errno in (1, 13):  # EPERM, EACCES (non-dumpable/ptrace restrictions)
-            self.skipped_inaccessible += 1
-            return True
-        return False
-
     def _read_optional(self, path: Path) -> bytes | None:
         try:
             return path.read_bytes()
         except OSError as exc:
-            if exc.errno in PROC_IGNORED_ERRNOS or self._skip_inaccessible(exc):
+            if exc.errno in PROC_IGNORED_ERRNOS:
                 return None
             self._unknown(f"{path} could not be inspected: {exc}")
             return None
@@ -170,10 +163,7 @@ class _ActivityScanner:
                 try:
                     link = os.readlink(entry / child)
                 except OSError as exc:
-                    if (
-                        exc.errno not in PROC_IGNORED_ERRNOS
-                        and not self._skip_inaccessible(exc)
-                    ):
+                    if exc.errno not in PROC_IGNORED_ERRNOS:
                         self._unknown(
                             f"process {pid} {label} could not be inspected: {exc}"
                         )
@@ -184,9 +174,7 @@ class _ActivityScanner:
             try:
                 descriptors = list((entry / "fd").iterdir())
             except OSError as exc:
-                if exc.errno not in PROC_IGNORED_ERRNOS and not self._skip_inaccessible(
-                    exc
-                ):
+                if exc.errno not in PROC_IGNORED_ERRNOS:
                     self._unknown(
                         f"process {pid} file descriptors could not be inspected: {exc}"
                     )
@@ -195,7 +183,7 @@ class _ActivityScanner:
                 try:
                     link = os.readlink(descriptor)
                 except OSError as exc:
-                    if exc.errno in PROC_IGNORED_ERRNOS or self._skip_inaccessible(exc):
+                    if exc.errno in PROC_IGNORED_ERRNOS:
                         continue
                     self._unknown(
                         f"process {pid} file descriptor could not be inspected: {exc}"
@@ -293,11 +281,8 @@ def path_activity(paths, *, proc_root: Path | None = None, exclude_pids=None) ->
     """Inspect /proc for processes using any target path.
 
     Returns ``{"known": bool, "error": str|None, "active": [...],
-    "skipped_other_uid": int, "skipped_inaccessible": int}``. Inability to
-    inspect the process table or an unexpected metadata read failure marks the
-    result unknown so callers can fail closed. Other-UID processes (when
-    unprivileged) and processes protected from /proc inspection by ptrace/LSM
-    restrictions (EPERM/EACCES) are counted as skipped and documented.
+    "skipped_other_uid": int}``. Inability to inspect the process table or a
+    same-UID process marks the result unknown so callers can fail closed.
     """
     scanner = _ActivityScanner(proc_root=proc_root, exclude_pids=exclude_pids)
     active = scanner.find(paths)
@@ -306,7 +291,6 @@ def path_activity(paths, *, proc_root: Path | None = None, exclude_pids=None) ->
         "error": scanner.error,
         "active": active,
         "skipped_other_uid": scanner.skipped_other_uid,
-        "skipped_inaccessible": scanner.skipped_inaccessible,
     }
 
 
@@ -406,14 +390,11 @@ def action_integrity_problems(
     expected_token = f"{prefix}:{path}:{info.st_dev}:{info.st_ino}"
     if action.get("instance_token") and action.get("instance_token") != expected_token:
         return ["resource instance changed since planning"]
-    if action.get("source_mtime_ns") is not None and info.st_mtime_ns != action.get(
-        "source_mtime_ns"
-    ):
-        return ["resource changed since planning"]
-    if action.get("source_size_bytes") is not None and info.st_size != action.get(
-        "source_size_bytes"
-    ):
-        return ["resource changed since planning"]
+    for field in ("mtime_ns", "ctime_ns", "size"):
+        key = "source_size_bytes" if field == "size" else f"source_{field}"
+        expected = action.get(key)
+        if expected is not None and getattr(info, f"st_{field}") != expected:
+            return ["resource changed since planning"]
     if (
         kind in {"cache", "runtime", "browser"}
         and action.get("action") == "delete"
@@ -1595,7 +1576,7 @@ def runtime_inventory(
     cfg: dict,
     runner=None,
     *,
-    proc_root: Path = Path("/proc"),
+    proc_root: Path | None = None,
     now=None,
     runtime_root: Path | None = None,
 ) -> dict:
@@ -1624,7 +1605,9 @@ def runtime_inventory(
             "kept_versions": [],
             "error": f"runtime root is not a real directory: {root}",
         }
-    current = _proc_runtime_versions(root, proc_root)
+    current = _proc_runtime_versions(
+        root, proc_root if proc_root is not None else PROC_ROOT
+    )
     runtime_state = config.t3_base_dir() / "userdata" / "server-runtime.json"
     try:
         raw_state = load_json(runtime_state, missing_ok=True)
@@ -1726,16 +1709,15 @@ def runtime_inventory(
                 f"runtime version age {age_minutes:.1f}m is below {retention_minutes}m retention"
             )
         eligible = not reasons
-        try:
-            child_info = child.lstat()
-            runtime_token = f"dir:{child}:{child_info.st_dev}:{child_info.st_ino}"
-        except OSError:
-            runtime_token = f"dir:{child}"
+        runtime_token = f"dir:{child}:{info.st_dev}:{info.st_ino}"
         entries.append(
             {
                 "version": child.name,
                 "path": str(child),
                 "instance_token": runtime_token,
+                "source_mtime_ns": info.st_mtime_ns,
+                "source_ctime_ns": info.st_ctime_ns,
+                "source_size_bytes": info.st_size,
                 "size_bytes": size_bytes,
                 "size_kib": kib,
                 "age_minutes": age_minutes,
@@ -1806,6 +1788,9 @@ def _runtime_action(entry: dict, *, critical: bool = False) -> dict:
         "stage": "runtime-versions",
         "command": f"remove runtime version {entry['version']}",
         "instance_token": entry.get("instance_token"),
+        "source_mtime_ns": entry.get("source_mtime_ns"),
+        "source_ctime_ns": entry.get("source_ctime_ns"),
+        "source_size_bytes": entry.get("source_size_bytes"),
         "record_kind": "runtime",
         "record_id": entry["version"],
         "action": "delete",
@@ -2157,11 +2142,7 @@ def playwright_inventory(
         if excluded:
             reasons.append(excluded)
         eligible = not reasons
-        try:
-            browser_info = child.lstat()
-            browser_token = f"dir:{child}:{browser_info.st_dev}:{browser_info.st_ino}"
-        except OSError:
-            browser_token = f"dir:{child}"
+        browser_token = f"dir:{child}:{info.st_dev}:{info.st_ino}"
         browsers.append(
             {
                 "name": child.name,
@@ -2169,6 +2150,9 @@ def playwright_inventory(
                 "version": revision,
                 "path": str(child),
                 "instance_token": browser_token,
+                "source_mtime_ns": info.st_mtime_ns,
+                "source_ctime_ns": info.st_ctime_ns,
+                "source_size_bytes": info.st_size,
                 "size_kib": kib,
                 "size_bytes": kib * KIB,
                 "size_human": human_kib(kib),
@@ -2280,6 +2264,9 @@ def _browser_action(entry: dict, *, critical: bool = False) -> dict:
         "stage": "browser-caches",
         "command": f"remove browser {entry['name']}",
         "instance_token": entry.get("instance_token"),
+        "source_mtime_ns": entry.get("source_mtime_ns"),
+        "source_ctime_ns": entry.get("source_ctime_ns"),
+        "source_size_bytes": entry.get("source_size_bytes"),
         "record_kind": "browser",
         "record_id": entry["name"],
         "action": "delete",

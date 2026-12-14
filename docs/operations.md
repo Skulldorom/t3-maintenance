@@ -201,9 +201,10 @@ conservative and use dry-run before enabling automatic cleanup.
 Host cache/log/runtime/browser cleanup inspects `/proc` activity, revalidates
 metadata and references and fails closed on unknown activity. The installed
 root service inspects all UIDs; an unprivileged run inspects only its own UID,
-making other-UID activity a documented limitation. Processes whose `/proc`
-metadata is blocked by ptrace/LSM restrictions (`EPERM`/`EACCES`) are skipped
-and counted (`skipped_inaccessible`). Log compression verifies compressed data with CRC+size roundtrip,
+making other-UID activity a documented limitation. If `/proc` access is denied
+for a process in scope, affected cleanup stays blocked; do not disable the
+activity check to force cleanup. Log compression verifies compressed data with
+CRC and size checks after decompression,
 locks/checks target metadata and preserves the source on failure; active logs
 are never compressed or deleted. If safety cannot be established (for example
 shared manual-only package-manager operations), the action remains report-only/

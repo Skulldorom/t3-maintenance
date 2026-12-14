@@ -25,6 +25,7 @@ from test_maintenance import (  # noqa: E402
     BaseCase,
     make_disk,
     proc,
+    use_isolated_proc,
 )
 
 from t3maintenance import (  # noqa: E402
@@ -156,8 +157,12 @@ class _DedicatedHelpers:
 
 
 class HostActivityTests(_DedicatedHelpers, BaseCase):
-    def _fake_proc(self, entries, name="fake-proc"):
-        root = self.tmp / name
+    def setUp(self):
+        super().setUp()
+        use_isolated_proc(self)
+
+    def _fake_proc(self, entries):
+        root = self.tmp / "fake-proc"
         root.mkdir()
         for pid, spec in entries.items():
             proc_dir = root / str(pid)
@@ -207,29 +212,12 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         protected, reasons = host.target_activity(target_file, proc_root=bad_root)
         self.assertTrue(protected)
         self.assertIn("process activity could not be verified", reasons[0])
-        # A process protected by ptrace/LSM restrictions (EPERM/EACCES) is
-        # counted as skipped rather than making every host resource unknown.
-        restricted_proc = self._fake_proc(
-            {
-                123: {"cwd": str(target_dir), "fds": [str(target_file)]},
-                999: {"cwd": str(target_dir)},
-            },
-            name="restricted-proc",
-        )
-        original_readlink = host.os.readlink
-
-        def restricted_readlink(path):
-            if str(path).endswith("/999/cwd"):
-                raise PermissionError(13, "Permission denied", str(path))
-            return original_readlink(path)
-
-        with mock.patch.object(host.os, "readlink", side_effect=restricted_readlink):
-            scan = host.path_activity(
-                [target_dir, target_file], proc_root=restricted_proc
-            )
-        self.assertTrue(scan["known"], scan)
-        self.assertGreaterEqual(scan["skipped_inaccessible"], 1)
-        self.assertEqual({item["pid"] for item in scan["active"]}, {123})
+        with mock.patch.object(
+            host.os, "readlink", side_effect=PermissionError(13, "Permission denied")
+        ):
+            scan = host.path_activity([target_file], proc_root=proc_root)
+        self.assertFalse(scan["known"], scan)
+        self.assertIn("Permission denied", scan["error"])
 
     def test_action_activity_reasons_and_integrity_protection(self):
         cache = self.home / ".npm" / "_cacache"
@@ -502,16 +490,36 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         )
         self.assertEqual(status, "protected")
         self.assertTrue(any("size changed" in reason for reason in reasons), reasons)
-        # A changed directory instance token is refused at execution time.
-        shutil.rmtree(versions / "1.0.0")
-        (versions / "1.0.0").mkdir()
+        # Keep the old inode allocated so replacement is deterministic.
+        runtime = versions / "1.0.0"
+        runtime.rename(versions / "previous-runtime")
+        runtime.mkdir()
+        self.assertNotEqual(
+            runtime.stat().st_ino, (versions / "previous-runtime").stat().st_ino
+        )
+        old_ns = runtime_action["source_mtime_ns"]
+        os.utime(runtime, ns=(old_ns, old_ns))
         self.runner.du.pop(str(versions / "1.0.0"), None)
         ok, error, _details = host.execute_runtime_action(
             runtime_action, cfg, self.runner
         )
         self.assertFalse(ok)
-        self.assertTrue(versions.joinpath("1.0.0").exists())
-        self.assertIn("changed since planning", error)
+        self.assertTrue(runtime.exists())
+        self.assertIn("instance changed since planning", error)
+        # Simulate inode reuse with the mtime, inode size and du result all matching.
+        info = runtime.stat()
+        reused_token_action = dict(
+            runtime_action,
+            instance_token=f"dir:{runtime}:{info.st_dev}:{info.st_ino}",
+            source_size_bytes=info.st_size,
+        )
+        self.assertNotEqual(info.st_ctime_ns, runtime_action["source_ctime_ns"])
+        ok, error, _details = host.execute_runtime_action(
+            reused_token_action, cfg, self.runner
+        )
+        self.assertFalse(ok)
+        self.assertTrue(runtime.exists())
+        self.assertEqual(error, "resource changed since planning")
 
         browser_root = self.home / ".cache" / "ms-playwright"
         browser = browser_root / "chromium-100"
@@ -530,7 +538,7 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
             self.assertTrue(
                 any("size changed" in reason for reason in reasons), reasons
             )
-            shutil.rmtree(browser)
+            browser.rename(browser_root / "previous-browser")
             browser.mkdir()
             self.runner.du.pop(str(browser), None)
             ok, error, _details = host.execute_browser_action(

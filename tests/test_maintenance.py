@@ -4733,9 +4733,19 @@ class CliTests(BaseCase):
             reporting.close_lock(handle)
 
 
+def use_isolated_proc(test):
+    # Exercise the real scanner without depending on runner ptrace permissions.
+    proc_root = test.tmp / "isolated-proc"
+    proc_root.mkdir()
+    patcher = mock.patch.object(host, "PROC_ROOT", proc_root)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class DedicatedHostTests(BaseCase):
     def setUp(self):
         super().setUp()
+        use_isolated_proc(self)
         # Keep all cache paths inside the isolated HOME so cache-root guards
         # can be exercised realistically.
         self.runner.npm_cache = self.home / ".npm"
