@@ -514,6 +514,12 @@ class BaseCase(unittest.TestCase):
         self.addCleanup(self.peer_patch.stop)
         for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
             os.environ.pop(key, None)
+        self.apt_cache = self.home / "apt-archives"
+        self.apt_patch = mock.patch(
+            "t3maintenance.caches.APT_CACHE_PATH", self.apt_cache
+        )
+        self.apt_patch.start()
+        self.addCleanup(self.apt_patch.stop)
         self.runner = FakeRunner(self.tmp)
         self.runner.socket.touch()
 
@@ -5364,6 +5370,34 @@ class DedicatedHostTests(BaseCase):
                 for reason in reasons
             )
         )
+
+    def test_apt_lock_and_partial_are_never_cache_cleanup_targets(self):
+        cfg = self.dcfg(
+            ["package-caches"],
+            dedicated={"cache_budgets_mib": {"apt": 100}},
+        )
+        apt = self.home / "apt-archives"
+        apt.mkdir(parents=True)
+        lock = apt / "lock"
+        lock.write_text("", encoding="utf-8")
+        partial = apt / "partial"
+        partial.mkdir()
+        partial_file = partial / "download.deb"
+        partial_file.write_text("partial", encoding="utf-8")
+        package = apt / "old.deb"
+        package.write_text("package", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        for path in (lock, partial_file, package, partial, apt):
+            os.utime(path, (old_time, old_time))
+        data = host.cache_inventory(cfg, self.runner)
+        self.assertTrue(data["ok"], data)
+        self.runner.du[str(package)] = 2048
+        actions = host.plan_cache_actions(data, cfg, self.runner)
+        paths = {action.get("path") for action in actions}
+        self.assertIn(str(package), paths)
+        self.assertNotIn(str(lock), paths)
+        self.assertNotIn(str(partial), paths)
+        self.assertNotIn(str(partial_file), paths)
 
     def test_cache_entry_age_budget_cleanup_and_exclusion_scope(self):
         cfg = self.dcfg(

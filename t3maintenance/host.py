@@ -47,6 +47,11 @@ SAFE_CACHE_KEYS = {
 NATIVE_CACHE_COMMANDS = {
     "uv": ["uv", "cache", "prune"],
 }
+# APT keeps live lock files and in-progress downloads beside .deb archives.
+# Those are not cache entries and are never deleted entry-by-entry.
+CACHE_PROTECTED_CHILDREN = {
+    "apt": {"lock", "partial"},
+}
 
 
 def _cache_path_roots() -> tuple[Path, ...]:
@@ -450,8 +455,9 @@ def _entries_cleanup_plan(
     except MaintenanceError:
         return []
     measured = []
+    protected_children = CACHE_PROTECTED_CHILDREN.get(entry.get("key"), set())
     for child in children:
-        if path_excluded(child, cfg):
+        if child.name in protected_children or path_excluded(child, cfg):
             continue
         try:
             info = child.lstat()
