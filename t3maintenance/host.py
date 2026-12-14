@@ -120,6 +120,7 @@ class _ActivityScanner:
         self.error = None
         self.known = True
         self.skipped_other_uid = 0
+        self.skipped_inaccessible = 0
         self._load()
 
     def _unknown(self, message: str) -> None:
@@ -127,11 +128,17 @@ class _ActivityScanner:
             self.known = False
             self.error = message
 
+    def _skip_inaccessible(self, exc: OSError) -> bool:
+        if exc.errno in (1, 13):  # EPERM, EACCES (non-dumpable/ptrace restrictions)
+            self.skipped_inaccessible += 1
+            return True
+        return False
+
     def _read_optional(self, path: Path) -> bytes | None:
         try:
             return path.read_bytes()
         except OSError as exc:
-            if exc.errno in PROC_IGNORED_ERRNOS:
+            if exc.errno in PROC_IGNORED_ERRNOS or self._skip_inaccessible(exc):
                 return None
             self._unknown(f"{path} could not be inspected: {exc}")
             return None
@@ -163,7 +170,10 @@ class _ActivityScanner:
                 try:
                     link = os.readlink(entry / child)
                 except OSError as exc:
-                    if exc.errno not in PROC_IGNORED_ERRNOS:
+                    if (
+                        exc.errno not in PROC_IGNORED_ERRNOS
+                        and not self._skip_inaccessible(exc)
+                    ):
                         self._unknown(
                             f"process {pid} {label} could not be inspected: {exc}"
                         )
@@ -174,7 +184,9 @@ class _ActivityScanner:
             try:
                 descriptors = list((entry / "fd").iterdir())
             except OSError as exc:
-                if exc.errno not in PROC_IGNORED_ERRNOS:
+                if exc.errno not in PROC_IGNORED_ERRNOS and not self._skip_inaccessible(
+                    exc
+                ):
                     self._unknown(
                         f"process {pid} file descriptors could not be inspected: {exc}"
                     )
@@ -183,7 +195,7 @@ class _ActivityScanner:
                 try:
                     link = os.readlink(descriptor)
                 except OSError as exc:
-                    if exc.errno in PROC_IGNORED_ERRNOS:
+                    if exc.errno in PROC_IGNORED_ERRNOS or self._skip_inaccessible(exc):
                         continue
                     self._unknown(
                         f"process {pid} file descriptor could not be inspected: {exc}"
@@ -281,8 +293,11 @@ def path_activity(paths, *, proc_root: Path | None = None, exclude_pids=None) ->
     """Inspect /proc for processes using any target path.
 
     Returns ``{"known": bool, "error": str|None, "active": [...],
-    "skipped_other_uid": int}``. Inability to inspect the process table or a
-    same-UID process marks the result unknown so callers can fail closed.
+    "skipped_other_uid": int, "skipped_inaccessible": int}``. Inability to
+    inspect the process table or an unexpected metadata read failure marks the
+    result unknown so callers can fail closed. Other-UID processes (when
+    unprivileged) and processes protected from /proc inspection by ptrace/LSM
+    restrictions (EPERM/EACCES) are counted as skipped and documented.
     """
     scanner = _ActivityScanner(proc_root=proc_root, exclude_pids=exclude_pids)
     active = scanner.find(paths)
@@ -291,6 +306,7 @@ def path_activity(paths, *, proc_root: Path | None = None, exclude_pids=None) ->
         "error": scanner.error,
         "active": active,
         "skipped_other_uid": scanner.skipped_other_uid,
+        "skipped_inaccessible": scanner.skipped_inaccessible,
     }
 
 

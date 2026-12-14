@@ -156,8 +156,8 @@ class _DedicatedHelpers:
 
 
 class HostActivityTests(_DedicatedHelpers, BaseCase):
-    def _fake_proc(self, entries):
-        root = self.tmp / "fake-proc"
+    def _fake_proc(self, entries, name="fake-proc"):
+        root = self.tmp / name
         root.mkdir()
         for pid, spec in entries.items():
             proc_dir = root / str(pid)
@@ -207,6 +207,29 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         protected, reasons = host.target_activity(target_file, proc_root=bad_root)
         self.assertTrue(protected)
         self.assertIn("process activity could not be verified", reasons[0])
+        # A process protected by ptrace/LSM restrictions (EPERM/EACCES) is
+        # counted as skipped rather than making every host resource unknown.
+        restricted_proc = self._fake_proc(
+            {
+                123: {"cwd": str(target_dir), "fds": [str(target_file)]},
+                999: {"cwd": str(target_dir)},
+            },
+            name="restricted-proc",
+        )
+        original_readlink = host.os.readlink
+
+        def restricted_readlink(path):
+            if str(path).endswith("/999/cwd"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return original_readlink(path)
+
+        with mock.patch.object(host.os, "readlink", side_effect=restricted_readlink):
+            scan = host.path_activity(
+                [target_dir, target_file], proc_root=restricted_proc
+            )
+        self.assertTrue(scan["known"], scan)
+        self.assertGreaterEqual(scan["skipped_inaccessible"], 1)
+        self.assertEqual({item["pid"] for item in scan["active"]}, {123})
 
     def test_action_activity_reasons_and_integrity_protection(self):
         cache = self.home / ".npm" / "_cacache"

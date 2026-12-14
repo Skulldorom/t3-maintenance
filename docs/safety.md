@@ -152,7 +152,7 @@ malformed/protected labels, references or uncertainty protect the resource.
 | Disk recheck fails before/after action | Action failed/run stops; never claims target reached. |
 | Incomplete pre/post disk measurement | No recovery number claimed; run blocked. |
 | Log/cache budget overage remains after safe actions | Reported blocker, not bypassed by deleting active/protected data. |
-| `/proc` activity unknown or active/open/downloading entry | Entry protected/skipped; fail closed on uncertainty (root scans all UIDs; unprivileged runs inspect same UID and document the limitation). |
+| `/proc` activity unknown or active/open/downloading entry | Entry protected/skipped; fail closed on uncertainty (root scans all UIDs; unprivileged runs inspect same UID; EPERM/EACCES-protected processes are skipped and counted, documented limitation). |
 | Log compression/verification/lock failure | Partial target removed; source log preserved and reported. |
 | Cache/log entry token/mtime/size/activity changes before action | Action refused; no deletion. |
 | Task resume detected after Docker mutation | Remaining destructive Docker actions blocked, including dependent volume cleanup. |
@@ -188,7 +188,8 @@ For dedicated host resources immediately before mutation:
 4. instance token, mtime, size and cache entry size are rechecked;
 5. `/proc` activity and fresh cache/log/runtime/browser references are
    recomputed from T3, process and manifest evidence; unknown inspection fails
-   closed (root inspects all UIDs, unprivileged runs their own UID);
+   closed (root inspects all UIDs, unprivileged runs their own UID;
+   EPERM/EACCES-protected processes are skipped and counted);
 6. cache deletion uses guarded quarantine rename where applicable and rechecks
    activity/inode after rename, restoring on pre-delete failure;
 7. log compression uses a non-blocking lock, `O_NOFOLLOW`/`fstat`, CRC+size

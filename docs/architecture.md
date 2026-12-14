@@ -244,9 +244,11 @@ Host concurrency and activity safety:
   directory, mappings, executable and command-line usage; cache, log, runtime
   and browser planning protects in-use entries. As root (the installed systemd
   service runs as root) all UIDs are inspected; unprivileged runs inspect their
-  own UID and skip other-UID processes as a documented limitation. Unknown
-  inspection fails closed. Cache/log roots owned by other users remain
-  protected by managed-root/ownership checks.
+  own UID and skip other-UID processes as a documented limitation. Processes
+  returning `EPERM`/`EACCES` for `/proc` metadata (non-dumpable/LSM/ptrace
+  restrictions) are counted as `skipped_inaccessible` and skipped. Unexpected
+  metadata failures and unreadable process tables fail closed. Cache/log roots
+  owned by other users remain protected by managed-root/ownership checks.
 - Package-cache deletion revalidates entry token, mtime, size and fresh activity
   immediately before deletion; native `uv cache prune` keeps uv's lock. Manual-
   only shared npm/pnpm/pip actions remain report-only/manual-only where activity
