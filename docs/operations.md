@@ -10,8 +10,11 @@ sudo t3-maintenance status
 sudo t3-maintenance audit
 ```
 
-The default configuration is monitoring-only: automatic cleanup is off, all
-automatic stages are off and `lifecycle_dry_run` is on.
+The default configuration is monitoring-only: `host_mode` is `shared`,
+automatic cleanup is off, all automatic stages are off and
+`lifecycle_dry_run` is on. The timer runs every `maintenance_interval_minutes`
+(default 5); change the config value and re-run the installer to regenerate the
+unit, or set `T3_MAINT_INTERVAL` for that install.
 
 ## Enabling stages safely
 
@@ -48,6 +51,86 @@ For Docker ownership stages:
 The timer runs `monitor`, which invokes automatic cleanup only when pressure is
 active and `automatic_cleanup=true`.
 
+## Dedicated-host mode (explicit opt-in)
+
+Use dedicated mode only for a single-tenant host where the operator accepts
+managed lifecycle for completed test workloads and host caches. It adds
+task-aware Docker cleanup, verified disposable test-volume removal, package/log/
+runtime/browser lifecycle and staged pressure recovery. It never auto-enables
+from migration and does not require manual labels on every resource, though
+labels/registry adoption remain preferred evidence and protection controls.
+
+Enable deliberately:
+
+1. Keep shared mode and run `audit`, `status`, `resources` and
+   `cleanup --dry-run` to learn current inventory and reasons.
+2. Back up the host/config if needed and review `config.example.json`.
+3. Edit `config.json`: set `"host_mode": "dedicated"`, keep
+   `"lifecycle_dry_run": true`, and enable only the stages you have reviewed:
+   `abandoned-containers`, `unused-networks`, `disposable-volumes`,
+   `unused-images`, `package-caches`, `logs`, `runtime-versions`,
+   `browser-caches` (plus `docker-build-cache` if you want verified local
+   BuildKit budget pruning). Set `"automatic_cleanup": true` only when you want
+   the timer to run enabled stages (maintenance-only below pressure and staged
+   recovery under pressure).
+4. Review `t3-maintenance cleanup --dry-run` and `audit`. Confirm protected
+   reasons (active/recent tasks, persistent volumes, restart policies, shared
+   bind mounts, manifest references, current runtime, exclusions/capabilities).
+5. Disable `lifecycle_dry_run` only after the plan matches expectations, then
+   keep `automatic_cleanup` off for a manual reviewed run or enable it for the
+   timer.
+
+Recommended initial dedicated profile:
+
+```json
+{
+  "host_mode": "dedicated",
+  "lifecycle_dry_run": true,
+  "automatic_cleanup": false,
+  "automatic_stages": {
+    "package-caches": true,
+    "logs": true,
+    "runtime-versions": true,
+    "browser-caches": true,
+    "abandoned-containers": true,
+    "unused-networks": true,
+    "disposable-volumes": true,
+    "unused-images": true,
+    "docker-build-cache": false
+  }
+}
+```
+
+Dedicated defaults: completed-task grace 30m, stopped containers 1h,
+disposable volumes/networks 1h, unused images 24h, BuildKit 24h/2048 MiB,
+package-cache retention 168h with per-cache budgets, logs 256 MiB total/24h
+compression, runtime keeps current + rollback (`runtime_versions_keep` >= 2),
+Playwright browser retention 30d. Critical-pressure retention values and
+`critical_escalate_safe_caches` can shorten retention only for disposable
+resources and safe cache entries.
+
+Safety properties to verify in reports:
+
+- volume removal is limited to verified disposable test volumes (explicit,
+  anonymous attached only to disposable test containers, same-instance prior
+  proof, or pending after those containers are removed); unclassified/persistent
+  volumes, restart-policy database workloads and shared bind mounts stay
+  protected;
+- running containers require completion + activity grace and are stopped
+  gracefully before re-check/removal; stop failure blocks Docker removal;
+- unassociated Docker resources fail closed while tasks are active and only
+  reconcile on a verified idle host with explicit disposable proof (unused
+  networks/unreferenced old images on proven idle host);
+- worktrees, scratch folders, persistent OpenCode data, UV Python/tool installs
+  and custom browser installs remain report-only;
+- cache/log/runtime/browser targets revalidate path containment/symlinks,
+  metadata tokens and references immediately before mutation.
+
+Use `capabilities` to disable a lifecycle domain entirely and `exclusions`
+(container/volume/image/network names/patterns and paths) for intentional
+protections. Excluded/protected logs and caches do not count against managed
+budgets and remain visible in reports.
+
 ## Automatic settlement authorization
 
 You do not need to release each resource. When T3 Code records a conversation as
@@ -75,7 +158,7 @@ If a task is completed but should be cleaned up before T3 settles it, use the
 explicit `release` override below. Release is optional; settlement is the normal
 path.
 
-## Upgrading from v1
+## Upgrading from v1 or v2
 
 ```sh
 cd /path/to/trusted/checkout
@@ -86,22 +169,27 @@ sudo ./install.sh
 
 The v1 baseline is available for inspection as tag `v0.1.0`
 (`git show v0.1.0:t3-maintenance.py`). Do not check out v0.1.0 and then run its
-installer if you intend to upgrade; run the v2 installer from the v2 checkout.
+installer if you intend to upgrade; run the new installer from the reviewed
+checkout.
 
-The installer backs up the live installation first, then migrates the v1 config.
-Shutdown is verified, activation and a health check must pass, and any failure
-restores the prior files and timer/service state automatically. The backup path
-is reported if manual recovery is needed.
-Expected migration notes:
+The installer backs up the live installation first, then migrates v1/v2 config
+to schema v3. Shutdown is verified, activation and a health check must pass, and
+any failure restores the prior files and timer/service state automatically. The
+backup path is reported if manual recovery is needed. Expected migration notes:
 
-- `docker-images` becomes `owned-images`;
-- legacy `docker-build-cache` is disabled;
-- thresholds, `automatic_cleanup` and `uv-cache` are preserved;
-- `lifecycle_dry_run=true` and `min_free_gib=3.0` are added.
+- `host_mode` remains `"shared"`; enabling dedicated mode is never automatic;
+- all new dedicated stages remain `false`;
+- v2 settings are preserved (with conservative v3 defaults added for new keys);
+- from v1, `docker-images` becomes `owned-images`, legacy host-wide
+  `docker-build-cache` is disabled, thresholds/`automatic_cleanup`/`uv-cache`
+  are preserved, `lifecycle_dry_run=true` and `min_free_gib=3.0` are added;
+- schema v3 defaults fill new budget/retention/exclusion/capability settings.
 
 Review `/opt/t3-maintenance/config.json` after upgrading. If you want a
-conservative live profile, leave only `uv-cache` enabled and keep ownership
-stages disabled until validated.
+conservative live profile, leave `host_mode="shared"` and only `uv-cache`
+enabled until validated. Re-run the installer after changing
+`maintenance_interval_minutes` so the timer unit is regenerated; installation
+reports include the interval and host mode.
 
 ## Rollback
 
@@ -176,9 +264,13 @@ systemctl list-timers t3-maintenance.timer
 journalctl -u t3-maintenance.service --since '1 hour ago'
 ```
 
-`monitor` is quiet when healthy. It prints JSON when there are warnings, a
-critical condition, an inventory failure or a cleanup result. Exit code `1`
-means critical pressure, a Docker inventory failure or a failed cleanup.
+`monitor` is quiet when healthy in shared mode. It prints JSON when there are
+warnings, a critical condition, an inventory failure or a cleanup result (in
+dedicated mode with automatic cleanup enabled it reports the maintenance/cleanup
+result each run). Exit code `1` means critical pressure, a Docker/inventory
+failure or a failed/blocked/partial cleanup. In dedicated mode below pressure,
+enabled stages run as maintenance-only (`recovery_result: not-required`) without
+requiring a recovery target.
 
 Critical warnings are rate-limited by `critical_cooldown_minutes`; the pressure
 condition is still evaluated every run.
@@ -205,6 +297,23 @@ Useful fields:
 | `reclaimed_complete` | Whether both disk measurements were complete; `false` means no recovery number is claimed. |
 | `ownership_decisions` | Why each owned resource was or was not eligible. |
 | `failed` | Revalidation, recheck or command failures; Docker sweep blocking is called out. |
+| `host_mode` | `shared` or `dedicated`. |
+| `inventory` | Total/managed/unmanaged/protected records, scan completeness and warnings from `state/inventory.json`. |
+| `lifecycle` | Per-kind Docker totals, eligible/pending/protected counts, reasons and inventory summary. |
+| `reclaimable_by_category` | Estimated reclaimable bytes/human and eligible counts by category. |
+| `active_task_protections` | Active tasks and their protected resource counts/reasons. |
+| `planned_actions` | Inventory actions currently eligible (bounded list). |
+| `unreachable_reasons` | Why recovery target was not met or why dry-run/monitor could not proceed. |
+| `last_successful_maintenance` | Last successful maintenance timestamp (dry runs never overwrite it). |
+| `service_health` | Read-only systemd timer/service active/enabled health and errors. |
+| `budgets`, `exclusions`, `capabilities` | Effective policy reported for auditability. |
+| `blockers` | Per-stage protected/skipped reasons, including over-budget or protected-log explanations. |
+
+Persistent state files: `state/ownership.json` (adoption/release registry),
+`state/inventory.json` (cross-restart resource tracking), and
+`state/maintenance.json` (last attempt/success), all private. A corrupted
+inventory blocks dedicated lifecycle cleanup; delete/repair it only from a
+backup or after reviewing the parse error, never while cleanup is active.
 
 ## Common failures
 
@@ -254,6 +363,27 @@ work; Docker mutations are refused. Common causes:
 Systemd socket activation is supported: verification resolves the listening
 socket inode to the process that holds it.
 
+### Dedicated resources are protected
+
+Use `status`/`audit` inventory reasons and `cleanup --dry-run` blockers. Common
+causes: task still active/recent/resumable/snoozed, running container activity
+below grace, stopped container/volume/network/image below retention, missing T3
+state snapshot, unassociated resource while host has active tasks, persistent
+or unclassified named volume, restart policy, shared bind mount outside task
+worktree/scratch, shared/survive/pin/protected-role labels, configured
+exclusion/capability, unresolved Playwright link/manifest, unknown/current T3
+runtime, or incomplete/corrupt persisted inventory.
+
+### Dedicated volume never selected
+
+Unreferenced does not mean disposable. A named volume needs explicit disposable
+labels/adoption or same-instance previously verified disposable history; an
+anonymous volume qualifies only through a verified disposable test container.
+Persistent/unclassified/non-local/restart-policy/shared volumes remain
+protected. A volume still referenced by a disposable container is reported
+protected/pending until the container stage removes it and the volume is
+re-verified in the same sweep.
+
 ### Registry corrupt
 
 The registry is never overwritten when it cannot be loaded. Restore it from a
@@ -275,8 +405,10 @@ inventory and uv-cache cleanup can still run.
 
 A cleanup can legitimately remove everything eligible and still not reach the
 target. The report says `recovery_result: insufficient` and lists which
-percentage or minimum-free requirement failed. The tool does not prune volumes,
-worktrees or unowned resources to compensate.
+percentage or minimum-free requirement failed plus `unreachable_reasons` and
+`blockers`. In shared mode it does not prune volumes/worktrees/unowned resources.
+In dedicated mode it removes only verified lifecycle-eligible resources and
+reports protected/unassociated/active reasons instead of bypassing safeguards.
 
 ## Local validation checklist
 

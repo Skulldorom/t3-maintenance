@@ -71,8 +71,19 @@ def python_binary() -> str:
     return os.environ.get("T3_MAINT_PYTHON", sys.executable or "/usr/bin/python3")
 
 
-def interval() -> str:
-    value = os.environ.get("T3_MAINT_INTERVAL", "5min")
+def interval(cfg: dict | None = None) -> str:
+    override = os.environ.get("T3_MAINT_INTERVAL")
+    if override is not None:
+        value = override
+    elif cfg is not None:
+        minutes = int(cfg.get("maintenance_interval_minutes", 5))
+        if not 1 <= minutes <= 1440:
+            raise MaintenanceError(
+                "maintenance_interval_minutes must be an integer from 1 to 1440"
+            )
+        value = f"{minutes}min"
+    else:
+        value = "5min"
     if not re.fullmatch(r"[1-9][0-9]*(s|min|h)", value):
         raise MaintenanceError("T3_MAINT_INTERVAL must look like 5min, 300s or 1h")
     return value
@@ -405,7 +416,8 @@ def _launcher() -> str:
     return f'#!/bin/sh\nexec "{python_binary()}" "{install_base() / "t3-maintenance.py"}" "$@"\n'
 
 
-def _service_units() -> tuple[str, str]:
+def _service_units(cfg: dict | None = None) -> tuple[str, str]:
+    timer_interval = interval(cfg)
     service = f"""[Unit]
 Description=T3 Code resource lifecycle maintenance
 
@@ -419,11 +431,11 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Run T3 Code resource lifecycle maintenance every {interval()}
+Description=Run T3 Code resource lifecycle maintenance every {timer_interval}
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec={interval()}
+OnUnitActiveSec={timer_interval}
 Unit=t3-maintenance.service
 
 [Install]
@@ -432,7 +444,9 @@ WantedBy=timers.target
     return service, timer
 
 
-def _install_files(base: Path, systemd_dir: Path, bin_dir: Path) -> None:
+def _install_files(
+    base: Path, systemd_dir: Path, bin_dir: Path, cfg: dict | None = None
+) -> None:
     mode_map = {
         "t3-maintenance.py": 0o755,
         "installer.py": 0o755,
@@ -458,7 +472,7 @@ def _install_files(base: Path, systemd_dir: Path, bin_dir: Path) -> None:
                 )
             shutil.rmtree(target)
         staging.rename(target)
-    service, timer = _service_units()
+    service, timer = _service_units(cfg)
     atomic_write_text(systemd_dir / "t3-maintenance.service", service, mode=0o644)
     atomic_write_text(systemd_dir / "t3-maintenance.timer", timer, mode=0o644)
     atomic_write_text(bin_dir / "t3-maintenance", _launcher(), mode=0o755)
@@ -522,14 +536,15 @@ def install() -> dict:
         try:
             _stop_units()
             cfg, notes, created = _prepare_config(base)
-            _install_files(base, systemd_dir, bin_dir)
+            _install_files(base, systemd_dir, bin_dir, cfg)
             manifest = {
                 "schema": 1,
                 "version": __version__,
                 "installed_at": iso(),
                 "source": str(SOURCE),
                 "source_commit": _source_git_commit(),
-                "interval": interval(),
+                "interval": interval(cfg),
+                "host_mode": cfg["host_mode"],
                 "config_created": created,
                 "migration_notes": notes,
                 "previous_service_state": {
@@ -576,7 +591,8 @@ def install() -> dict:
             "backup": str(backup) if backup else None,
             "config_created": created,
             "migration_notes": notes,
-            "interval": interval(),
+            "interval": interval(cfg),
+            "host_mode": cfg["host_mode"],
             "automatic_cleanup": cfg["automatic_cleanup"],
             "lifecycle_dry_run": cfg["lifecycle_dry_run"],
             "automatic_stages": cfg["automatic_stages"],

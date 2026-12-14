@@ -63,6 +63,7 @@ class ThreadState:
     session_running: bool = False
     pending_request: bool = False
     pending_background: bool = False
+    latest_run_completed_at: object = None
 
     @property
     def provider_active(self) -> bool:
@@ -233,6 +234,73 @@ class T3Snapshot:
                 counts["resumable"] += 1
         return counts
 
+    def task_completed_for_cleanup(
+        self, task_id: str, grace_minutes: int, now=None
+    ) -> tuple[bool, str]:
+        """Prove a task completed and is past the dedicated cleanup grace.
+
+        This is stronger than mere inactivity: the latest run must be terminal,
+        no live execution/provider/background/request evidence may exist, the
+        thread must not be snoozed, and a reopen after settlement requires a
+        newer terminal run before completion can be trusted again. The grace is
+        measured from the latest verified completion/activity timestamp so a
+        resumed conversation reprotects its resources immediately.
+        """
+        if not self.verified:
+            return False, "T3 state is unavailable or incomplete"
+        thread = self.threads.get(task_id)
+        if thread is None:
+            return False, "task is not present in T3 state"
+        now = now or utcnow()
+        if thread.live_activity:
+            return False, "task still has live activity"
+        status = (thread.latest_run_status or "").lower()
+        if not status or status not in TERMINAL_RUN_STATES:
+            return False, "task has no verified terminal run state"
+        if thread.updated_at is None:
+            return False, "task has no verified update time"
+        if thread.updated_at > now + timedelta(minutes=5):
+            return False, "task update time is in the future"
+        if thread.latest_run_completed_at is not None and (
+            thread.latest_run_completed_at > now + timedelta(minutes=5)
+        ):
+            return False, "task run completion time is in the future"
+        if thread.snoozed_until is not None and thread.snoozed_until > now:
+            return False, "task is snoozed and can resume"
+        if thread.settled_override == "active":
+            return False, "task settlement override is active"
+        reopened = thread.unsettled_at is not None and (
+            thread.settled_at is None or thread.unsettled_at > thread.settled_at
+        )
+        if reopened:
+            if (
+                thread.latest_run_completed_at is None
+                or thread.latest_run_completed_at < thread.unsettled_at
+            ):
+                return False, "task was reopened after settlement"
+        moments = [thread.updated_at]
+        if thread.deleted_at is not None:
+            moments.append(thread.deleted_at)
+        if thread.settled_at is not None and not reopened:
+            moments.append(thread.settled_at)
+        if thread.latest_run_completed_at is not None:
+            moments.append(thread.latest_run_completed_at)
+        completed_at = max(moments)
+        if now - completed_at < timedelta(minutes=max(0, int(grace_minutes))):
+            return False, "task completed too recently"
+        if thread.deleted_at is not None:
+            return True, "task is deleted with a terminal run and no live activity"
+        if thread.settled_at is not None and not reopened:
+            return True, "task is settled with a terminal run and no live activity"
+        return True, "task has a terminal run and no live activity"
+
+    def has_live_activity(self) -> bool:
+        return any(thread.live_activity for thread in self.threads.values())
+
+    def is_idle(self) -> bool:
+        """True only when verified state proves no task is currently executing."""
+        return self.verified and not self.has_live_activity()
+
     def worktree_paths(self) -> set[str]:
         return {
             thread.worktree_path
@@ -324,17 +392,25 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 snoozed_until=parse_timestamp(row["snoozed_until"]),
                 worktree_path=worktree_path or None,
             )
+        run_columns = _table_columns(conn, "orchestration_v2_projection_runs")
+        completed_expr = "completed_at" if "completed_at" in run_columns else "NULL"
         latest = {}
         for row in conn.execute(
-            "SELECT thread_id, ordinal, status FROM orchestration_v2_projection_runs"
+            f"SELECT thread_id, ordinal, status, {completed_expr} AS completed_at "
+            "FROM orchestration_v2_projection_runs"
         ).fetchall():
             ordinal = int(row["ordinal"] or 0)
             current = latest.get(row["thread_id"])
             if current is None or ordinal >= current[0]:
-                latest[row["thread_id"]] = (ordinal, row["status"] or "")
-        for thread_id, (_ordinal, status) in latest.items():
+                latest[row["thread_id"]] = (
+                    ordinal,
+                    row["status"] or "",
+                    parse_timestamp(row["completed_at"]),
+                )
+        for thread_id, (_ordinal, status, completed_at) in latest.items():
             if thread_id in threads:
                 threads[thread_id].latest_run_status = status
+                threads[thread_id].latest_run_completed_at = completed_at
         for row in conn.execute(
             "SELECT thread_id, status FROM orchestration_v2_projection_provider_sessions"
         ).fetchall():

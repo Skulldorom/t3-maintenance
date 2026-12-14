@@ -798,6 +798,9 @@ class Container:
     ownership: Ownership | None = None
     stopped_hours: float | None = None
     instance_token: str | None = None
+    started_at: str | None = None
+    restart_policy: str | None = None
+    size_bytes: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -807,6 +810,9 @@ class Container:
             "running": self.running,
             "status": self.status,
             "finished_at": self.finished_at,
+            "started_at": self.started_at,
+            "restart_policy": self.restart_policy,
+            "size_bytes": self.size_bytes,
             "image_id": self.image_id,
             "labels": self.labels,
             "mounts": self.mounts,
@@ -957,6 +963,18 @@ def inspect_containers(
         if not running and finished:
             item.stopped_hours = age_hours(finished, now)
         item.instance_token = instance_token("container", raw)
+        started = state.get("StartedAt")
+        item.started_at = started if isinstance(started, str) else None
+        host_config = raw.get("HostConfig") or {}
+        restart = (
+            host_config.get("RestartPolicy") if isinstance(host_config, dict) else None
+        )
+        if isinstance(restart, dict):
+            name = restart.get("Name")
+            item.restart_policy = name if isinstance(name, str) else None
+        size_rw = raw.get("SizeRw")
+        if type(size_rw) is int and size_rw >= 0:
+            item.size_bytes = size_rw
         item.ownership = resolve_ownership(
             "container",
             item.id,
@@ -1132,6 +1150,17 @@ def recheck_image(
     raise DockerError(f"image {identity} disappeared after inventory")
 
 
+def recheck_volume(
+    session: DockerSession, registry: Registry, cfg: dict, name: str
+) -> Volume:
+    containers = inspect_containers(session, registry, cfg)
+    values = inspect_volumes(session, registry, cfg, containers)
+    for item in values:
+        if item.name == name:
+            return item
+    raise DockerError(f"volume {name} disappeared after inventory")
+
+
 def protected_reasons(
     kind: str,
     item,
@@ -1281,6 +1310,38 @@ def remove_image(session: DockerSession, identity: str) -> tuple[bool, str]:
     return proc.returncode == 0, failure(proc) if proc.returncode else ""
 
 
+def remove_volume(session: DockerSession, name: str) -> tuple[bool, str]:
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("volume", name)
+    except ValueError as exc:
+        return False, str(exc)
+    proc = session.call(["docker", "volume", "rm", name], timeout=120, mutating=True)
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def stop_container(
+    session: DockerSession, identity: str, timeout_seconds: int = 10
+) -> tuple[bool, str]:
+    """Gracefully stop one exact container. Never uses --force."""
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("container", identity)
+    except ValueError as exc:
+        return False, str(exc)
+    timeout = max(1, min(int(timeout_seconds), 300))
+    proc = session.call(
+        ["docker", "stop", "--time", str(timeout), identity],
+        timeout=timeout + 60,
+        mutating=True,
+    )
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
 def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
     proc = session.call(
         ["docker", "buildx", "prune", "--help"], timeout=30, mutating=True
@@ -1336,27 +1397,56 @@ def verify_buildx_builder(session: DockerSession) -> tuple[bool, str, dict]:
     return True, "verified local docker-driver builder", details
 
 
-def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, list]:
+def prune_build_cache(
+    session: DockerSession,
+    cfg: dict,
+    *,
+    until_hours: float | None = None,
+    budget_mib: int | None = None,
+) -> tuple[bool, str, list]:
     error = _require_verified(session)
     if error:
         return False, error, []
-    if not cfg["allow_host_buildkit_prune"]:
+    dedicated = cfg.get("host_mode") == "dedicated"
+    if not cfg["allow_host_buildkit_prune"] and not dedicated:
         return False, "host-wide BuildKit pruning is not explicitly enabled", []
+    if dedicated and not cfg.get("capabilities", {}).get("buildkit", True):
+        return False, "capability 'buildkit' is disabled in configuration", []
     ok, reason, _details = verify_buildx_builder(session)
     if not ok:
         return False, reason, []
     ok, reason = buildx_prune_supported(session)
     if not ok:
         return False, reason, []
+    retention = until_hours
+    if retention is None:
+        retention = (
+            cfg.get("dedicated", {})
+            .get("retention_minutes", {})
+            .get("build_cache", 1440)
+            / 60.0
+            if dedicated
+            else cfg["retention_hours"]["build_cache"]
+        )
+    keep = budget_mib
+    if keep is None:
+        keep = (
+            cfg.get("dedicated", {}).get("buildkit_budget_mib", 2048)
+            if dedicated
+            else cfg["build_cache_keep_mib"]
+        )
+    retention_text = (
+        f"{int(retention)}h" if float(retention).is_integer() else f"{retention}h"
+    )
     command = [
         "docker",
         "buildx",
         "prune",
         "--force",
         "--filter",
-        f"until={cfg['retention_hours']['build_cache']}h",
+        f"until={retention_text}",
         "--max-used-space",
-        f"{cfg['build_cache_keep_mib']}MiB",
+        f"{keep}MiB",
     ]
     proc = session.call(command, timeout=1800, mutating=True)
     return proc.returncode == 0, failure(proc) if proc.returncode else "", command
