@@ -58,7 +58,8 @@ managed lifecycle for completed test workloads and host caches. It adds
 task-aware Docker cleanup, verified disposable test-volume removal, package/log/
 runtime/browser lifecycle and staged pressure recovery. It never auto-enables
 from migration and does not require manual labels on every resource, though
-labels/registry adoption remain preferred evidence and protection controls.
+labels/registry adoption and attribution wrappers remain preferred evidence and
+protection controls.
 
 Enable deliberately:
 
@@ -115,7 +116,9 @@ Safety properties to verify in reports:
   anonymous attached only to disposable test containers, same-instance prior
   proof, or pending after those containers are removed); unclassified/persistent
   volumes, restart-policy database workloads and shared bind mounts stay
-  protected;
+  protected. Explicit protection always wins, including for anonymous volumes;
+- fresh BuildKit/tagged images remain protected by the freshest of config
+  `Created` and daemon `LastTagTime`;
 - running containers require completion + activity grace and are stopped
   gracefully before re-check/removal; stop failure blocks Docker removal;
 - unassociated Docker resources fail closed while tasks are active and only
@@ -130,6 +133,79 @@ Use `capabilities` to disable a lifecycle domain entirely and `exclusions`
 (container/volume/image/network names/patterns and paths) for intentional
 protections. Excluded/protected logs and caches do not count against managed
 budgets and remain visible in reports.
+
+## Automatic Docker attribution activation (recommended)
+
+The installer writes transparent wrappers to `<base>/agent-bin/docker` and
+`<base>/agent-bin/docker-compose`, but deliberately does not edit PATH or the
+T3 Code service environment. To let task-created raw Docker and Compose
+resources carry task-id/provenance labels from `T3CODE_THREAD_ID` (or a unique
+read-only mapping of `OPENCODE_SESSION_ID` to a T3 conversation), prepend that
+directory before `/usr/bin` in the T3 service and its agent/terminal children,
+for example in a systemd drop-in or launcher environment:
+
+```sh
+# Example only: choose the environment file/service that launches T3 Code.
+# PATH=/opt/t3-maintenance/agent-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+sudo t3-maintenance attribution
+```
+
+Verify `attribution` reports both wrappers present, executable and marked, PATH
+precedence active (wrapper `docker` is first on PATH), and `path_modified` is
+`false` for the tool itself. The wrappers pass non-create commands through,
+pre-create only missing named volumes with matching labels (never relabeling an
+existing volume), generate a temporary Compose override from the resolved
+`docker compose config --format json` while preserving explicit/auto-discovered
+compose inputs, and refuse conflicting task/provenance labels. Unresolved
+attribution leaves the original command untouched with no invented task labels.
+
+Wrappers never authorize deletion by themselves: the lifecycle still requires a
+verified completed task past grace, safe volumes/mounts/roles, no restart or
+shared/persistent protections, retention and fresh revalidation. Named volumes
+created through Compose/raw Docker get task/provenance labels only; they remain
+protected unless they also carry an explicit disposable/test role or are adopted
+for a completed task. An optional locked event ledger
+(`state/provenance-events.json`) records sanitized wrapper-labelled Docker
+event evidence; it is not required for normal attribution.
+
+Limitations and manual adoption:
+
+- Attribution cannot be proven when PATH activation is absent, the resource was
+  created by an external/non-T3 process, worktree evidence disappeared, or
+  multiple tasks/sessions are ambiguous. Such resources stay protected while
+  tasks are active.
+- For those cases, adopt the exact resource for a completed/retired task with a
+  disposable test role (and adopt its named volume explicitly) before cleanup.
+  Never adopt persistent databases or shared infrastructure as test resources.
+- Use explicit protected roles/`disposable=false` for intentional keeps rather
+  than relying on wrapper provenance.
+
+```sh
+sudo t3-maintenance adopt --kind container --name <exact-name> \
+  --task-id <completed-task-id> --role test --apply
+sudo t3-maintenance adopt --kind volume --name <exact-volume-name> \
+  --task-id <completed-task-id> --role test --apply
+```
+
+## Race and concurrency expectations
+
+Dedicated Docker cleanup refreshes T3 state before every stop/removal, stops
+running containers gracefully and re-assesses them before removal, blocks all
+remaining destructive Docker actions after a post-mutation resume detection,
+and re-reads T3/registry/Docker before volume cleanup. There is no atomic
+synchronization with T3 or agent processes: a resume in the final read-to-stop
+window can receive the graceful stop, but post-stop validation prevents
+removal; an already issued removal cannot be recalled. Keep retention/grace
+conservative and use dry-run before enabling automatic cleanup.
+
+Host cache/log/runtime/browser cleanup inspects `/proc` activity, revalidates
+metadata and references and fails closed on unknown activity. The installed
+root service inspects all UIDs; an unprivileged run inspects only its own UID,
+making other-UID activity a documented limitation. Log compression verifies compressed data with CRC+size roundtrip,
+locks/checks target metadata and preserves the source on failure; active logs
+are never compressed or deleted. If safety cannot be established (for example
+shared manual-only package-manager operations), the action remains report-only/
+manual-only.
 
 ## Automatic settlement authorization
 
@@ -204,9 +280,14 @@ ls /opt/t3-maintenance/backups
 sudo ./rollback.sh --backup <timestamp>-preinstall
 ```
 
-Backups are pruned to the five most recent entries. `rollback.sh`,
-`installer.py` and the backup directories live under `/opt/t3-maintenance`, so
-permanent rollback does not depend on the checkout that performed the install.
+Rollback restores previous package/config/state/units/launcher and attribution
+wrappers recorded in the backup manifest; if the prior install had no
+`agent-bin`, marker-owned wrapper files are removed, and unrelated files in that
+directory are preserved. Removal refuses symlinked/non-marker destinations and
+merges backups without clobbering unrelated files. Backups are pruned to the
+five most recent entries. `rollback.sh`, `installer.py` and the backup
+directories live under `/opt/t3-maintenance`, so permanent rollback does not
+depend on the checkout that performed the install.
 
 ## Release a completed task's resource early (optional)
 
@@ -298,6 +379,8 @@ Useful fields:
 | `ownership_decisions` | Why each owned resource was or was not eligible. |
 | `failed` | Revalidation, recheck or command failures; Docker sweep blocking is called out. |
 | `host_mode` | `shared` or `dedicated`. |
+| `concurrency` | Reported `CONCURRENCY_MODEL` and residual race limitations. |
+| `attribution` | Wrapper status/path precedence, provenance summary and manual attribution guidance. |
 | `inventory` | Total/managed/unmanaged/protected records, scan completeness and warnings from `state/inventory.json`. |
 | `lifecycle` | Per-kind Docker totals, eligible/pending/protected counts, reasons and inventory summary. |
 | `reclaimable_by_category` | Estimated reclaimable bytes/human and eligible counts by category. |
@@ -310,10 +393,12 @@ Useful fields:
 | `blockers` | Per-stage protected/skipped reasons, including over-budget or protected-log explanations. |
 
 Persistent state files: `state/ownership.json` (adoption/release registry),
-`state/inventory.json` (cross-restart resource tracking), and
-`state/maintenance.json` (last attempt/success), all private. A corrupted
-inventory blocks dedicated lifecycle cleanup; delete/repair it only from a
-backup or after reviewing the parse error, never while cleanup is active.
+`state/inventory.json` (cross-restart resource tracking),
+`state/maintenance.json` (last attempt/success) and optional
+`state/provenance-events.json` (sanitized wrapper-labelled event evidence), all
+private. A corrupted inventory or event ledger blocks/fails closed rather than
+being overwritten; restore from backup or repair only while cleanup is not
+active.
 
 ## Common failures
 
@@ -410,7 +495,22 @@ percentage or minimum-free requirement failed plus `unreachable_reasons` and
 In dedicated mode it removes only verified lifecycle-eligible resources and
 reports protected/unassociated/active reasons instead of bypassing safeguards.
 
-## Local validation checklist
+## Isolated real-Docker integration validation
+
+The repository test suite includes `tests/test_docker_integration.py`. On Linux
+as root with `dockerd`/`docker` and locally available `redis:7-alpine` and
+`postgres:16-alpine` images, it starts a private disposable `dockerd` on a
+temporary Unix socket/data/exec root, verifies locality with the real verifier,
+loads images read-only from the host image store, and reproduces abandoned
+raw-Docker/Compose PostgreSQL/Redis test resources, persistent/restart/shared/
+unknown/excluded protections, concurrent tasks, resume/identity races, remote/
+incomplete discovery, critical pressure, wrapper build/BuildKit gating, manual
+adoption and shared-mode conservatism. It never mutates the host Docker daemon
+and skips cleanly when prerequisites are absent:
+
+```sh
+python3 -m unittest tests.test_docker_integration -v
+```
 
 Before enabling a new stage on a live host:
 

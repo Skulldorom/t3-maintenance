@@ -57,13 +57,19 @@ DEFAULT_RECORD = {
     "references": [],
     "protection_status": "unmanaged",
     "protected_reasons": [],
+    "protected_reason_categories": [],
     "cleanup_eligible": False,
     "cleanup_reason": "",
     "previous_outcomes": [],
     "details": {},
 }
 
-LIST_KEYS = {"references", "protected_reasons", "previous_outcomes"}
+LIST_KEYS = {
+    "references",
+    "protected_reasons",
+    "protected_reason_categories",
+    "previous_outcomes",
+}
 BOOL_KEYS = {
     "present",
     "shared",

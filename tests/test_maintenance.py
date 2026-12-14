@@ -23,6 +23,7 @@ from t3maintenance import (  # noqa: E402
     engine,
     host,
     lifecycle,
+    provenance,
     reporting,
     storage,
 )
@@ -4611,6 +4612,82 @@ class InstallationTests(BaseCase):
         result = self.run_script(source, "uninstall.sh")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(real.exists())
+
+    def test_install_wrappers_refuse_unrecognized_files_and_preserve_user_files(self):
+        source = self.source()
+        agent_bin = self.base / "agent-bin"
+        agent_bin.mkdir()
+        user_docker = agent_bin / "docker"
+        user_docker.write_text("#!/bin/sh\necho user-docker\n")
+        blocked = self.run_script(source, "install.sh")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("refusing to overwrite unrecognized file", blocked.stderr)
+        self.assertEqual(user_docker.read_text(), "#!/bin/sh\necho user-docker\n")
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        user_docker.unlink()
+        unrelated = agent_bin / "my-agent-tool"
+        unrelated.write_text("keep me")
+        installed = self.run_script(source, "install.sh")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        for name in ("docker", "docker-compose"):
+            wrapper = agent_bin / name
+            self.assertTrue(wrapper.exists(), name)
+            self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
+            self.assertIn(provenance.WRAPPER_MARKER, wrapper.read_text())
+        self.assertEqual(unrelated.read_text(), "keep me")
+        removed = self.run_script(source, "uninstall.sh")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((agent_bin / "docker").exists())
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(unrelated.read_text(), "keep me")
+
+    def test_rollback_removes_managed_wrappers_and_preserves_post_backup_files(self):
+        source = self.source()
+        self.base.mkdir(parents=True, exist_ok=True)
+        (self.base / "t3-maintenance.py").write_text("# baseline\n")
+        (self.base / "config.json").write_text(
+            json.dumps(
+                {
+                    "cleanup_threshold": 70,
+                    "critical_threshold": 85,
+                    "target_threshold": 60,
+                }
+            )
+        )
+        installed = self.run_script(source, "install.sh")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        agent_bin = self.base / "agent-bin"
+        self.assertTrue((agent_bin / "docker").exists())
+        added = agent_bin / "operator-tool"
+        added.write_text("post-install")
+        backup_id = sorted((self.base / "backups").iterdir())[0].name
+        rollback = self.run_script(source, "rollback.sh", "--backup", backup_id)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertIn("# baseline", (self.base / "t3-maintenance.py").read_text())
+        self.assertFalse((agent_bin / "docker").exists())
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        self.assertTrue(added.exists())
+        self.assertEqual(added.read_text(), "post-install")
+
+    def test_rollback_merges_backup_agent_bin_without_clobbering_later_files(self):
+        source = self.source()
+        self.assertEqual(self.run_script(source, "install.sh").returncode, 0)
+        agent_bin = self.base / "agent-bin"
+        (agent_bin / "backup-tool").write_text("from-first-install")
+        second = self.run_script(source, "install.sh")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        backup_id = sorted((self.base / "backups").iterdir())[-1].name
+        (agent_bin / "later-tool").write_text("added-after-second-install")
+        rollback = self.run_script(source, "rollback.sh", "--backup", backup_id)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertTrue((agent_bin / "backup-tool").exists())
+        self.assertEqual((agent_bin / "backup-tool").read_text(), "from-first-install")
+        self.assertTrue((agent_bin / "later-tool").exists())
+        self.assertEqual(
+            (agent_bin / "later-tool").read_text(), "added-after-second-install"
+        )
+        self.assertIn(provenance.WRAPPER_MARKER, (agent_bin / "docker").read_text())
 
 
 class CliTests(BaseCase):

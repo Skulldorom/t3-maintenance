@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from . import __version__, adoption, config, engine, reporting
+from . import __version__, adoption, config, engine, provenance, reporting
 from .docker import DockerSession
 from .registry import Registry
 from .t3state import load_t3_snapshot
@@ -26,6 +26,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("monitor")
     sub.add_parser("version")
     sub.add_parser("resources")
+    sub.add_parser("attribution")
     cleanup_parser = sub.add_parser("cleanup")
     cleanup_parser.add_argument("--dry-run", action="store_true")
     cleanup_parser.add_argument(
@@ -131,6 +132,9 @@ def main(argv=None) -> int:
             return 0 if inventory.get("ok", False) else 1
         if args.command == "monitor":
             return engine.monitor(cfg)
+        if args.command == "attribution":
+            _print(provenance.provenance_summary(cfg["ownership"]["label_prefix"]))
+            return 0
         if args.command == "resources":
             with reporting.maintenance_lock():
                 _print(engine.resources_report(cfg))

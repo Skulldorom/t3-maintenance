@@ -46,9 +46,38 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   networks, images and volumes from labels, registry records, T3 worktree and
   scratch mounts and volume attachments. It tracks completed-task grace,
   stopped/running activity, shared/survive-completion/pinned/protected-role
-  protections and image/network/volume references. Resources without reliable
-  task association fail closed while tasks are active; verified idle-host
-  reconciliation still requires explicit disposable proof.
+  protections and image/network/volume references. Image freshness considers
+  the daemon's `LastTagTime` as well as config creation time, because BuildKit
+  can retain the base image's old `Created` timestamp. Resources without
+  reliable task association fail closed while tasks are active; verified
+  idle-host reconciliation still requires explicit disposable proof.
+- **Automatic attribution wrappers.** The installer writes transparent
+  `docker`/`docker-compose` wrappers under `<base>/agent-bin` that inject
+  task-id/provenance labels from `T3CODE_THREAD_ID` or a unique read-only
+  OpenCode-session mapping in T3 state. Raw Docker runs pre-create missing named
+  volumes with those labels (existing volumes are never relabeled); Compose runs
+  merge a generated override over the resolved config. Labels remain evidence,
+  never blind deletion permission, and named volumes still require an explicit
+  disposable/test role or adoption. PATH is never modified automatically; the
+  operator activates wrappers explicitly and can inspect status with
+  `t3-maintenance attribution`.
+- **Bounded concurrency safety.** Dedicated Docker actions refresh T3 state
+  immediately before stopping/removing and re-block remaining destructive
+  Docker actions if a task resumes or an idle host becomes active after a
+  mutation. Host cache/log/runtime/browser actions inspect `/proc` activity,
+  revalidate metadata and references, lock/compress logs safely with integrity
+  verification, and preserve source files on failed compression. The residual
+  non-atomic race is documented below.
+- **Explicit protection fixes.** Anonymous-volume protection can no longer be
+  bypassed by a disposable container: explicit, shared, persistent, pinned,
+  restart-policy and unclassified protections always win. Reports and inventory
+  include structured `protected_reason_categories` alongside human reasons.
+- **Isolated real-Docker integration coverage.** The test suite includes a
+  real private `dockerd` integration harness (temporary socket/data/exec roots,
+  never the host daemon for mutations) that reproduces abandoned agent-created
+  PostgreSQL/Redis raw-Docker and Compose workloads, volumes, images, resumable
+  conversations, races and fail-closed cases. It skips cleanly when local Docker
+  images/prerequisites are unavailable.
 - **Verified disposable volumes only.** Named persistent/unclassified volumes
   are protected. Anonymous or explicitly disposable test volumes require a
   completed task (or verified same-instance inventory history / idle-host
@@ -157,9 +186,11 @@ The installer:
    `/opt/t3-maintenance/backups/`;
 3. stops the timer and service and verifies both are inactive;
 4. installs the package and rewrites the units;
-5. starts and enables the timer, then runs an installed-entrypoint health check;
-6. on any failure, restores the prior files and the recorded timer/service state,
-   and reports where the backup was preserved.
+5. installs attribution wrappers under `<base>/agent-bin` if they can be
+   created safely (PATH and the T3 service environment are not modified);
+6. starts and enables the timer, then runs an installed-entrypoint health check;
+7. on any failure, restores the prior files, wrappers and recorded timer/service
+   state, and reports where the backup was preserved.
 
 It is idempotent. An existing `config.json`, ownership registry and report
 history are preserved.
@@ -369,10 +400,58 @@ defaults. The original config is backed up by the installer before rewriting.
 Enabling dedicated mode is a deliberate operator edit after reviewing
 `status`, `audit` and `cleanup --dry-run`.
 
+## Task attribution wrappers (optional PATH activation)
+
+T3 Code exports `T3CODE_THREAD_ID` to agent/terminal children. Some provider
+runtimes, such as a shared OpenCode server, launch tools without that variable
+but export `OPENCODE_SESSION_ID`; T3's read-only state database maps that native
+session id uniquely back to a conversation. The installer creates two wrapper
+files under `/opt/t3-maintenance/agent-bin/` (`docker` and `docker-compose`) but
+does **not** modify PATH or the T3 service environment.
+
+To activate attribution for task-created resources, prepend that directory to
+`PATH` in the T3 Code service and/or agent/terminal environment before
+`/usr/bin`, then verify:
+
+```sh
+sudo t3-maintenance attribution
+```
+
+The wrappers:
+
+- inject `<label_prefix>.task-id` and `<label_prefix>.provenance`
+  (`cli-wrapper` or `compose-wrapper`) on container/network/volume create and
+  build actions; non-create commands pass through unchanged;
+- pre-create a missing named volume with matching labels before raw
+  `docker run/create` so the daemon uses that labelled volume; an existing
+  volume is never modified or relabeled;
+- for Compose `up/create/run`, resolve `docker compose config --format json`,
+  generate a temporary override that adds the labels to services and managed
+  (non-external) volumes/networks, preserve explicit/auto-discovered compose
+  files and global options, then execute the real Docker CLI;
+- pass the original command untouched when no task can be resolved or when
+  attribution is ambiguous; conflicting existing task/provenance labels fail
+  with a non-zero wrapper error instead of guessing;
+- never delete anything. Labels are attribution evidence only. A named volume
+  with only wrapper task/provenance labels remains protected until it carries
+  an explicit disposable/test role or is adopted for a completed task.
+
+An optional locked Docker event ledger (`state/provenance-events.json`) can be
+populated from sanitized, wrapper-labelled Docker events by the provenance API.
+It is audit evidence, not required for attribution, and raw unlabelled events
+are skipped. If PATH activation is not possible, or a resource was created by an
+external/non-T3 process or its worktree mount is gone, automatic attribution may
+be impossible: use explicit `adopt` with the exact resource and completed task
+(or mark an intentional keep with a protected role/`disposable=false`). A
+container with no labels and no verified worktree/scratch mount is only treated
+as disposable on a proven idle host when explicit disposable proof exists;
+otherwise it stays protected.
+
 ## Commands
 
 ```sh
 sudo t3-maintenance status                 # compact JSON status
+sudo t3-maintenance attribution            # wrapper PATH status, ledger and manual guidance
 sudo t3-maintenance audit                  # full inventory; persists a private report
 sudo t3-maintenance resources              # ownership registry and Docker decisions
 sudo t3-maintenance cleanup --dry-run      # plan only, no mutations
@@ -432,7 +511,8 @@ every Docker resource.
 
 Resource association uses reliable evidence only:
 
-- ownership labels or an adopted registry record;
+- ownership labels (including transparent wrapper task-id/provenance labels) or
+  an adopted registry record;
 - task worktree/scratch bind mounts or compose `working_dir` matching verified
   T3 thread worktrees;
 - volumes attached to a task-associated container;
@@ -491,7 +571,14 @@ Host lifecycle stages maintain:
 Every filesystem mutation re-validates the target just before deletion:
 symlink/ancestor checks, managed-root containment, protected/excluded path
 checks, instance token and mtime/size/size re-check, and fresh reference
-re-evaluation for runtime/browser resources. One Docker revalidation failure
+re-evaluation for runtime/browser resources. Cache/log cleanup inspects `/proc`
+for same-UID activity, protects active/open/downloading/partial entries and
+fails closed when activity cannot be determined; when maintenance runs
+unprivileged, other-UID processes are outside the scanner's visibility and are
+a documented limitation (root scans all UIDs). Log compression uses
+`O_NOFOLLOW`/`fstat`, non-blocking `flock`, CRC+size round-trip decompression
+verification, directory fsync before unlinking the source, and removes a partial
+target while preserving the source on failure. One Docker revalidation failure
 blocks all remaining Docker actions in the sweep.
 
 ## Ownership model
@@ -669,6 +756,14 @@ disabled capability or exclusion also makes a category report-only.
   re-inspected. A failed revalidation or resource recheck blocks every remaining
   Docker and BuildKit action for that sweep. Independent stages such as
   `uv-cache` may still run.
+- Dedicated Docker cleanup also performs a fresh T3 authorization immediately
+  before stop/removal and a post-mutation recheck. If the task resumes or an
+  idle-host reconciliation becomes non-idle after a mutation, remaining
+  destructive Docker actions (including dependent volume cleanup) are blocked
+  for that sweep. There is no atomic synchronization with T3/agents: a resume
+  in the final read-to-stop window can receive the graceful stop; post-stop
+  reassessment validates fresh T3 state before removal, and volume cleanup
+  re-reads T3/registry/Docker before deciding.
 - Host-wide BuildKit pruning additionally requires a verified local Docker
   driver builder whose endpoint is the verified daemon, a healthy registry and
   T3 snapshot, a successful fresh inventory and
@@ -714,7 +809,17 @@ disabled capability or exclusion also makes a category report-only.
   volume attachments. A misconfigured shared bind mount or unknown task fails
   closed. Unassociated resources are only reconciled on a proven idle host and
   only with explicit disposable proof (except idle unused non-builtin
-  networks/unreferenced images past retention).
+  networks/unreferenced images past retention). Automatic wrapper attribution
+  requires the wrapper directory to be ahead of `/usr/bin` on PATH; resources
+  created outside that environment, or whose worktree evidence is gone, need
+  manual adoption/classification or stay protected.
+- No atomic synchronization exists between maintenance and T3/agents or other
+  processes. Resume races are bounded by fresh authorization, graceful
+  stop/reassessment and post-mutation blocking, not eliminated; a resume in the
+  final read-to-stop interval can observe a graceful stop. Host `/proc` activity
+  inspection covers all UIDs when running as root and same-UID processes when
+  unprivileged; unprivileged runs cannot inspect other-UID activity, which
+  remains a documented limitation.
 - Dedicated mode is not a general host cleaner. It does not manage system
   packages, arbitrary directories, user data, credentials, databases outside its
   classified lifecycle, or caches owned by other users.
@@ -751,9 +856,14 @@ shellcheck install.sh uninstall.sh rollback.sh
 python3 scripts/scan_secrets.py
 ```
 
-CI runs the suite on Python 3.9 through 3.13. Tests use temporary directories,
-fake Docker/git/cache commands and isolated SQLite fixtures. They never contact
-the live Docker daemon destructively.
+CI runs the suite on Python 3.9 through 3.13. Unit tests use temporary
+directories, fake Docker/git/cache commands and isolated SQLite fixtures. The
+`tests/test_docker_integration.py` suite additionally starts a private
+`dockerd` on a temporary Unix socket/data/exec root, loads locally available
+Redis/PostgreSQL images exported read-only from the host image store, and runs
+real workload/reclamation/race scenarios against only that disposable daemon.
+It skips cleanly when Linux/root/dockerd/images are unavailable and never
+mutates the host Docker daemon's resources.
 
 See [`docs/architecture.md`](docs/architecture.md),
 [`docs/safety.md`](docs/safety.md) and [`docs/operations.md`](docs/operations.md)

@@ -859,12 +859,14 @@ class Image:
     age_hours: float | None = None
     container_references: list = field(default_factory=list)
     instance_token: str | None = None
+    last_tag_time: str | None = None
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
             "tags": self.tags,
             "created": self.created,
+            "last_tag_time": self.last_tag_time,
             "size_bytes": self.size_bytes,
             "labels": self.labels,
             "ownership": self.ownership.to_dict() if self.ownership else None,
@@ -1032,6 +1034,8 @@ def inspect_images(
         if not isinstance(config_raw, dict):
             raise DockerError("docker image inspect returned malformed Config")
         labels = _labels(config_raw.get("Labels"))
+        metadata = raw.get("Metadata")
+        last_tag = metadata.get("LastTagTime") if isinstance(metadata, dict) else None
         size = raw.get("Size")
         item = Image(
             id=raw["Id"],
@@ -1040,8 +1044,20 @@ def inspect_images(
             size_bytes=size if type(size) is int and size >= 0 else None,
             labels=labels,
             container_references=list(used.get(raw["Id"], [])),
+            last_tag_time=last_tag if isinstance(last_tag, str) and last_tag else None,
         )
-        item.age_hours = age_hours(item.created)
+        # BuildKit may preserve the base image's config Created timestamp even
+        # when the image was just built. The daemon's LastTagTime is the more
+        # recent freshness signal and must reset retention conservatively.
+        ages = [
+            value
+            for value in (
+                age_hours(item.created),
+                age_hours(item.last_tag_time),
+            )
+            if value is not None
+        ]
+        item.age_hours = min(ages) if ages else None
         item.instance_token = instance_token("image", raw)
         item.ownership = resolve_ownership(
             "image",

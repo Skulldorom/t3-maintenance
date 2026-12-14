@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import os
 import re
 import shutil
 import stat
+import zlib
 from pathlib import Path
 
 from . import caches, config
@@ -94,6 +96,505 @@ def _du_kib(path: Path, runner=None, *, allow_missing: bool = True) -> int:
     return int(parts[0])
 
 
+PROC_ROOT = Path("/proc")
+PROC_IGNORED_ERRNOS = {2, 3, 20}  # ENOENT, ESRCH, ENOTDIR
+
+
+class _ActivityScanner:
+    """Best-effort /proc inspection with fail-closed unknown reporting.
+
+    When maintenance runs as root every UID is inspected. An unprivileged
+    maintenance process cannot inspect another UID's /proc entries; those are
+    counted as skipped (a documented limitation for unprivileged runs). Any
+    process we select but fail to inspect, or a missing /proc table, makes the
+    result ``known=False`` so callers fail closed.
+    """
+
+    def __init__(self, proc_root: Path | None = None, exclude_pids=None):
+        self.root = Path(proc_root) if proc_root is not None else PROC_ROOT
+        self.exclude_pids = {
+            int(pid) for pid in (exclude_pids or []) if isinstance(pid, int)
+        }
+        self.euid = os.geteuid()
+        self.processes = []
+        self.error = None
+        self.known = True
+        self.skipped_other_uid = 0
+        self._load()
+
+    def _unknown(self, message: str) -> None:
+        if self.known:
+            self.known = False
+            self.error = message
+
+    def _read_optional(self, path: Path) -> bytes | None:
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            if exc.errno in PROC_IGNORED_ERRNOS:
+                return None
+            self._unknown(f"{path} could not be inspected: {exc}")
+            return None
+
+    def _load(self) -> None:
+        try:
+            entries = list(self.root.iterdir())
+        except OSError as exc:
+            self._unknown(f"process table {self.root} could not be inspected: {exc}")
+            return
+        for entry in sorted(entries, key=lambda item: item.name):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in self.exclude_pids:
+                continue
+            try:
+                info = entry.stat()
+            except OSError as exc:
+                if exc.errno in PROC_IGNORED_ERRNOS:
+                    continue
+                self._unknown(f"process {pid} metadata could not be inspected: {exc}")
+                continue
+            if self.euid != 0 and info.st_uid != self.euid:
+                self.skipped_other_uid += 1
+                continue
+            candidates = []
+            for label, child in (("cwd", "cwd"), ("exe", "exe")):
+                try:
+                    link = os.readlink(entry / child)
+                except OSError as exc:
+                    if exc.errno not in PROC_IGNORED_ERRNOS:
+                        self._unknown(
+                            f"process {pid} {label} could not be inspected: {exc}"
+                        )
+                    continue
+                normalized = _normalize_process_path(link)
+                if normalized is not None:
+                    candidates.append((label, normalized))
+            try:
+                descriptors = list((entry / "fd").iterdir())
+            except OSError as exc:
+                if exc.errno not in PROC_IGNORED_ERRNOS:
+                    self._unknown(
+                        f"process {pid} file descriptors could not be inspected: {exc}"
+                    )
+                descriptors = []
+            for descriptor in descriptors:
+                try:
+                    link = os.readlink(descriptor)
+                except OSError as exc:
+                    if exc.errno in PROC_IGNORED_ERRNOS:
+                        continue
+                    self._unknown(
+                        f"process {pid} file descriptor could not be inspected: {exc}"
+                    )
+                    continue
+                normalized = _normalize_process_path(link)
+                if normalized is not None:
+                    candidates.append(("fd", normalized))
+            map_raw = self._read_optional(entry / "maps")
+            if map_raw:
+                for line in map_raw.decode("utf-8", "replace").splitlines():
+                    fields = line.split(maxsplit=5)
+                    if len(fields) == 6:
+                        normalized = _normalize_process_path(fields[5].strip())
+                        if normalized is not None:
+                            candidates.append(("mmap", normalized))
+            cmd_raw = self._read_optional(entry / "cmdline")
+            if cmd_raw:
+                for part in cmd_raw.split(b"\0"):
+                    if not part:
+                        continue
+                    try:
+                        token = part.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    normalized = _normalize_process_path(token)
+                    if normalized is not None:
+                        candidates.append(("cmdline", normalized))
+            deduped = {}
+            for via, candidate in candidates:
+                deduped.setdefault(str(candidate), (via, candidate))
+            self.processes.append((pid, list(deduped.values())))
+
+    def find(self, targets) -> list[dict]:
+        lookup = {}
+        normalized_targets = []
+        for item in targets or []:
+            if not item:
+                continue
+            try:
+                target = Path(item).absolute()
+            except (OSError, RuntimeError):
+                continue
+            if str(target) in lookup:
+                continue
+            lookup[str(target)] = target
+            normalized_targets.append(target)
+        if not normalized_targets:
+            return []
+        active = []
+        seen = set()
+        for pid, candidates in self.processes:
+            for via, candidate in candidates:
+                matched = None
+                current = candidate
+                while True:
+                    matched = lookup.get(str(current))
+                    if matched is not None:
+                        break
+                    parent = current.parent
+                    if parent == current:
+                        break
+                    current = parent
+                if matched is None:
+                    continue
+                key = (str(matched), pid, via, str(candidate))
+                if key in seen:
+                    continue
+                seen.add(key)
+                active.append(
+                    {
+                        "target": str(matched),
+                        "pid": pid,
+                        "via": via,
+                        "candidate": str(candidate),
+                    }
+                )
+        return active
+
+
+def _normalize_process_path(value: str) -> Path | None:
+    if not isinstance(value, str) or not value.startswith("/"):
+        return None
+    if value.endswith(" (deleted)"):
+        value = value[: -len(" (deleted)")]
+    if not value.startswith("/"):
+        return None
+    try:
+        return Path(value).absolute()
+    except (OSError, RuntimeError):
+        return None
+
+
+def path_activity(paths, *, proc_root: Path | None = None, exclude_pids=None) -> dict:
+    """Inspect /proc for processes using any target path.
+
+    Returns ``{"known": bool, "error": str|None, "active": [...],
+    "skipped_other_uid": int}``. Inability to inspect the process table or a
+    same-UID process marks the result unknown so callers can fail closed.
+    """
+    scanner = _ActivityScanner(proc_root=proc_root, exclude_pids=exclude_pids)
+    active = scanner.find(paths)
+    return {
+        "known": scanner.known,
+        "error": scanner.error,
+        "active": active,
+        "skipped_other_uid": scanner.skipped_other_uid,
+    }
+
+
+def _activity_reasons(scan: dict, target_paths) -> list[str]:
+    if not scan.get("known", False):
+        return [
+            "process activity could not be verified: "
+            + (scan.get("error") or "process table unavailable")
+        ]
+    keys = {str(Path(item).absolute()) for item in target_paths if item}
+    matches = [item for item in scan.get("active", []) if item.get("target") in keys]
+    if not matches:
+        return []
+    pids = sorted({item["pid"] for item in matches})
+    via = sorted({item["via"] for item in matches})
+    return [
+        "path is in use by active process(es) "
+        + ", ".join(str(pid) for pid in pids[:5])
+        + " via "
+        + ", ".join(via)
+    ]
+
+
+def target_activity(
+    path, *, proc_root: Path | None = None, exclude_pids=None
+) -> tuple[bool, list[str]]:
+    """Return (is_protected, reasons) for one target using fresh /proc data."""
+    target = Path(path).absolute()
+    scan = path_activity([target], proc_root=proc_root, exclude_pids=exclude_pids)
+    reasons = _activity_reasons(scan, [target])
+    return bool(reasons), reasons
+
+
+def _activity_protection(scan: dict, target) -> list[str]:
+    target_path = Path(target).absolute()
+    return _activity_reasons(scan, [target_path])
+
+
+def action_activity_reasons(
+    action: dict, *, proc_root: Path | None = None
+) -> list[str]:
+    """Return protection reasons from fresh process activity for an action."""
+    path = action.get("path")
+    if not path:
+        return []
+    if action.get("action") == "command":
+        # Native commands such as ``uv cache prune`` use their own lock and
+        # are concurrency-safe by design; activity does not gate them.
+        return []
+    protected, reasons = target_activity(
+        path, proc_root=proc_root, exclude_pids={os.getpid()}
+    )
+    return reasons if protected else []
+
+
+def _action_shape(action: dict) -> tuple[str, str]:
+    kind = action.get("kind")
+    if kind == "cache":
+        prefix = "path" if action.get("action") == "command" else "entry"
+    elif kind == "log":
+        prefix = "file"
+    elif kind == "runtime":
+        prefix = "dir"
+    elif kind == "browser":
+        prefix = "dir"
+    else:
+        prefix = "path"
+    return str(kind or ""), prefix
+
+
+def action_integrity_problems(
+    action: dict, cfg: dict, *, check_activity: bool = True, runner=None
+) -> list[str]:
+    """Defense-in-depth revalidation immediately before a host mutation."""
+    path = Path(action.get("path") or "")
+    root = Path(action.get("root") or "")
+    if not str(path) or not str(root):
+        return ["host action is missing a target or managed root"]
+    if not path.exists() and not path.is_symlink():
+        return ["target no longer exists"]
+    kind, prefix = _action_shape(action)
+    if kind == "log":
+        if path.is_symlink() or not path.is_file():
+            return ["log file changed or is not a regular file"]
+        if path.name in ACTIVE_LOG_NAMES and not ROTATED_LOG.search(path.name):
+            return ["active log file is never compressed or removed"]
+    else:
+        if path.is_symlink():
+            return ["refusing symlinked target"]
+    try:
+        _assert_safe_target(path, root, cfg)
+        info = path.lstat()
+    except OSError as exc:
+        return [str(exc)]
+    except MaintenanceError as exc:
+        return [str(exc)]
+    expected_token = f"{prefix}:{path}:{info.st_dev}:{info.st_ino}"
+    if action.get("instance_token") and action.get("instance_token") != expected_token:
+        return ["resource instance changed since planning"]
+    if action.get("source_mtime_ns") is not None and info.st_mtime_ns != action.get(
+        "source_mtime_ns"
+    ):
+        return ["resource changed since planning"]
+    if action.get("source_size_bytes") is not None and info.st_size != action.get(
+        "source_size_bytes"
+    ):
+        return ["resource changed since planning"]
+    if (
+        kind in {"cache", "runtime", "browser"}
+        and action.get("action") == "delete"
+        and action.get("size_bytes") is not None
+    ):
+        try:
+            current_size = _du_kib(path, runner) * KIB
+        except MaintenanceError as exc:
+            noun = {
+                "cache": "cache entry",
+                "runtime": "runtime version",
+                "browser": "browser installation",
+            }.get(kind, "resource")
+            return [f"{noun} could not be re-measured: {exc}"]
+        if current_size != action.get("size_bytes"):
+            noun = {
+                "cache": "cache entry",
+                "runtime": "runtime version",
+                "browser": "browser installation",
+            }.get(kind, "resource")
+            return [f"{noun} size changed since planning"]
+    if check_activity:
+        reasons = action_activity_reasons(action)
+        if reasons:
+            return reasons
+    return []
+
+
+def _remove_target(path: Path, root: Path, cfg: dict) -> tuple[bool, str]:
+    try:
+        _assert_safe_target(path, root, cfg)
+        path = Path(path)
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        return True, ""
+    except (MaintenanceError, OSError) as exc:
+        return False, str(exc)
+
+
+def _fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _compress_log(
+    path: Path, root: Path, cfg: dict, action: dict | None = None
+) -> tuple[bool, str, int, int]:
+    path = Path(path)
+    target = Path(str(path) + ".gz")
+    created = False
+    target_identity = None
+    source_fd = None
+    try:
+        details = dict(action or {})
+        details.setdefault("kind", "log")
+        details.setdefault("path", str(path))
+        details.setdefault("root", str(root))
+        details.setdefault("action", "compress")
+        problems = action_integrity_problems(details, cfg)
+        if problems:
+            return False, "; ".join(problems), 0, 0
+        if target.exists() or target.is_symlink():
+            return False, f"compressed target already exists: {target}", 0, 0
+        source_flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            source_flags |= os.O_NOFOLLOW
+        source_fd = os.open(path, source_flags)
+        source_info = os.fstat(source_fd)
+        if not stat.S_ISREG(source_info.st_mode):
+            raise MaintenanceError(f"log source is not a regular file: {path}")
+        try:
+            fcntl.flock(source_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise MaintenanceError(f"log file is locked or active: {exc}")
+        before = source_info.st_size
+        source_mtime_ns = source_info.st_mtime_ns
+        target_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            target_flags |= os.O_NOFOLLOW
+        target_fd = os.open(target, target_flags, 0o600)
+        created = True
+        target_identity = os.fstat(target_fd)
+        crc = 0
+        total = 0
+        with (
+            os.fdopen(os.dup(source_fd), "rb") as source,
+            os.fdopen(target_fd, "wb") as raw_dest,
+        ):
+            with gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw_dest, compresslevel=6
+            ) as dest:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+                    dest.write(chunk)
+            raw_dest.flush()
+            os.fsync(raw_dest.fileno())
+            os.fchmod(raw_dest.fileno(), 0o600)
+        if total != before:
+            raise MaintenanceError("log file changed while it was being compressed")
+        # Verify the compressed target decompresses to the exact source bytes.
+        verify_size = 0
+        verify_crc = 0
+        with gzip.open(target, "rb") as check:
+            while True:
+                chunk = check.read(1024 * 1024)
+                if not chunk:
+                    break
+                verify_size += len(chunk)
+                verify_crc = zlib.crc32(chunk, verify_crc) & 0xFFFFFFFF
+        if verify_size != total or verify_crc != crc:
+            raise MaintenanceError("compressed log verification failed")
+        target_now = target.lstat()
+        if (
+            stat.S_ISLNK(target_now.st_mode)
+            or not stat.S_ISREG(target_now.st_mode)
+            or target_now.st_dev != target_identity.st_dev
+            or target_now.st_ino != target_identity.st_ino
+        ):
+            raise MaintenanceError("compressed log target changed during compression")
+        # Revalidate the source path and activity immediately before unlink.
+        source_after = os.fstat(source_fd)
+        path_after = path.lstat()
+        if (
+            source_after.st_dev != source_info.st_dev
+            or source_after.st_ino != source_info.st_ino
+            or path_after.st_dev != source_info.st_dev
+            or path_after.st_ino != source_info.st_ino
+            or source_after.st_size != before
+            or source_after.st_mtime_ns != source_mtime_ns
+            or path_after.st_size != before
+            or path_after.st_mtime_ns != source_mtime_ns
+        ):
+            raise MaintenanceError("log file changed during compression; source kept")
+        protected, reasons = target_activity(path, exclude_pids={os.getpid()})
+        if protected:
+            raise MaintenanceError(
+                "log file became active during compression; source kept: "
+                + "; ".join(reasons)
+            )
+        if details.get("source_size_bytes") is not None and before != details.get(
+            "source_size_bytes"
+        ):
+            raise MaintenanceError("log size changed during compression; source kept")
+        if details.get("source_mtime_ns") is not None and (
+            source_mtime_ns != details.get("source_mtime_ns")
+        ):
+            raise MaintenanceError("log mtime changed during compression; source kept")
+        _fsync_directory(path.parent)
+        path.unlink()
+        created = False
+        after = target_now.st_size
+        try:
+            _fsync_directory(path.parent)
+        except OSError:
+            # The compressed target was already fsynced and directory-durable
+            # before unlink; a final fsync failure cannot restore the source.
+            pass
+        return True, "", before, after
+    except (MaintenanceError, OSError, EOFError, zlib.error) as exc:
+        message = str(exc)
+        if created and target_identity is not None:
+            try:
+                current = target.lstat()
+                if (
+                    not stat.S_ISLNK(current.st_mode)
+                    and stat.S_ISREG(current.st_mode)
+                    and current.st_dev == target_identity.st_dev
+                    and current.st_ino == target_identity.st_ino
+                ):
+                    target.unlink()
+                elif target.exists() or target.is_symlink():
+                    message += f"; unexpected target retained at {target}"
+            except OSError as cleanup_exc:
+                message += f"; could not remove partial target ({cleanup_exc})"
+        elif created and (target.exists() or target.is_symlink()):
+            message += f"; partial target retained at {target}"
+        return False, message, 0, 0
+    finally:
+        if source_fd is not None:
+            try:
+                os.close(source_fd)
+            except OSError:
+                pass
+
+
 def _assert_safe_target(path: Path, root: Path, cfg: dict) -> None:
     path = Path(path).absolute()
     root = Path(root).absolute()
@@ -153,51 +654,74 @@ def _assert_safe_target(path: Path, root: Path, cfg: dict) -> None:
             raise MaintenanceError(f"refusing broad protected root: {path}")
 
 
-def _remove_target(path: Path, root: Path, cfg: dict) -> tuple[bool, str]:
+def _quarantine_remove(action: dict, cfg: dict, *, runner=None) -> tuple[bool, str]:
+    """Guard, move out of the live namespace, re-check, then remove.
+
+    Renaming prevents new path-based opens while final process-activity and
+    inode checks run. If those checks fail before deletion starts the target
+    is moved back to its original path; if deletion itself fails partway the
+    remaining bytes stay at the quarantine path and are reported.
+    """
+    path = Path(action.get("path") or "")
+    problems = action_integrity_problems(action, cfg, runner=runner)
+    if problems:
+        return False, "; ".join(problems)
     try:
-        _assert_safe_target(path, root, cfg)
-        path = Path(path)
-        if path.is_dir():
-            shutil.rmtree(path)
+        before = path.lstat()
+    except OSError as exc:
+        return False, str(exc)
+    quarantine = path.with_name(
+        f".t3-maintenance-quarantine-{os.getpid()}-{os.urandom(8).hex()}"
+    )
+    try:
+        if quarantine.exists() or quarantine.is_symlink():
+            return False, f"quarantine path already exists: {quarantine}"
+        os.rename(path, quarantine)
+    except OSError as exc:
+        return False, f"could not move target to quarantine: {exc}"
+    deletion_started = False
+    try:
+        info = quarantine.lstat()
+        if info.st_dev != before.st_dev or info.st_ino != before.st_ino:
+            raise MaintenanceError("target identity changed during quarantine")
+        scan = path_activity([path, quarantine], exclude_pids={os.getpid()})
+        reasons = []
+        if not scan.get("known", False):
+            reasons.append(
+                "process activity could not be verified before removal: "
+                + (scan.get("error") or "process table unavailable")
+            )
         else:
-            path.unlink()
+            keys = {str(path.absolute()), str(quarantine.absolute())}
+            matches = [
+                item for item in scan.get("active", []) if item.get("target") in keys
+            ]
+            if matches:
+                pids = sorted({item["pid"] for item in matches})
+                reasons.append(
+                    "target became active before removal: process(es) "
+                    + ", ".join(str(pid) for pid in pids[:5])
+                )
+        if reasons:
+            raise MaintenanceError("; ".join(reasons))
+        deletion_started = True
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(quarantine)
+        else:
+            quarantine.unlink()
         return True, ""
     except (MaintenanceError, OSError) as exc:
-        return False, str(exc)
-
-
-def _compress_log(path: Path, root: Path, cfg: dict) -> tuple[bool, str, int, int]:
-    target = Path(str(path) + ".gz")
-    created = False
-    try:
-        _assert_safe_target(path, root, cfg)
-        if target.exists() or target.is_symlink():
-            return False, f"compressed target already exists: {target}", 0, 0
-        before = path.stat().st_size
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(target, flags, 0o600)
-        created = True
-        with open(path, "rb") as source, os.fdopen(fd, "wb") as raw_dest:
-            with gzip.GzipFile(
-                filename="", mode="wb", fileobj=raw_dest, compresslevel=6
-            ) as dest:
-                shutil.copyfileobj(source, dest, length=1024 * 1024)
-            raw_dest.flush()
-            os.fsync(raw_dest.fileno())
-            os.fchmod(raw_dest.fileno(), 0o600)
-        after = target.stat().st_size
-        path.unlink()
-        created = False
-        return True, "", before, after
-    except (MaintenanceError, OSError) as exc:
-        if created:
+        message = str(exc)
+        if not deletion_started:
             try:
-                target.unlink()
-            except OSError:
-                pass
-        return False, str(exc), 0, 0
+                if quarantine.exists() or quarantine.is_symlink():
+                    os.rename(quarantine, path)
+            except OSError as restore_exc:
+                message += f"; restore failed ({restore_exc}); retained at {quarantine}"
+        else:
+            if quarantine.exists() or quarantine.is_symlink():
+                message += f"; remaining data retained at {quarantine}"
+        return False, message
 
 
 # ---------------------------------------------------------------------------
@@ -477,11 +1001,30 @@ def _entries_cleanup_plan(
                 "reason": "",
             }
         )
+    if measured:
+        scan = path_activity(
+            [str(item["child"]) for item in measured],
+            exclude_pids={os.getpid()},
+        )
+        if not scan.get("known", False):
+            entry["activity_error"] = (
+                "cache process activity could not be verified: "
+                + (scan.get("error") or "process table unavailable")
+            )
+            return []
+        active = {match["target"] for match in scan.get("active", [])}
+        for item in measured:
+            if str(item["child"].absolute()) in active:
+                item["protected"] = True
+                item["protected_reason"] = "cache entry is in use by an active process"
     selected_keys = set()
     selected = []
     # Old entries are removed after retention regardless of budget.
     keep = []
     for item in measured:
+        if item.get("protected"):
+            keep.append(item)
+            continue
         if now_ts - item["mtime"] >= retention_hours * 3600:
             item["reason"] = (
                 f"{entry.get('resource')} entry older than {retention_hours}h retention"
@@ -497,6 +1040,8 @@ def _entries_cleanup_plan(
     # retained when under budget).
     if budget_bytes and remaining > budget_bytes:
         for item in sorted(keep, key=lambda row: (row["mtime"], row["child"].name)):
+            if item.get("protected"):
+                continue
             if item["child"] in selected_keys:
                 continue
             item["reason"] = (
@@ -595,18 +1140,46 @@ def plan_cache_actions(
 
 def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, dict]:
     if action.get("action") == "command":
-        proc = runner(action.get("command"), timeout=600)
+        path = Path(action.get("cache_path") or action.get("path") or "")
+        try:
+            if not path.exists() and not path.is_symlink():
+                return False, "cache path no longer exists", {"path": str(path)}
+            if path.is_symlink() or not path.is_dir():
+                return (
+                    False,
+                    "cache path changed or is not a real directory",
+                    {"path": str(path)},
+                )
+            _assert_safe_target(path, path.parent, cfg)
+            info = path.lstat()
+            token = f"path:{path}:{info.st_dev}:{info.st_ino}"
+            if action.get("instance_token") and action.get("instance_token") != token:
+                return (
+                    False,
+                    "cache directory instance changed since planning",
+                    {"path": str(path)},
+                )
+        except (MaintenanceError, OSError) as exc:
+            return False, str(exc), {"path": str(path)}
+        key = action.get("key") or action.get("id")
+        expected = NATIVE_CACHE_COMMANDS.get(key)
+        command = action.get("command")
+        if not expected or not isinstance(command, list) or list(command) != expected:
+            return False, "native cache command is not verified", {"path": str(path)}
+        proc = runner(command, timeout=600)
         ok = proc.returncode == 0
         return (
             ok,
             failure(proc) if not ok else "",
-            {"command": " ".join(action.get("command", []))},
+            {
+                "command": " ".join(command),
+                "strategy": "native-locked-command",
+            },
         )
     if action.get("action") == "delete":
         path = Path(action["path"])
-        root = Path(action["root"])
-        ok, error = _remove_target(path, root, cfg)
-        return ok, error, {"path": str(path)}
+        ok, error = _quarantine_remove(action, cfg, runner=runner)
+        return ok, error, {"path": str(path), "strategy": "guarded-quarantine-delete"}
     return False, "unknown cache action", {}
 
 
@@ -715,6 +1288,41 @@ def log_inventory(cfg: dict, runner=None, *, now=None) -> dict:
                     ),
                 }
             )
+    scan_targets = [item["path"] for item in files if not item.get("protected")]
+    scan = path_activity(scan_targets, exclude_pids={os.getpid()})
+    active_by_target: dict[str, list[int]] = {}
+    for match in scan.get("active", []):
+        active_by_target.setdefault(match["target"], []).append(match["pid"])
+    for item in files:
+        if item.get("protected"):
+            continue
+        reasons = list(item.get("protected_reasons") or [])
+        key = str(Path(item["path"]).absolute())
+        if not scan.get("known", False):
+            unknown = "log process activity could not be verified: " + (
+                scan.get("error") or "process table unavailable"
+            )
+            reasons.append(unknown)
+            item["activity_unknown"] = True
+        elif key in active_by_target:
+            pids = sorted(set(active_by_target[key]))
+            reasons.append(
+                "log file is in use by active process(es) "
+                + ", ".join(str(pid) for pid in pids[:5])
+            )
+            item["in_use"] = True
+        if reasons:
+            item["protected"] = True
+            item["protected_reasons"] = reasons
+            item.setdefault("active", False)
+        else:
+            item["in_use"] = False
+    if not scan.get("known", False):
+        errors.append(
+            "log process activity could not be verified: "
+            + (scan.get("error") or "process table unavailable")
+        )
+    protected_total = sum(item["size_bytes"] for item in files if item.get("protected"))
     return {
         "ok": not errors,
         "roots": [str(root) for root in roots],
@@ -727,6 +1335,7 @@ def log_inventory(cfg: dict, runner=None, *, now=None) -> dict:
         "managed_kib": (total - protected_total) // KIB,
         "managed_human": human_kib((total - protected_total) / KIB),
         "max_total_mib": cfg.get("dedicated", {}).get("log_max_total_mib", 256),
+        "activity_verified": bool(scan.get("known", False)),
         "error": "; ".join(errors[:3]) if errors else None,
         "report_only": False,
     }
@@ -898,10 +1507,10 @@ def execute_log_action(action: dict, cfg: dict) -> tuple[bool, str, dict]:
     root = Path(action["root"])
     action_type = action.get("action")
     if action_type == "delete":
-        ok, error = _remove_target(path, root, cfg)
-        return ok, error, {"path": str(path)}
+        ok, error = _quarantine_remove(action, cfg)
+        return ok, error, {"path": str(path), "strategy": "guarded-quarantine-delete"}
     if action_type == "compress":
-        ok, error, before, after = _compress_log(path, root, cfg)
+        ok, error, before, after = _compress_log(path, root, cfg, action)
         return (
             ok,
             error,
@@ -909,6 +1518,7 @@ def execute_log_action(action: dict, cfg: dict) -> tuple[bool, str, dict]:
                 "path": str(path),
                 "bytes_before": before,
                 "bytes_after": after,
+                "strategy": "locked-verified-compression",
             },
         )
     return False, "unknown log action", {}
@@ -1026,6 +1636,19 @@ def runtime_inventory(
             "kept_versions": [],
             "error": f"could not list runtime versions: {exc}",
         }
+    version_activity = path_activity(
+        [str(child) for child in version_dirs],
+        proc_root=proc_root,
+        exclude_pids={os.getpid()},
+    )
+    active_versions: dict[str, list[int]] = {}
+    for match in version_activity.get("active", []):
+        active_versions.setdefault(match["target"], []).append(match["pid"])
+    if not version_activity.get("known", False):
+        errors.append(
+            "runtime process activity could not be verified: "
+            + (version_activity.get("error") or "process table unavailable")
+        )
     keep = max(2, int(cfg.get("dedicated", {}).get("runtime_versions_keep", 2)))
     names = [child.name for child in version_dirs]
     kept = set(current)
@@ -1071,6 +1694,17 @@ def runtime_inventory(
             reasons.append("current running T3 runtime version")
         elif child.name in kept:
             reasons.append("retained rollback runtime version")
+        if not version_activity.get("known", False):
+            reasons.append(
+                "runtime process activity could not be verified: "
+                + (version_activity.get("error") or "process table unavailable")
+            )
+        elif str(child.absolute()) in active_versions:
+            pids = sorted(set(active_versions[str(child.absolute())]))
+            reasons.append(
+                "runtime version is in use by active process(es) "
+                + ", ".join(str(pid) for pid in pids[:5])
+            )
         if age_minutes < retention_minutes:
             reasons.append(
                 f"runtime version age {age_minutes:.1f}m is below {retention_minutes}m retention"
@@ -1169,11 +1803,12 @@ def _runtime_action(entry: dict, *, critical: bool = False) -> dict:
     }
 
 
-def execute_runtime_action(action: dict, cfg: dict) -> tuple[bool, str, dict]:
+def execute_runtime_action(
+    action: dict, cfg: dict, runner=None
+) -> tuple[bool, str, dict]:
     path = Path(action["path"])
-    root = Path(action["root"])
-    ok, error = _remove_target(path, root, cfg)
-    return ok, error, {"path": str(path)}
+    ok, error = _quarantine_remove(action, cfg, runner=runner)
+    return ok, error, {"path": str(path), "strategy": "guarded-quarantine-delete"}
 
 
 # ---------------------------------------------------------------------------
@@ -1443,6 +2078,23 @@ def playwright_inventory(
     errors = []
     revision_set = set(refs["revisions"])
     unresolved = bool(refs["unresolved_links"])
+    candidate_children = [
+        child
+        for child in children
+        if child.name != ".links" and not child.is_symlink() and child.is_dir()
+    ]
+    browser_activity = path_activity(
+        [str(child) for child in candidate_children],
+        exclude_pids={os.getpid()},
+    )
+    active_browsers: dict[str, list[int]] = {}
+    for match in browser_activity.get("active", []):
+        active_browsers.setdefault(match["target"], []).append(match["pid"])
+    if not browser_activity.get("known", False):
+        errors.append(
+            "browser process activity could not be verified: "
+            + (browser_activity.get("error") or "process table unavailable")
+        )
     for child in children:
         if child.name == ".links" or child.is_symlink() or not child.is_dir():
             continue
@@ -1468,6 +2120,17 @@ def playwright_inventory(
             )
         if key is None:
             reasons.append("browser directory does not have a readable revision")
+        if not browser_activity.get("known", False):
+            reasons.append(
+                "browser process activity could not be verified: "
+                + (browser_activity.get("error") or "process table unavailable")
+            )
+        elif str(child.absolute()) in active_browsers:
+            pids = sorted(set(active_browsers[str(child.absolute())]))
+            reasons.append(
+                "browser installation is in use by active process(es) "
+                + ", ".join(str(pid) for pid in pids[:5])
+            )
         if age_minutes < retention_minutes:
             reasons.append(
                 f"browser age {age_minutes:.1f}m is below {retention_minutes}m retention"
@@ -1614,11 +2277,12 @@ def _browser_action(entry: dict, *, critical: bool = False) -> dict:
     }
 
 
-def execute_browser_action(action: dict, cfg: dict) -> tuple[bool, str, dict]:
+def execute_browser_action(
+    action: dict, cfg: dict, runner=None
+) -> tuple[bool, str, dict]:
     path = Path(action["path"])
-    root = Path(action["root"])
-    ok, error = _remove_target(path, root, cfg)
-    return ok, error, {"path": str(path)}
+    ok, error = _quarantine_remove(action, cfg, runner=runner)
+    return ok, error, {"path": str(path), "strategy": "guarded-quarantine-delete"}
 
 
 # ---------------------------------------------------------------------------

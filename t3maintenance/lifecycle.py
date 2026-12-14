@@ -7,6 +7,7 @@ from pathlib import Path
 from . import config
 from .docker import BUILTIN_NETWORKS, PROTECTED_ROLES
 from .inventory import exclusion_match
+from .provenance import PROVENANCE_LABEL, VALID_PROVENANCE
 from .util import age_hours, is_within, parse_timestamp, utcnow
 
 DISPOSABLE_ROLES = {
@@ -50,6 +51,204 @@ def _dedupe(values):
     return list(dict.fromkeys(value for value in values if value))
 
 
+_REASON_CATEGORY_PATTERNS = (
+    (
+        "task_activity",
+        ("task protection", "task completed too recently", "task is still live"),
+    ),
+    (
+        "task_unverified",
+        ("T3 state", "task association unverified", "T3 task", "provider session"),
+    ),
+    (
+        "task_association",
+        (
+            "no reliable task association",
+            "associated task",
+            "disagrees with worktree",
+            "belongs to a different task",
+            "disagrees with ownership",
+            "different task",
+            "multiple tasks",
+            "shared by multiple tasks",
+            "shared across tasks",
+            "mounts worktrees from multiple tasks",
+            "mounts a worktree shared",
+            "volume is associated with a different task",
+            "volume is referenced by containers from multiple tasks",
+            "volume is referenced by a container of another task",
+        ),
+    ),
+    (
+        "explicit_protection",
+        (
+            "resource is marked",
+            "protected resource role",
+            "protected resource role:",
+            "resource is pinned",
+            "resource is shared",
+            "resource is not marked disposable",
+            "resource is not proven disposable",
+            "unclassified named volume",
+            "unreferenced anonymous volume",
+            "unreferenced volume",
+            "anonymous volume ownership",
+            "named volume is not explicitly labelled",
+            "image is not proven disposable",
+            "network is not proven disposable",
+            "idle host reconciliation",
+            "host has active tasks",
+            "host is no longer idle",
+            "unassociated volume is protected",
+            "unassociated network is protected",
+            "unassociated image is protected",
+            "unassociated volume requires",
+            "unassociated network requires",
+            "unassociated image requires",
+            "unassociated container",
+            "no reliable task association;",
+        ),
+    ),
+    (
+        "malformed_metadata",
+        (
+            "malformed",
+            "invalid resource role",
+            "unparseable",
+            "unknown",
+            "missing",
+            "could not be verified",
+            "could not be inspected",
+            "unusable",
+            "invalid ",
+            "conflicts with",
+            "conflicting",
+            "provenance",
+            "label disagrees",
+            "ownership record",
+            "ownership",
+            "unsupported",
+        ),
+    ),
+    (
+        "persistent_workload",
+        (
+            "restart policy",
+            "survive-completion",
+            "shared container",
+            "shared container",
+            "persistent",
+            "non-local driver",
+            "built-in",
+            "bind mount covers",
+            "shared scratch root",
+        ),
+    ),
+    (
+        "data_volume",
+        (
+            "mounts volume",
+            "mounts protected volume",
+            "mounts unclassified named volume",
+            "volume ",
+            "volume is still referenced",
+            "volume attachment",
+            "volume uses",
+        ),
+    ),
+    (
+        "reference",
+        (
+            "still referenced by a container",
+            "still has attached containers",
+            "referenced by a container",
+            "attached container",
+            "attached to",
+            "referenced by",
+            "already exists",
+        ),
+    ),
+    (
+        "bind_mount",
+        (
+            "bind mount",
+            "scratch",
+            "project root outside",
+            "worktree",
+            "working_dir",
+        ),
+    ),
+    (
+        "retention",
+        (
+            "age ",
+            "age is unknown",
+            "stopped for",
+            "stopped time",
+            "start time",
+            "activity",
+            "grace",
+            "retention",
+        ),
+    ),
+    (
+        "host_state",
+        (
+            "disk",
+            "daemon",
+            "docker inventory",
+            "Docker inventory",
+            "endpoint",
+            "host_mode",
+            "capability",
+        ),
+    ),
+    (
+        "policy",
+        (
+            "excluded",
+            "exclusion",
+            "configured protected",
+            "protected path",
+            "unsafe",
+            "symlink",
+            "outside the verified",
+            "outside expected root",
+        ),
+    ),
+    (
+        "resource_state",
+        (
+            "status ",
+            "no longer exists",
+            "creation time",
+            "instance identity",
+            "still running",
+            "stop failed",
+            "unexpected",
+        ),
+    ),
+)
+
+
+def reason_category(reason: str) -> str:
+    text = str(reason or "")
+    lowered = text.lower()
+    for category, patterns in _REASON_CATEGORY_PATTERNS:
+        if any(pattern.lower() in lowered for pattern in patterns):
+            return category
+    return "other"
+
+
+def reason_categories(reasons) -> list[str]:
+    return sorted({reason_category(reason) for reason in reasons if reason})
+
+
+def _with_categories(result: dict, reasons: list[str]) -> dict:
+    result["protected_reason_categories"] = reason_categories(reasons)
+    return result
+
+
 def task_proof(snapshot, cfg: dict, task_id: str | None, *, critical: bool = False):
     if not task_id:
         return False, "resource has no verified task association", None
@@ -75,7 +274,7 @@ def task_proof(snapshot, cfg: dict, task_id: str | None, *, critical: bool = Fal
     )
 
 
-def _association_from_labels(item, cfg: dict, snapshot):
+def _association_from_labels(item, cfg: dict, snapshot, *, kind: str | None = None):
     prefix = cfg["ownership"]["label_prefix"]
     labels = item.labels or {}
     ownership = item.ownership
@@ -89,6 +288,7 @@ def _association_from_labels(item, cfg: dict, snapshot):
         "pinned": False,
         "disposable": None,
         "role": None,
+        "provenance": None,
         "reasons": [],
     }
     for label_name, field in (
@@ -145,6 +345,22 @@ def _association_from_labels(item, cfg: dict, snapshot):
             )
     elif result["task_id"] and (snapshot is None or not snapshot.verified):
         result["reasons"].append("T3 state unavailable; task association unverified")
+    provenance = _label(labels, prefix, PROVENANCE_LABEL)
+    if provenance is not None:
+        if len(provenance) > 64 or provenance not in VALID_PROVENANCE:
+            result["reasons"].append(
+                f"malformed or unrecognized {prefix}.{PROVENANCE_LABEL} label; resource protected"
+            )
+        else:
+            result["provenance"] = provenance
+            result["evidence"] = "; ".join(
+                part
+                for part in [
+                    result["evidence"],
+                    f"{prefix}.{PROVENANCE_LABEL}={provenance}",
+                ]
+                if part
+            )
     label_disposable = _label(labels, prefix, "disposable")
     if label_disposable is not None:
         if label_disposable not in {"true", "false"}:
@@ -181,6 +397,30 @@ def _association_from_labels(item, cfg: dict, snapshot):
             # require a verified task completion proof; unassociated resources
             # are only reconciled on a verified idle host.
             result["disposable"] = True
+    if (
+        result["disposable"] is None
+        and kind in {"container", "network", "image"}
+        and cfg.get("host_mode") == "dedicated"
+        and result["provenance"] in {"cli-wrapper", "compose-wrapper"}
+        and result["task_id"]
+        and not result["reasons"]
+    ):
+        # The wrapper is an attribution mechanism, not blind deletion
+        # permission. It proves the container/network/image was created as part
+        # of a T3 task execution; completion/grace, restart policy, data volume,
+        # mount, ownership and explicit protection checks still apply. Named
+        # volumes are deliberately excluded: a Docker volume can hold
+        # persistent database data that is indistinguishable from test data
+        # without an explicit disposable/test role or manual adoption.
+        result["disposable"] = True
+        result["evidence"] = "; ".join(
+            part
+            for part in [
+                result["evidence"],
+                "wrapper-attributed task-scoped resource",
+            ]
+            if part
+        )
     if result["disposable"] is False:
         result["reasons"].append("resource is not marked disposable")
     return result
@@ -283,7 +523,7 @@ def assess_container(
     just_stopped: bool = False,
 ) -> dict:
     now = now or utcnow()
-    labels_assoc = _association_from_labels(container, cfg, snapshot)
+    labels_assoc = _association_from_labels(container, cfg, snapshot, kind="container")
     reasons = list(labels_assoc["reasons"])
     task_id = labels_assoc["task_id"]
     source = labels_assoc["source"]
@@ -360,9 +600,7 @@ def assess_container(
         explicit = _volume_explicit(volume, cfg, snapshot, critical=critical)
         anonymous = bool(getattr(volume, "anonymous", False))
         vol_disposable = explicit["disposable"]
-        if explicit["reasons"] and not (
-            anonymous and not explicit["owned"] and not explicit["role"]
-        ):
+        if explicit["reasons"]:
             reasons.append(
                 f"mounts protected volume {name}: " + "; ".join(explicit["reasons"])
             )
@@ -552,63 +790,64 @@ def assess_container(
     reasons = _dedupe(reasons)
     eligible = not reasons
     size = container.size_bytes
-    return {
-        "kind": "container",
-        "id": container.id,
-        "name": container.name,
-        "instance_token": container.instance_token,
-        "created": container.created,
-        "running": container.running,
-        "task_id": task_id,
-        "association_source": source,
-        "association_evidence": evidence,
-        "shared": shared,
-        "survive_completion": survive,
-        "recreatable": labels_assoc["recreatable"],
-        "disposable": disposable,
-        "verified_disposable": bool(
-            disposable is True
-            and not any(
-                reason.startswith(
-                    (
-                        "task protection",
-                        "T3 state",
-                        "resource is not marked disposable",
-                        "resource is not proven disposable",
+    return _with_categories(
+        {
+            "kind": "container",
+            "id": container.id,
+            "name": container.name,
+            "instance_token": container.instance_token,
+            "created": container.created,
+            "running": container.running,
+            "task_id": task_id,
+            "association_source": source,
+            "association_evidence": evidence,
+            "shared": shared,
+            "survive_completion": survive,
+            "recreatable": labels_assoc["recreatable"],
+            "disposable": disposable,
+            "verified_disposable": bool(
+                disposable is True
+                and not any(
+                    not reason.startswith(
+                        (
+                            "container activity age ",
+                            "container stopped for ",
+                        )
                     )
+                    for reason in reasons
                 )
-                for reason in reasons
-            )
-        ),
-        "role": role,
-        "size_bytes": size,
-        "reclaimable_estimate_bytes": size,
-        "last_activity_at": last_activity,
-        "last_activity_source": "container_state",
-        "references": volume_names,
-        "container_references": [],
-        "protected_reasons": reasons,
-        "protection_status": "managed"
-        if eligible
-        else (
-            "unmanaged"
-            if task_id is None
-            and (container.ownership is None or not container.ownership.owned)
-            else "protected"
-        ),
-        "cleanup_eligible": eligible,
-        "cleanup_reason": (
-            "verified completed task with disposable container and no active dependency"
+            ),
+            "role": role,
+            "size_bytes": size,
+            "reclaimable_estimate_bytes": size,
+            "last_activity_at": last_activity,
+            "last_activity_source": "container_state",
+            "references": volume_names,
+            "container_references": [],
+            "protected_reasons": reasons,
+            "protection_status": "managed"
             if eligible
-            else "; ".join(reasons)
-        ),
-        "requires_stop": bool(container.running),
-        "task_proof_reason": proof_reason,
-    }
+            else (
+                "unmanaged"
+                if task_id is None
+                and (container.ownership is None or not container.ownership.owned)
+                else "protected"
+            ),
+            "cleanup_eligible": eligible,
+            "cleanup_reason": (
+                "verified completed task with disposable container and no active dependency"
+                if eligible
+                else "; ".join(reasons)
+            ),
+            "requires_stop": bool(container.running),
+            "task_proof_reason": proof_reason,
+        },
+        reasons,
+    )
 
 
 def _volume_explicit(volume, cfg: dict, snapshot, *, critical: bool = False) -> dict:
-    labels_assoc = _association_from_labels(volume, cfg, snapshot)
+    labels_assoc = _association_from_labels(volume, cfg, snapshot, kind="volume")
     reasons = list(labels_assoc["reasons"])
     task_id = labels_assoc["task_id"]
     source = labels_assoc["source"]
@@ -836,51 +1075,56 @@ def assess_volume(
         if reason != reference_only and not reason.startswith("volume age ")
     ]
     verified_disposable = bool(disposable is True and not hard_reasons)
-    return {
-        "pending_after_container_removal": pending_after_removal,
-        "kind": "volume",
-        "id": volume.name,
-        "name": volume.name,
-        "instance_token": volume.instance_token,
-        "created": created,
-        "task_id": task_id,
-        "association_source": source,
-        "association_evidence": evidence,
-        "shared": shared,
-        "survive_completion": survive,
-        "disposable": disposable,
-        "verified_disposable": verified_disposable,
-        "anonymous": bool(volume.anonymous),
-        "role": role,
-        "size_bytes": volume.size_bytes,
-        "reclaimable_estimate_bytes": None,
-        "last_activity_at": created,
-        "last_activity_source": "docker_volume_created",
-        "references": references,
-        "protected_reasons": reasons,
-        "protection_status": "managed"
-        if eligible
-        else (
-            "unmanaged" if not explicit["owned"] and task_id is None else "protected"
-        ),
-        "cleanup_eligible": eligible,
-        "cleanup_reason": (
-            "verified disposable volume with all references removed"
+    return _with_categories(
+        {
+            "pending_after_container_removal": pending_after_removal,
+            "kind": "volume",
+            "id": volume.name,
+            "name": volume.name,
+            "instance_token": volume.instance_token,
+            "created": created,
+            "task_id": task_id,
+            "association_source": source,
+            "association_evidence": evidence,
+            "shared": shared,
+            "survive_completion": survive,
+            "disposable": disposable,
+            "verified_disposable": verified_disposable,
+            "anonymous": bool(volume.anonymous),
+            "role": role,
+            "size_bytes": volume.size_bytes,
+            "reclaimable_estimate_bytes": None,
+            "last_activity_at": created,
+            "last_activity_source": "docker_volume_created",
+            "references": references,
+            "protected_reasons": reasons,
+            "protection_status": "managed"
             if eligible
             else (
-                "eligible to be verified after referenced disposable containers are removed"
-                if pending_after_removal
-                else "; ".join(reasons)
-            )
-        ),
-    }
+                "unmanaged"
+                if not explicit["owned"] and task_id is None
+                else "protected"
+            ),
+            "cleanup_eligible": eligible,
+            "cleanup_reason": (
+                "verified disposable volume with all references removed"
+                if eligible
+                else (
+                    "eligible to be verified after referenced disposable containers are removed"
+                    if pending_after_removal
+                    else "; ".join(reasons)
+                )
+            ),
+        },
+        reasons,
+    )
 
 
 def assess_network(
     network, cfg: dict, snapshot, *, critical: bool = False, now=None
 ) -> dict:
     now = now or utcnow()
-    labels_assoc = _association_from_labels(network, cfg, snapshot)
+    labels_assoc = _association_from_labels(network, cfg, snapshot, kind="network")
     reasons = list(labels_assoc["reasons"])
     task_id = labels_assoc["task_id"]
     source = labels_assoc["source"]
@@ -927,46 +1171,50 @@ def assess_network(
         )
     reasons = _dedupe(reasons)
     eligible = not reasons
-    return {
-        "kind": "network",
-        "id": network.id,
-        "name": network.name,
-        "instance_token": network.instance_token,
-        "created": network.created,
-        "task_id": task_id,
-        "association_source": source,
-        "association_evidence": evidence,
-        "shared": labels_assoc["shared"],
-        "survive_completion": labels_assoc["survive_completion"],
-        "disposable": disposable,
-        "role": labels_assoc["role"],
-        "size_bytes": None,
-        "reclaimable_estimate_bytes": None,
-        "last_activity_at": network.created,
-        "last_activity_source": "docker_network_created",
-        "references": list(network.attached),
-        "protected_reasons": reasons,
-        "protection_status": "managed"
-        if eligible
-        else (
-            "unmanaged"
-            if not (network.ownership and network.ownership.owned) and task_id is None
-            else "protected"
-        ),
-        "cleanup_eligible": eligible,
-        "cleanup_reason": (
-            "unused non-builtin temporary network past retention"
+    return _with_categories(
+        {
+            "kind": "network",
+            "id": network.id,
+            "name": network.name,
+            "instance_token": network.instance_token,
+            "created": network.created,
+            "task_id": task_id,
+            "association_source": source,
+            "association_evidence": evidence,
+            "shared": labels_assoc["shared"],
+            "survive_completion": labels_assoc["survive_completion"],
+            "disposable": disposable,
+            "role": labels_assoc["role"],
+            "size_bytes": None,
+            "reclaimable_estimate_bytes": None,
+            "last_activity_at": network.created,
+            "last_activity_source": "docker_network_created",
+            "references": list(network.attached),
+            "protected_reasons": reasons,
+            "protection_status": "managed"
             if eligible
-            else "; ".join(reasons)
-        ),
-    }
+            else (
+                "unmanaged"
+                if not (network.ownership and network.ownership.owned)
+                and task_id is None
+                else "protected"
+            ),
+            "cleanup_eligible": eligible,
+            "cleanup_reason": (
+                "unused non-builtin temporary network past retention"
+                if eligible
+                else "; ".join(reasons)
+            ),
+        },
+        reasons,
+    )
 
 
 def assess_image(
     image, cfg: dict, snapshot, *, critical: bool = False, now=None
 ) -> dict:
     now = now or utcnow()
-    labels_assoc = _association_from_labels(image, cfg, snapshot)
+    labels_assoc = _association_from_labels(image, cfg, snapshot, kind="image")
     reasons = list(labels_assoc["reasons"])
     task_id = labels_assoc["task_id"]
     source = labels_assoc["source"]
@@ -1009,6 +1257,15 @@ def assess_image(
     if age_hours is None:
         created_age = age_hours_fallback(image.created, now)
         age_hours = created_age
+    tagged_age = age_hours_fallback(getattr(image, "last_tag_time", None), now)
+    if tagged_age is not None:
+        age_hours = tagged_age if age_hours is None else min(age_hours, tagged_age)
+    last_activity_at = image.created
+    last_tag_time = getattr(image, "last_tag_time", None)
+    created_ts = parse_timestamp(image.created)
+    tagged_ts = parse_timestamp(last_tag_time)
+    if tagged_ts is not None and (created_ts is None or tagged_ts >= created_ts):
+        last_activity_at = last_tag_time
     retention_min = retention_minutes(cfg, "images", critical=critical)
     if age_hours is None:
         reasons.append("image creation time is unknown")
@@ -1018,40 +1275,47 @@ def assess_image(
         )
     reasons = _dedupe(reasons)
     eligible = not reasons
-    return {
-        "kind": "image",
-        "id": image.id,
-        "name": image.tags[0] if image.tags else image.id,
-        "instance_token": image.instance_token,
-        "created": image.created,
-        "task_id": task_id,
-        "association_source": source,
-        "association_evidence": evidence,
-        "shared": labels_assoc["shared"],
-        "survive_completion": labels_assoc["survive_completion"],
-        "recreatable": True,
-        "disposable": disposable,
-        "role": labels_assoc["role"],
-        "size_bytes": image.size_bytes,
-        "reclaimable_estimate_bytes": image.size_bytes,
-        "last_activity_at": image.created,
-        "last_activity_source": "docker_image_created",
-        "references": list(image.container_references),
-        "protected_reasons": reasons,
-        "protection_status": "managed"
-        if eligible
-        else (
-            "unmanaged"
-            if not (image.ownership and image.ownership.owned) and task_id is None
-            else "protected"
-        ),
-        "cleanup_eligible": eligible,
-        "cleanup_reason": (
-            "unused image past retention with no container references"
+    return _with_categories(
+        {
+            "kind": "image",
+            "id": image.id,
+            "name": image.tags[0] if image.tags else image.id,
+            "instance_token": image.instance_token,
+            "created": image.created,
+            "task_id": task_id,
+            "association_source": source,
+            "association_evidence": evidence,
+            "shared": labels_assoc["shared"],
+            "survive_completion": labels_assoc["survive_completion"],
+            "recreatable": True,
+            "disposable": disposable,
+            "role": labels_assoc["role"],
+            "size_bytes": image.size_bytes,
+            "reclaimable_estimate_bytes": image.size_bytes,
+            "last_activity_at": last_activity_at,
+            "last_activity_source": (
+                "docker_image_last_tag_time"
+                if last_activity_at != image.created
+                else "docker_image_created"
+            ),
+            "references": list(image.container_references),
+            "protected_reasons": reasons,
+            "protection_status": "managed"
             if eligible
-            else "; ".join(reasons)
-        ),
-    }
+            else (
+                "unmanaged"
+                if not (image.ownership and image.ownership.owned) and task_id is None
+                else "protected"
+            ),
+            "cleanup_eligible": eligible,
+            "cleanup_reason": (
+                "unused image past retention with no container references"
+                if eligible
+                else "; ".join(reasons)
+            ),
+        },
+        reasons,
+    )
 
 
 def age_hours_fallback(created, now):
@@ -1173,6 +1437,9 @@ def docker_observations(assessments: dict, inv) -> list[dict]:
                     "references": item.get("references", []),
                     "protection_status": item.get("protection_status"),
                     "protected_reasons": item.get("protected_reasons", []),
+                    "protected_reason_categories": item.get(
+                        "protected_reason_categories", []
+                    ),
                     "cleanup_eligible": item.get("cleanup_eligible", False),
                     "cleanup_reason": item.get("cleanup_reason", ""),
                     "details": details,

@@ -6,7 +6,7 @@ import copy
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import caches, host, lifecycle, reporting, storage, worktrees
+from . import caches, host, lifecycle, provenance, reporting, storage, worktrees
 from . import inventory as inventory_mod
 from .docker import (
     DockerSession,
@@ -137,6 +137,26 @@ SHARED_MANUAL_ONLY = (
         "command": None,
     },
 )
+CONCURRENCY_MODEL = {
+    "maintenance_lock": "local maintenance flock serializes maintenance processes only",
+    "t3_coordination": (
+        "T3 Code does not expose a lock or lifecycle hook that maintenance can "
+        "hold while mutating Docker resources"
+    ),
+    "bounded_guarantees": [
+        "T3 state, ownership registry and Docker inventory are re-read before planning and immediately before every destructive action",
+        "running containers are gracefully stopped before removal and re-assessed after the stop",
+        "task completion/idle-host proof is re-verified immediately before stop and removal",
+        "dependent volume cleanup re-reads T3 state and Docker references after container removal",
+        "a post-mutation T3 re-check blocks all remaining destructive Docker actions if a task resumed or the host became active during the sweep",
+    ],
+    "limitations": [
+        "no atomic synchronization exists between the final T3/registry read and the Docker mutation subprocess; a resume in that narrow window cannot be prevented",
+        "for a running container a resume in the final read-to-stop window can still receive a graceful stop signal; post-stop revalidation prevents its removal",
+        "untracked Docker commands that bypass the wrappers and are not explicitly labelled/adopted cannot be attributed automatically",
+        "named volumes lacking an explicit disposable/test role or manual adoption remain protected even when wrapper-attributed",
+    ],
+}
 DEDICATED_MANUAL_ONLY = (
     {
         "resource": "Worktrees and scratch folders",
@@ -1068,6 +1088,13 @@ def _plan_dedicated_stage(
         actions = host.plan_cache_actions(
             cache_data, cfg, ctx.runner, critical=critical_host
         )
+        for entry in cache_data.get("entries", []):
+            if entry.get("activity_error"):
+                _add_blocker(
+                    report,
+                    stage,
+                    f"{entry.get('resource')}: {entry.get('activity_error')}",
+                )
         actions.sort(
             key=lambda action: (
                 -(action.get("reclaimable_estimate_bytes") or 0),
@@ -1249,6 +1276,9 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
             return "missing", [str(exc)]
         except MaintenanceError as exc:
             return "protected", [str(exc)]
+        activity_reasons = host.action_activity_reasons(action)
+        if activity_reasons:
+            return "protected", activity_reasons
         return "ok", []
 
     if kind == "log":
@@ -1283,6 +1313,9 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
             return "missing", [str(exc)]
         except MaintenanceError as exc:
             return "protected", [str(exc)]
+        activity_reasons = host.action_activity_reasons(action)
+        if activity_reasons:
+            return "protected", activity_reasons
         return "ok", []
 
     if kind == "runtime":
@@ -1321,6 +1354,9 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
             host._assert_safe_target(path, path.parent, cfg)
         except MaintenanceError as exc:
             return "protected", [str(exc)]
+        activity_reasons = host.action_activity_reasons(action)
+        if activity_reasons:
+            return "protected", activity_reasons
         return "ok", []
 
     if kind == "browser":
@@ -1371,6 +1407,9 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
             host._assert_safe_target(path, path.parent, cfg)
         except MaintenanceError as exc:
             return "protected", [str(exc)]
+        activity_reasons = host.action_activity_reasons(action)
+        if activity_reasons:
+            return "protected", activity_reasons
         return "ok", []
 
     raise MaintenanceError(f"unknown host action kind {kind!r}")
@@ -1448,6 +1487,62 @@ def _reassess_stopped_container(
         fresh["running"] = True
         fresh["cleanup_reason"] = "; ".join(reasons)
     return fresh
+
+
+def _final_docker_authorization(ctx: Context, cfg: dict, fresh: dict, critical: bool):
+    """Refresh T3 state immediately before a Docker mutation.
+
+    This narrows the resume race to the interval between this read and the
+    Docker subprocess itself. It cannot eliminate that interval because T3
+    Code provides no atomic lock shared with maintenance.
+    """
+    ctx.refresh_snapshot()
+    snapshot = ctx.snapshot
+    reasons = []
+    task_id = fresh.get("task_id")
+    source = fresh.get("association_source")
+    if source == "idle_host" and not snapshot.is_idle():
+        reasons.append("host is no longer idle; idle reconciliation cancelled")
+    if task_id:
+        if task_id not in snapshot.threads:
+            reasons.append("associated task is no longer present in verified T3 state")
+        else:
+            ok, reason, _grace = lifecycle.task_proof(
+                snapshot, cfg, task_id, critical=critical
+            )
+            if not ok:
+                reasons.append(reason)
+    elif not snapshot.verified:
+        reasons.append("T3 state unavailable; unassociated resource is protected")
+    return not reasons, reasons
+
+
+def _post_docker_mutation_recheck(
+    ctx: Context, cfg: dict, fresh: dict, critical: bool
+) -> list[str]:
+    try:
+        ctx.refresh_snapshot()
+    except MaintenanceError as exc:
+        return [f"post-mutation T3 recheck failed: {exc}"]
+    snapshot = ctx.snapshot
+    reasons = []
+    task_id = fresh.get("task_id")
+    if task_id:
+        if task_id not in snapshot.threads:
+            reasons.append(
+                "task resumed or disappeared during cleanup: associated task is no longer present"
+            )
+        else:
+            ok, reason, _grace = lifecycle.task_proof(
+                snapshot, cfg, task_id, critical=critical
+            )
+            if not ok:
+                reasons.append(
+                    f"task resumed or became ineligible during cleanup: {reason}"
+                )
+    elif fresh.get("association_source") == "idle_host" and not snapshot.is_idle():
+        reasons.append("host became active during idle-host reconciliation")
+    return reasons
 
 
 def _record_action_outcome(store, action: dict, result: str, reason: str = "") -> None:
@@ -1561,6 +1656,8 @@ def status_report(cfg: dict, runner=None) -> dict:
         "exclusions": copy.deepcopy(cfg.get("exclusions", {})),
         "capabilities": copy.deepcopy(cfg.get("capabilities", {})),
         "service_health": reporting.service_health(),
+        "attribution": provenance.provenance_summary(cfg["ownership"]["label_prefix"]),
+        "concurrency": copy.deepcopy(CONCURRENCY_MODEL),
         "warnings": warnings_for(ctx, disk),
     }
     report.update(last_state)
@@ -1636,6 +1733,8 @@ def audit_report(cfg: dict, runner=None) -> dict:
         "service_health": reporting.service_health(),
         "protected_paths": [str(path) for path in caches.protected_paths(cfg)],
         "manual_only": _manual_only(cfg),
+        "attribution": provenance.provenance_summary(cfg["ownership"]["label_prefix"]),
+        "concurrency": copy.deepcopy(CONCURRENCY_MODEL),
         "warnings": warnings_for(ctx, disk),
     }
     report.update(last_state)
@@ -1707,6 +1806,10 @@ def resources_report(cfg: dict, runner=None, use_lock: bool = False) -> dict:
             "planned_actions": _planned_inventory_actions(store),
             "last_cleanup": _last_cleanup_summary(),
             "service_health": reporting.service_health(),
+            "attribution": provenance.provenance_summary(
+                cfg["ownership"]["label_prefix"]
+            ),
+            "concurrency": copy.deepcopy(CONCURRENCY_MODEL),
         }
         payload.update(last_state)
         return payload
@@ -1758,6 +1861,8 @@ def _new_report(cfg: dict, dry_run: bool, automatic: bool) -> dict:
         "reclaimed_complete": False,
         "reclaimed_measurement": "df available-space delta on monitored filesystems; may include concurrent activity",
         "manual_only": _manual_only(cfg),
+        "attribution": provenance.provenance_summary(cfg["ownership"]["label_prefix"]),
+        "concurrency": copy.deepcopy(CONCURRENCY_MODEL),
     }
 
 
@@ -2416,6 +2521,26 @@ def cleanup(
                     continue
                 if action.get("kind") == "container" and fresh.get("requires_stop"):
                     try:
+                        allowed, auth_reasons = _final_docker_authorization(
+                            ctx, cfg, fresh, critical
+                        )
+                    except MaintenanceError as exc:
+                        allowed, auth_reasons = (
+                            False,
+                            [f"T3 state could not be re-verified before stop: {exc}"],
+                        )
+                    if not allowed:
+                        action["status"] = "protected"
+                        action["reasons"] = auth_reasons
+                        report["planned"].remove(action)
+                        report["skipped"].append(action)
+                        _record_action_outcome(
+                            store, action, "protected", "; ".join(auth_reasons)
+                        )
+                        if not recheck_after_nonmutation():
+                            break
+                        continue
+                    try:
                         ctx.revalidate_docker()
                         ok, error = stop_container(
                             ctx.session,
@@ -2522,6 +2647,26 @@ def cleanup(
                     _record_action_outcome(
                         store, action, "failed", f"Docker revalidation failed: {exc}"
                     )
+                    continue
+                try:
+                    allowed, auth_reasons = _final_docker_authorization(
+                        ctx, cfg, fresh, critical
+                    )
+                except MaintenanceError as exc:
+                    allowed, auth_reasons = (
+                        False,
+                        [f"T3 state could not be re-verified before removal: {exc}"],
+                    )
+                if not allowed:
+                    action["status"] = "protected"
+                    action["reasons"] = auth_reasons
+                    report["planned"].remove(action)
+                    report["skipped"].append(action)
+                    _record_action_outcome(
+                        store, action, "protected", "; ".join(auth_reasons)
+                    )
+                    if not recheck_after_nonmutation():
+                        break
                     continue
             elif stage in DEDICATED_HOST_STAGES:
                 current, stop = _measure_or_stop(ctx, report, measure)
@@ -2743,9 +2888,13 @@ def cleanup(
                     elif kind == "log":
                         ok, error, _details = host.execute_log_action(action, cfg)
                     elif kind == "browser":
-                        ok, error, _details = host.execute_browser_action(action, cfg)
+                        ok, error, _details = host.execute_browser_action(
+                            action, cfg, ctx.runner
+                        )
                     elif kind == "runtime":
-                        ok, error, _details = host.execute_runtime_action(action, cfg)
+                        ok, error, _details = host.execute_runtime_action(
+                            action, cfg, ctx.runner
+                        )
                     else:
                         error = f"unknown host action kind {kind!r}"
                 elif stage == "owned-containers":
@@ -2800,6 +2949,18 @@ def cleanup(
 
             if ok:
                 action["status"] = "executed"
+                if stage in DEDICATED_DOCKER_STAGES:
+                    race_reasons = _post_docker_mutation_recheck(
+                        ctx, cfg, fresh or {}, critical
+                    )
+                    if race_reasons:
+                        action["post_mutation_warning"] = "; ".join(race_reasons)
+                        report["warnings"].append(
+                            f"{stage}: {action.get('kind')} {action.get('resource')}: "
+                            + "; ".join(race_reasons)
+                            + "; remaining destructive Docker actions blocked"
+                        )
+                        docker_blocked = True
                 _record_action_outcome(
                     store, action, "executed", action.get("reason", "")
                 )
@@ -2847,8 +3008,9 @@ def cleanup(
             )
         if docker_blocked:
             report["warnings"].append(
-                "Docker revalidation failed during this sweep; all remaining "
-                "destructive Docker and BuildKit actions were blocked"
+                "Docker revalidation failed during this sweep or a concurrent "
+                "task resume was detected; all remaining destructive Docker and "
+                "BuildKit actions were blocked"
             )
         if not dry_run:
             for action in list(report["planned"]):
