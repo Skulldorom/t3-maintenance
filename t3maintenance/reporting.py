@@ -123,3 +123,102 @@ def record_warning_state(payload: dict) -> None:
     path = config.state_dir() / "warnings.json"
     ensure_private_dir(path.parent)
     atomic_write_json(path, payload, mode=0o600)
+
+
+def maintenance_state_path() -> Path:
+    return config.state_dir() / "maintenance.json"
+
+
+def read_maintenance_state() -> dict:
+    try:
+        state = load_json(maintenance_state_path(), missing_ok=True)
+    except MaintenanceError as exc:
+        return {"ok": False, "error": str(exc)}
+    if state is None:
+        return {"ok": True, "last_attempt": None, "last_success": None}
+    if not isinstance(state, dict):
+        return {"ok": False, "error": "maintenance state is malformed"}
+    return state
+
+
+def record_maintenance_result(payload: dict, *, successful: bool | None = None) -> None:
+    """Persist last-attempt and last-successful maintenance timestamps."""
+    try:
+        ensure_private_dir(config.state_dir())
+        existing = read_maintenance_state()
+        now = iso(utcnow())
+        if not existing.get("ok", True):
+            existing = {}
+        record = {
+            "schema": 1,
+            "last_attempt": {
+                "at": now,
+                "result": payload.get("result"),
+                "command_result": payload.get("command_result"),
+                "recovery_result": payload.get("recovery_result"),
+                "reclaimed_kib": payload.get("reclaimed_kib", 0),
+                "host_mode": payload.get("host_mode"),
+                "invocation": payload.get("invocation"),
+            },
+        }
+        if existing.get("last_success"):
+            record["last_success"] = existing["last_success"]
+        is_success = successful
+        if is_success is None:
+            is_success = payload.get("result") in {
+                "ok",
+                "skipped",
+                "disabled",
+                "dry-run",
+            } and not payload.get("failures")
+        if is_success:
+            record["last_success"] = {
+                "at": now,
+                "result": payload.get("result"),
+                "reclaimed_kib": payload.get("reclaimed_kib", 0),
+                "host_mode": payload.get("host_mode"),
+            }
+        atomic_write_json(maintenance_state_path(), record, mode=0o600)
+    except MaintenanceError:
+        pass
+
+
+def service_health() -> dict:
+    """Read systemd timer/service health without mutating unit state."""
+    import os
+    import shutil
+
+    systemctl = os.environ.get("T3_MAINT_SYSTEMCTL") or shutil.which("systemctl")
+    result = {
+        "available": bool(systemctl),
+        "systemctl": systemctl,
+        "timer_unit": "t3-maintenance.timer",
+        "service_unit": "t3-maintenance.service",
+        "timer_active": None,
+        "timer_enabled": None,
+        "service_active": None,
+        "errors": [],
+    }
+    if not systemctl:
+        result["errors"].append("systemctl not available")
+        return result
+    from .util import failure, run
+
+    for key, args in (
+        ("timer_active", ["is-active", "t3-maintenance.timer"]),
+        ("timer_enabled", ["is-enabled", "t3-maintenance.timer"]),
+        ("service_active", ["is-active", "t3-maintenance.service"]),
+    ):
+        try:
+            proc = run([systemctl, *args], timeout=15)
+        except Exception as exc:  # noqa: BLE001 - health reporting never fails status
+            result["errors"].append(f"{key}: {exc}")
+            continue
+        value = (proc.stdout or proc.stderr or "").strip().splitlines()
+        result[key] = value[-1].strip() if value else None
+        if proc.returncode not in (0, 3):  # systemd is-active returns 3 when inactive
+            result["errors"].append(f"{key}: {failure(proc)}")
+    result["healthy"] = result.get("timer_active") == "active" and result.get(
+        "timer_enabled"
+    ) in {"enabled", "static"}
+    return result

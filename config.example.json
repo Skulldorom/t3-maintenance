@@ -1,9 +1,11 @@
 {
-  "config_version": 2,
-  "cleanup_threshold": 75,
+  "config_version": 3,
+  "host_mode": "shared",
+  "cleanup_threshold": 70,
   "critical_threshold": 85,
   "target_threshold": 60,
   "min_free_gib": 3.0,
+  "maintenance_interval_minutes": 5,
   "automatic_cleanup": false,
   "lifecycle_dry_run": true,
   "automatic_stages": {
@@ -11,7 +13,15 @@
     "owned-networks": false,
     "owned-images": false,
     "docker-build-cache": false,
-    "uv-cache": false
+    "uv-cache": false,
+    "abandoned-containers": false,
+    "unused-networks": false,
+    "unused-images": false,
+    "disposable-volumes": false,
+    "package-caches": false,
+    "logs": false,
+    "runtime-versions": false,
+    "browser-caches": false
   },
   "allow_host_buildkit_prune": false,
   "retention_hours": {
@@ -24,6 +34,65 @@
   "critical_cooldown_minutes": 60,
   "recent_protection_hours": 24,
   "retired_task_grace_hours": 24,
+  "dedicated": {
+    "retention_minutes": {
+      "completed_task_grace": 30,
+      "stopped_containers": 60,
+      "volumes": 60,
+      "networks": 60,
+      "images": 1440,
+      "build_cache": 1440,
+      "logs": 10080,
+      "runtime_versions": 20160,
+      "browsers": 43200
+    },
+    "critical_retention_minutes": {
+      "completed_task_grace": 5,
+      "stopped_containers": 15,
+      "volumes": 15,
+      "networks": 15,
+      "images": 360,
+      "build_cache": 360,
+      "logs": 1440,
+      "runtime_versions": 1440,
+      "browsers": 1440
+    },
+    "buildkit_budget_mib": 2048,
+    "cache_budgets_mib": {
+      "npm": 1024,
+      "npx": 512,
+      "pnpm": 512,
+      "uv": 1024,
+      "pip": 512,
+      "corepack": 256,
+      "apt": 256,
+      "t3_compile": 256,
+      "opencode": 256
+    },
+    "cache_retention_hours": 168,
+    "log_max_total_mib": 256,
+    "log_compress_after_hours": 24,
+    "runtime_versions_keep": 2,
+    "stop_timeout_seconds": 10,
+    "allow_unsynchronized_container_stop": false,
+    "allow_unsynchronized_volume_removal": false,
+    "critical_escalate_safe_caches": true
+  },
+  "capabilities": {
+    "docker": true,
+    "buildkit": true,
+    "package_caches": true,
+    "logs": true,
+    "runtime_versions": true,
+    "browser_caches": true
+  },
+  "exclusions": {
+    "containers": [],
+    "volumes": [],
+    "images": [],
+    "networks": [],
+    "paths": []
+  },
   "docker": {
     "allowed_endpoints": [
       "unix:///var/run/docker.sock",

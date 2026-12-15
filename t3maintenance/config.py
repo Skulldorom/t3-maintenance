@@ -1,4 +1,4 @@
-"""Configuration schema, conservative defaults and v1 migration."""
+"""Configuration schema, conservative defaults and backwards-compatible migration."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ from pathlib import Path
 
 from .util import MaintenanceError, load_json
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 
 DEFAULT_CONFIG = {
     "config_version": CONFIG_VERSION,
-    "cleanup_threshold": 75,
+    "host_mode": "shared",
+    "cleanup_threshold": 70,
     "critical_threshold": 85,
     "target_threshold": 60,
     "min_free_gib": 3.0,
+    "maintenance_interval_minutes": 5,
     "automatic_cleanup": False,
     "lifecycle_dry_run": True,
     "automatic_stages": {
@@ -24,6 +26,16 @@ DEFAULT_CONFIG = {
         "owned-images": False,
         "docker-build-cache": False,
         "uv-cache": False,
+        # v0.3 dedicated-host stages. They remain disabled everywhere until an
+        # operator explicitly opts into dedicated mode and enables each stage.
+        "abandoned-containers": False,
+        "unused-networks": False,
+        "unused-images": False,
+        "disposable-volumes": False,
+        "package-caches": False,
+        "logs": False,
+        "runtime-versions": False,
+        "browser-caches": False,
     },
     "allow_host_buildkit_prune": False,
     "retention_hours": {
@@ -36,6 +48,65 @@ DEFAULT_CONFIG = {
     "critical_cooldown_minutes": 60,
     "recent_protection_hours": 24,
     "retired_task_grace_hours": 24,
+    "dedicated": {
+        "retention_minutes": {
+            "completed_task_grace": 30,
+            "stopped_containers": 60,
+            "volumes": 60,
+            "networks": 60,
+            "images": 1440,
+            "build_cache": 1440,
+            "logs": 10080,
+            "runtime_versions": 20160,
+            "browsers": 43200,
+        },
+        "critical_retention_minutes": {
+            "completed_task_grace": 5,
+            "stopped_containers": 15,
+            "volumes": 15,
+            "networks": 15,
+            "images": 360,
+            "build_cache": 360,
+            "logs": 1440,
+            "runtime_versions": 1440,
+            "browsers": 1440,
+        },
+        "buildkit_budget_mib": 2048,
+        "cache_budgets_mib": {
+            "npm": 1024,
+            "npx": 512,
+            "pnpm": 512,
+            "uv": 1024,
+            "pip": 512,
+            "corepack": 256,
+            "apt": 256,
+            "t3_compile": 256,
+            "opencode": 256,
+        },
+        "cache_retention_hours": 168,
+        "log_max_total_mib": 256,
+        "log_compress_after_hours": 24,
+        "runtime_versions_keep": 2,
+        "stop_timeout_seconds": 10,
+        "allow_unsynchronized_container_stop": False,
+        "allow_unsynchronized_volume_removal": False,
+        "critical_escalate_safe_caches": True,
+    },
+    "capabilities": {
+        "docker": True,
+        "buildkit": True,
+        "package_caches": True,
+        "logs": True,
+        "runtime_versions": True,
+        "browser_caches": True,
+    },
+    "exclusions": {
+        "containers": [],
+        "volumes": [],
+        "images": [],
+        "networks": [],
+        "paths": [],
+    },
     "docker": {
         "allowed_endpoints": [
             "unix:///var/run/docker.sock",
@@ -58,6 +129,7 @@ V1_KEYS = {
     "automatic_cleanup",
     "automatic_stages",
 }
+HOST_MODES = ("shared", "dedicated")
 
 
 def _env_path(name: str, default: Path) -> Path:
@@ -88,6 +160,11 @@ def t3_base_dir() -> Path:
     return _env_path("T3_MAINT_T3_BASE", project_root())
 
 
+def t3_runtime_dir() -> Path:
+    default = Path.home() / ".t3" / "runtime" / "versions"
+    return _env_path("T3_MAINT_T3_RUNTIME", default)
+
+
 def protected_conversation() -> Path | None:
     value = os.environ.get("T3_MAINT_PROTECTED_CONVERSATION")
     return Path(value) if value else None
@@ -99,6 +176,10 @@ def lock_path() -> Path:
 
 def state_db_path() -> Path:
     return t3_base_dir() / "userdata" / "statev2.sqlite"
+
+
+def is_dedicated(cfg: dict) -> bool:
+    return cfg.get("host_mode") == "dedicated"
 
 
 def _migrate_v1(raw: dict) -> tuple[dict, list[str]]:
@@ -138,6 +219,71 @@ def _migrate_v1(raw: dict) -> tuple[dict, list[str]]:
                 "disabled legacy host-wide docker-build-cache pruning; "
                 "set allow_host_buildkit_prune=true explicitly to re-enable it"
             )
+    notes.append(
+        "migrated v1 config to v3; host_mode remains shared "
+        "(dedicated mode requires explicit opt-in)"
+    )
+    return migrated, notes
+
+
+V2_KEYS = {
+    "config_version",
+    "cleanup_threshold",
+    "critical_threshold",
+    "target_threshold",
+    "min_free_gib",
+    "automatic_cleanup",
+    "lifecycle_dry_run",
+    "automatic_stages",
+    "allow_host_buildkit_prune",
+    "retention_hours",
+    "build_cache_keep_mib",
+    "critical_cooldown_minutes",
+    "recent_protection_hours",
+    "retired_task_grace_hours",
+    "docker",
+    "ownership",
+    "protected_paths",
+}
+V2_STAGE_KEYS = {
+    "owned-containers",
+    "owned-networks",
+    "owned-images",
+    "docker-build-cache",
+    "uv-cache",
+}
+
+
+def _migrate_v2(raw: dict) -> tuple[dict, list[str]]:
+    notes = [
+        "migrated v2 config to v3; host_mode remains shared "
+        "(dedicated mode requires explicit opt-in); new dedicated stages remain disabled"
+    ]
+    unknown = set(raw) - V2_KEYS
+    if unknown:
+        raise MaintenanceError("unknown v2 config keys: " + ", ".join(sorted(unknown)))
+    migrated = copy.deepcopy(DEFAULT_CONFIG)
+    # v2 did not know about dedicated mode or dedicated lifecycle keys. Only
+    # copy keys that existed in the v2 schema so migration can never silently
+    # enable dedicated mode or a new stage.
+    for key, value in raw.items():
+        if key in {"config_version", "automatic_stages"}:
+            continue
+        if key in V2_KEYS:
+            migrated[key] = copy.deepcopy(value)
+    old_stages = raw.get("automatic_stages", {})
+    if not isinstance(old_stages, dict):
+        raise MaintenanceError("automatic_stages must be an object")
+    unknown_stages = set(old_stages) - V2_STAGE_KEYS
+    if unknown_stages:
+        raise MaintenanceError(
+            "unknown v2 stages: " + ", ".join(sorted(unknown_stages))
+        )
+    for key, value in old_stages.items():
+        if type(value) is not bool:
+            raise MaintenanceError(f"automatic_stages.{key} must be true or false")
+        migrated["automatic_stages"][key] = value
+    migrated["config_version"] = CONFIG_VERSION
     return migrated, notes
 
 
@@ -168,6 +314,19 @@ def _merge_nested(defaults: dict, raw: dict, name: str) -> dict:
     return merged
 
 
+def _validate_string_list(value, name: str) -> list[str]:
+    if not isinstance(value, list):
+        raise MaintenanceError(f"{name} must be a list")
+    result = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise MaintenanceError(f"{name} entries must be non-empty strings")
+        if len(item) > 512 or any(char in item for char in "\0\r\n"):
+            raise MaintenanceError(f"{name} contains unsafe characters")
+        result.append(item)
+    return result
+
+
 def validate_config(raw) -> tuple[dict, list[str]]:
     """Return a validated config and migration notes without mutating disk."""
     raw = _require_object(raw, "config")
@@ -178,10 +337,11 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         else:
             raw = copy.deepcopy(raw)
             raw["config_version"] = CONFIG_VERSION
-    elif (
-        type(raw.get("config_version")) is not int
-        or raw["config_version"] != CONFIG_VERSION
-    ):
+    elif type(raw.get("config_version")) is not int:
+        raise MaintenanceError(f"config_version must be the integer {CONFIG_VERSION}")
+    elif raw["config_version"] == 2:
+        raw, notes = _migrate_v2(raw)
+    elif raw["config_version"] != CONFIG_VERSION:
         raise MaintenanceError(f"config_version must be the integer {CONFIG_VERSION}")
 
     unknown = set(raw) - set(DEFAULT_CONFIG)
@@ -189,6 +349,9 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         raise MaintenanceError("unknown config keys: " + ", ".join(sorted(unknown)))
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg.update(raw)
+
+    if cfg["host_mode"] not in HOST_MODES:
+        raise MaintenanceError("host_mode must be 'shared' or 'dedicated'")
 
     for key in ("cleanup_threshold", "critical_threshold", "target_threshold"):
         _require_int(cfg[key], key, 0, 100)
@@ -211,6 +374,12 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         "allow_host_buildkit_prune",
     ):
         _require_bool(cfg[key], key)
+    _require_int(
+        cfg["maintenance_interval_minutes"],
+        "maintenance_interval_minutes",
+        1,
+        1440,
+    )
     _require_int(cfg["build_cache_keep_mib"], "build_cache_keep_mib", 0, 10_000_000)
     _require_int(cfg["critical_cooldown_minutes"], "critical_cooldown_minutes", 0, 1440)
     _require_int(cfg["recent_protection_hours"], "recent_protection_hours", 0, 8760)
@@ -227,9 +396,30 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         _require_bool(value, f"automatic_stages.{key}")
         merged_stages[key] = value
     cfg["automatic_stages"] = merged_stages
-    if merged_stages["docker-build-cache"] and not cfg["allow_host_buildkit_prune"]:
+    if (
+        merged_stages["docker-build-cache"]
+        and not cfg["allow_host_buildkit_prune"]
+        and cfg["host_mode"] != "dedicated"
+    ):
         raise MaintenanceError(
             "automatic_stages.docker-build-cache requires allow_host_buildkit_prune=true"
+        )
+
+    dedicated_stages = {
+        "abandoned-containers",
+        "unused-networks",
+        "unused-images",
+        "disposable-volumes",
+        "package-caches",
+        "logs",
+        "runtime-versions",
+        "browser-caches",
+    }
+    if cfg["host_mode"] != "dedicated" and any(
+        merged_stages.get(key) for key in dedicated_stages
+    ):
+        raise MaintenanceError(
+            "dedicated lifecycle stages require host_mode='dedicated'"
         )
 
     retention = _require_object(cfg["retention_hours"], "retention_hours")
@@ -243,6 +433,71 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         _require_int(value, f"retention_hours.{key}", 1, 8760)
         merged_retention[key] = value
     cfg["retention_hours"] = merged_retention
+
+    dedicated = _merge_nested(
+        DEFAULT_CONFIG["dedicated"],
+        _require_object(cfg["dedicated"], "dedicated"),
+        "dedicated",
+    )
+    for section in (
+        "retention_minutes",
+        "critical_retention_minutes",
+        "cache_budgets_mib",
+    ):
+        defaults = DEFAULT_CONFIG["dedicated"][section]
+        values = _merge_nested(
+            defaults,
+            _require_object(dedicated.get(section), f"dedicated.{section}"),
+            f"dedicated.{section}",
+        )
+        for key, value in values.items():
+            _require_int(value, f"dedicated.{section}.{key}", 0, 10_000_000)
+        dedicated[section] = values
+    for key in (
+        "buildkit_budget_mib",
+        "cache_retention_hours",
+        "log_max_total_mib",
+        "log_compress_after_hours",
+        "runtime_versions_keep",
+        "stop_timeout_seconds",
+    ):
+        low = 1 if key in {"runtime_versions_keep", "stop_timeout_seconds"} else 0
+        _require_int(dedicated[key], f"dedicated.{key}", low, 10_000_000)
+    if dedicated["runtime_versions_keep"] < 2:
+        raise MaintenanceError(
+            "dedicated.runtime_versions_keep must retain current plus at least one rollback (>=2)"
+        )
+    _require_bool(
+        dedicated["critical_escalate_safe_caches"],
+        "dedicated.critical_escalate_safe_caches",
+    )
+    _require_bool(
+        dedicated["allow_unsynchronized_container_stop"],
+        "dedicated.allow_unsynchronized_container_stop",
+    )
+    _require_bool(
+        dedicated["allow_unsynchronized_volume_removal"],
+        "dedicated.allow_unsynchronized_volume_removal",
+    )
+    cfg["dedicated"] = dedicated
+
+    capabilities = _merge_nested(
+        DEFAULT_CONFIG["capabilities"],
+        _require_object(cfg["capabilities"], "capabilities"),
+        "capabilities",
+    )
+    for key, value in capabilities.items():
+        _require_bool(value, f"capabilities.{key}")
+    cfg["capabilities"] = capabilities
+
+    exclusions = _merge_nested(
+        DEFAULT_CONFIG["exclusions"],
+        _require_object(cfg["exclusions"], "exclusions"),
+        "exclusions",
+    )
+    for key in exclusions:
+        exclusions[key] = _validate_string_list(exclusions[key], f"exclusions.{key}")
+    cfg["exclusions"] = exclusions
 
     docker = _merge_nested(
         DEFAULT_CONFIG["docker"], _require_object(cfg["docker"], "docker"), "docker"
@@ -277,15 +532,11 @@ def validate_config(raw) -> tuple[dict, list[str]]:
             raise MaintenanceError(f"ownership.{key} must not contain whitespace")
     cfg["ownership"] = ownership
 
-    protected = cfg["protected_paths"]
-    if not isinstance(protected, list):
-        raise MaintenanceError("protected_paths must be a list")
+    protected = _validate_string_list(cfg["protected_paths"], "protected_paths")
     for item in protected:
-        if not isinstance(item, str) or not item.startswith("/"):
+        if not item.startswith("/"):
             raise MaintenanceError("protected_paths entries must be absolute paths")
-        if any(char in item for char in "\0\r\n"):
-            raise MaintenanceError("protected_paths contains unsafe characters")
-    cfg["protected_paths"] = list(protected)
+    cfg["protected_paths"] = protected
     return cfg, notes
 
 

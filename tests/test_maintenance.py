@@ -17,7 +17,19 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from t3maintenance import caches, config, engine, reporting, storage  # noqa: E402
+from t3maintenance import (  # noqa: E402
+    caches,
+    config,
+    engine,
+    host,
+    lifecycle,
+    provenance,
+    reporting,
+    storage,
+)
+from t3maintenance import (  # noqa: E402
+    inventory as inventory_mod,
+)
 from t3maintenance.adoption import adopt, release, revoke  # noqa: E402
 from t3maintenance.docker import (  # noqa: E402
     DockerSession,
@@ -153,28 +165,40 @@ class FakeRunner:
         image="sha256:" + "a" * 64,
         mounts=None,
         stopped_time=None,
+        started_at=None,
+        restart_policy=None,
     ):
         now = utcnow()
+        created = iso(now - timedelta(days=2))
         if running:
             state = {
                 "Running": True,
                 "Status": "running",
                 "FinishedAt": "0001-01-01T00:00:00Z",
+                "StartedAt": started_at or created,
             }
         else:
             finished = stopped_time or iso(now - timedelta(hours=stopped_hours))
-            state = {"Running": False, "Status": "exited", "FinishedAt": finished}
-        self.containers.append(
-            {
-                "Id": identity,
-                "Name": "/" + name,
-                "Created": iso(now - timedelta(days=2)),
-                "State": state,
-                "Config": {"Labels": labels or {}, "Image": "example:latest"},
-                "Image": image,
-                "Mounts": mounts or [],
+            state = {
+                "Running": False,
+                "Status": "exited",
+                "FinishedAt": finished,
+                "StartedAt": created,
             }
-        )
+        record = {
+            "Id": identity,
+            "Name": "/" + name,
+            "Created": created,
+            "State": state,
+            "Config": {"Labels": labels or {}, "Image": "example:latest"},
+            "Image": image,
+            "Mounts": mounts or [],
+        }
+        record["HostConfig"] = {
+            "AutoRemove": False,
+            "RestartPolicy": {"Name": restart_policy or "no"},
+        }
+        self.containers.append(record)
 
     def add_network(self, identity, name, *, age_hours=13, labels=None, attached=None):
         self.networks.append(
@@ -280,6 +304,15 @@ class FakeRunner:
             if any(item not in by_name for item in wanted):
                 return proc(args, 1, "", "No such volume")
             return proc(args, 0, json.dumps([by_name[item] for item in wanted]))
+        if args[:2] == ["docker", "stop"]:
+            identity = args[-1]
+            for item in self.containers:
+                if item["Id"] == identity:
+                    item["State"]["Running"] = False
+                    item["State"]["Status"] = "exited"
+                    item["State"]["FinishedAt"] = iso(utcnow())
+                    return proc(args, 0, identity)
+            return proc(args, 1, "", "no such container")
         if args[:2] == ["docker", "rm"]:
             identity = args[2]
             before = len(self.containers)
@@ -298,10 +331,15 @@ class FakeRunner:
             self.networks = [item for item in self.networks if item["Id"] != identity]
             return proc(args, 0 if len(self.networks) < before else 1)
         if args[:3] == ["docker", "image", "rm"]:
-            identity = args[3]
+            identity = args[-1]
             before = len(self.images)
             self.images = [item for item in self.images if item["Id"] != identity]
             return proc(args, 0 if len(self.images) < before else 1)
+        if args[:3] == ["docker", "volume", "rm"]:
+            name = args[3]
+            before = len(self.volumes)
+            self.volumes = [item for item in self.volumes if item["Name"] != name]
+            return proc(args, 0 if len(self.volumes) < before else 1)
         if args[:3] == ["docker", "buildx", "inspect"]:
             text = (
                 "Name:   default\n"
@@ -479,8 +517,15 @@ class BaseCase(unittest.TestCase):
         self.addCleanup(self.peer_patch.stop)
         for key in ("DOCKER_HOST", "DOCKER_CONTEXT"):
             os.environ.pop(key, None)
+        self.apt_cache = self.home / "apt-archives"
+        self.apt_patch = mock.patch(
+            "t3maintenance.caches.APT_CACHE_PATH", self.apt_cache
+        )
+        self.apt_patch.start()
+        self.addCleanup(self.apt_patch.stop)
         self.runner = FakeRunner(self.tmp)
         self.runner.socket.touch()
+        self.runner.uv_cache.mkdir()
 
     def tearDown(self):
         self.env.stop()
@@ -565,9 +610,13 @@ class BaseCase(unittest.TestCase):
 class ConfigTests(BaseCase):
     def test_public_defaults_are_conservative(self):
         cfg = self.write_config()
-        self.assertEqual(cfg["config_version"], 2)
-        self.assertEqual(cfg["cleanup_threshold"], 75)
+        self.assertEqual(cfg["config_version"], 3)
+        self.assertEqual(cfg["host_mode"], "shared")
+        self.assertEqual(cfg["cleanup_threshold"], 70)
+        self.assertEqual(cfg["critical_threshold"], 85)
+        self.assertEqual(cfg["target_threshold"], 60)
         self.assertEqual(cfg["min_free_gib"], 3.0)
+        self.assertEqual(cfg["maintenance_interval_minutes"], 5)
         self.assertFalse(cfg["automatic_cleanup"])
         self.assertTrue(cfg["lifecycle_dry_run"])
         self.assertFalse(any(cfg["automatic_stages"].values()))
@@ -1899,7 +1948,10 @@ class CleanupTests(BaseCase):
         self.assertEqual(
             [action["stage"] for action in report["actions"]], ["uv-cache"]
         )
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
@@ -2074,7 +2126,10 @@ class CleanupTests(BaseCase):
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertTrue(
             any(
                 action["stage"] == "owned-containers" and action["status"] == "skipped"
@@ -2115,7 +2170,10 @@ class CleanupTests(BaseCase):
             self.assertNotEqual(call[:3], ["docker", "network", "rm"])
             self.assertNotEqual(call[:3], ["docker", "image", "rm"])
             self.assertNotEqual(call[:3], ["docker", "buildx", "prune"])
-        self.assertIn(["uv", "cache", "prune"], self.runner.calls)
+        self.assertIn(
+            ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
+            self.runner.calls,
+        )
         self.assertTrue(report["failed"])
         self.assertTrue(
             any(
@@ -3790,7 +3848,8 @@ class SettlementTests(BaseCase):
         self.assertIn(["docker", "rm", "c" * 64], self.runner.calls)
         self.assertIn(["docker", "network", "rm", "d" * 64], self.runner.calls)
         self.assertIn(
-            ["docker", "image", "rm", "sha256:" + "b" * 64], self.runner.calls
+            ["docker", "image", "rm", "--no-prune", "sha256:" + "b" * 64],
+            self.runner.calls,
         )
         self.assertEqual(
             {action["resource"] for action in report["executed"]},
@@ -4205,7 +4264,9 @@ class SettlementTests(BaseCase):
             ctx=ctx,
             disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(59)),
         )
-        self.assertIn(["docker", "image", "rm", identity], self.runner.calls)
+        self.assertIn(
+            ["docker", "image", "rm", "--no-prune", identity], self.runner.calls
+        )
 
     def test_stale_release_for_recreated_image_is_not_authorized(self):
         cfg = self.write_config(lifecycle_dry_run=False)
@@ -4318,6 +4379,49 @@ class InstallationTests(BaseCase):
         self.assertTrue(self.project.exists())
         self.assertTrue(self.scratch.exists())
 
+    def test_installer_interval_uses_config_and_env_override(self):
+        source = self.source()
+        env = os.environ.copy()
+        env.update(
+            {
+                "T3_MAINT_BASE": str(self.base),
+                "T3_MAINT_BIN": str(self.bin),
+                "T3_MAINT_SYSTEMD_DIR": str(self.systemd),
+                "T3_MAINT_STATE": str(self.state),
+                "T3_MAINT_SYSTEMCTL": str(self.systemctl),
+                "T3_FAKE_SYSTEMCTL_STATE": str(self.systemctl_state),
+                "T3_MAINT_ALLOW_NONROOT": "1",
+                "T3_MAINT_PYTHON": sys.executable,
+                "T3_MAINT_PROJECT_ROOT": str(self.project),
+                "T3_MAINT_SCRATCH_ROOT": str(self.scratch),
+            }
+        )
+        env.pop("T3_MAINT_INTERVAL", None)
+        first = subprocess.run(
+            [str(source / "install.sh")], text=True, capture_output=True, env=env
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        timer = self.systemd / "t3-maintenance.timer"
+        self.assertIn("OnUnitActiveSec=5min", timer.read_text())
+        cfg = json.loads((self.base / "config.json").read_text())
+        cfg["maintenance_interval_minutes"] = 15
+        (self.base / "config.json").write_text(json.dumps(cfg))
+        second = subprocess.run(
+            [str(source / "install.sh")], text=True, capture_output=True, env=env
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("OnUnitActiveSec=15min", timer.read_text())
+        self.assertEqual(
+            json.loads((self.base / "installed.json").read_text())["interval"],
+            "15min",
+        )
+        env["T3_MAINT_INTERVAL"] = "7min"
+        third = subprocess.run(
+            [str(source / "install.sh")], text=True, capture_output=True, env=env
+        )
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertIn("OnUnitActiveSec=7min", timer.read_text())
+
     def test_failed_activation_restores_prior_files_and_service_state(self):
         import installer
 
@@ -4399,7 +4503,9 @@ class InstallationTests(BaseCase):
         result = self.run_script(source, "install.sh")
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = json.loads((self.base / "config.json").read_text())
-        self.assertEqual(cfg["config_version"], 2)
+        self.assertEqual(cfg["config_version"], 3)
+        self.assertEqual(cfg["host_mode"], "shared")
+        self.assertFalse(cfg["automatic_stages"]["abandoned-containers"])
         self.assertEqual(cfg["cleanup_threshold"], 70)
         self.assertTrue(cfg["automatic_cleanup"])
         backups = list((self.base / "backups").iterdir())
@@ -4522,6 +4628,82 @@ class InstallationTests(BaseCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(real.exists())
 
+    def test_install_wrappers_refuse_unrecognized_files_and_preserve_user_files(self):
+        source = self.source()
+        agent_bin = self.base / "agent-bin"
+        agent_bin.mkdir()
+        user_docker = agent_bin / "docker"
+        user_docker.write_text("#!/bin/sh\necho user-docker\n")
+        blocked = self.run_script(source, "install.sh")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("refusing to overwrite unrecognized file", blocked.stderr)
+        self.assertEqual(user_docker.read_text(), "#!/bin/sh\necho user-docker\n")
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        user_docker.unlink()
+        unrelated = agent_bin / "my-agent-tool"
+        unrelated.write_text("keep me")
+        installed = self.run_script(source, "install.sh")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        for name in ("docker", "docker-compose"):
+            wrapper = agent_bin / name
+            self.assertTrue(wrapper.exists(), name)
+            self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
+            self.assertIn(provenance.WRAPPER_MARKER, wrapper.read_text())
+        self.assertEqual(unrelated.read_text(), "keep me")
+        removed = self.run_script(source, "uninstall.sh")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertFalse((agent_bin / "docker").exists())
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(unrelated.read_text(), "keep me")
+
+    def test_rollback_removes_managed_wrappers_and_preserves_post_backup_files(self):
+        source = self.source()
+        self.base.mkdir(parents=True, exist_ok=True)
+        (self.base / "t3-maintenance.py").write_text("# baseline\n")
+        (self.base / "config.json").write_text(
+            json.dumps(
+                {
+                    "cleanup_threshold": 70,
+                    "critical_threshold": 85,
+                    "target_threshold": 60,
+                }
+            )
+        )
+        installed = self.run_script(source, "install.sh")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        agent_bin = self.base / "agent-bin"
+        self.assertTrue((agent_bin / "docker").exists())
+        added = agent_bin / "operator-tool"
+        added.write_text("post-install")
+        backup_id = sorted((self.base / "backups").iterdir())[0].name
+        rollback = self.run_script(source, "rollback.sh", "--backup", backup_id)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertIn("# baseline", (self.base / "t3-maintenance.py").read_text())
+        self.assertFalse((agent_bin / "docker").exists())
+        self.assertFalse((agent_bin / "docker-compose").exists())
+        self.assertTrue(added.exists())
+        self.assertEqual(added.read_text(), "post-install")
+
+    def test_rollback_merges_backup_agent_bin_without_clobbering_later_files(self):
+        source = self.source()
+        self.assertEqual(self.run_script(source, "install.sh").returncode, 0)
+        agent_bin = self.base / "agent-bin"
+        (agent_bin / "backup-tool").write_text("from-first-install")
+        second = self.run_script(source, "install.sh")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        backup_id = sorted((self.base / "backups").iterdir())[-1].name
+        (agent_bin / "later-tool").write_text("added-after-second-install")
+        rollback = self.run_script(source, "rollback.sh", "--backup", backup_id)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertTrue((agent_bin / "backup-tool").exists())
+        self.assertEqual((agent_bin / "backup-tool").read_text(), "from-first-install")
+        self.assertTrue((agent_bin / "later-tool").exists())
+        self.assertEqual(
+            (agent_bin / "later-tool").read_text(), "added-after-second-install"
+        )
+        self.assertIn(provenance.WRAPPER_MARKER, (agent_bin / "docker").read_text())
+
 
 class CliTests(BaseCase):
     def run_cli(self, *args):
@@ -4564,6 +4746,1355 @@ class CliTests(BaseCase):
                 self.assertIn("holds the lock", result.stderr, command)
         finally:
             reporting.close_lock(handle)
+
+
+def use_isolated_proc(test):
+    # Exercise the real scanner without depending on runner ptrace permissions.
+    proc_root = test.tmp / "isolated-proc"
+    proc_root.mkdir()
+    patcher = mock.patch.object(host, "PROC_ROOT", proc_root)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+class DedicatedHostTests(BaseCase):
+    def setUp(self):
+        super().setUp()
+        use_isolated_proc(self)
+        # Keep all cache paths inside the isolated HOME so cache-root guards
+        # can be exercised realistically.
+        self.runner.npm_cache = self.home / ".npm"
+        self.runner.uv_cache = self.home / "uv-cache"
+        self.runner.pip_cache = self.home / "pip-cache"
+        self.runner.pnpm_store = self.home / "pnpm-store"
+
+    def dcfg(self, stages=(), **overrides):
+        cfg = copy.deepcopy(config.DEFAULT_CONFIG)
+        cfg["host_mode"] = "dedicated"
+        cfg["dedicated"]["allow_unsynchronized_volume_removal"] = True
+        cfg["docker"]["allowed_endpoints"] = [f"unix://{self.runner.socket}"]
+        cfg["lifecycle_dry_run"] = False
+        cfg["capabilities"]["buildkit"] = False
+        for stage in stages:
+            cfg["automatic_stages"][stage] = True
+        for key, value in overrides.items():
+            if key in {"dedicated", "capabilities"}:
+                for nested, nested_value in value.items():
+                    if isinstance(nested_value, dict) and isinstance(
+                        cfg[key].get(nested), dict
+                    ):
+                        cfg[key][nested].update(nested_value)
+                    else:
+                        cfg[key][nested] = nested_value
+            elif key in {"exclusions", "automatic_stages"} and isinstance(value, dict):
+                cfg[key].update(value)
+            else:
+                cfg[key] = value
+        (self.base / "config.json").write_text(json.dumps(cfg))
+        return config.load_config()
+
+    def discard_labels(self, task, *, disposable="true", role="test", **extra):
+        labels = {
+            "io.t3code.task-id": task,
+            "io.t3code.disposable": disposable,
+            "io.t3code.role": role,
+        }
+        for key, value in extra.items():
+            labels[key if "." in key else f"io.t3code.{key}"] = value
+        return labels
+
+    def completed_thread(self, task, *, age_hours=2.0, **overrides):
+        now = utcnow()
+        stamp = now - timedelta(hours=age_hours)
+        values = {
+            "id": task,
+            "updated_at": stamp,
+            "deleted_at": None,
+            "archived": False,
+            "latest_run_status": "completed",
+            "latest_run_completed_at": stamp,
+        }
+        values.update(overrides)
+        return ThreadState(**values)
+
+    def active_thread(self, task, *, worktree_path=None):
+        now = utcnow()
+        return ThreadState(
+            id=task,
+            updated_at=now,
+            deleted_at=None,
+            archived=False,
+            latest_run_status="running",
+            session_running=True,
+            worktree_path=worktree_path,
+        )
+
+    def make_snapshot(self, *threads):
+        snapshot = T3Snapshot(
+            available=True,
+            complete=True,
+            database=str(self.tmp / "statev2.sqlite"),
+            threads={thread.id: thread for thread in threads},
+            recent_protection_hours=24,
+            retired_task_grace_hours=24,
+        )
+        for thread in threads:
+            if snapshot.is_active(thread):
+                snapshot.active_thread_ids.add(thread.id)
+            if thread.worktree_path:
+                snapshot.worktree_threads.setdefault(thread.worktree_path, []).append(
+                    thread.id
+                )
+        return snapshot
+
+    def cleanup_with(self, cfg, *, snapshot=None, ctx=None, disk=None, **kwargs):
+        ctx = ctx or self.ctx(cfg, snapshot=snapshot)
+        disk_value = disk or make_disk(80, 4 * 1024 * 1024)
+        return engine.cleanup(
+            cfg,
+            use_lock=False,
+            ctx=ctx,
+            disk_fn=lambda: disk_value,
+            **kwargs,
+        )
+
+    def test_unlabelled_worktree_container_is_attributed_but_protected(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        worktree = self.project / "worktrees" / "task-done"
+        source = worktree / "src"
+        source.mkdir(parents=True)
+        snapshot = self.make_snapshot(
+            self.completed_thread("task-done", worktree_path=str(worktree))
+        )
+        self.runner.add_container(
+            "c" * 64,
+            "worker",
+            mounts=[{"Type": "bind", "Source": str(source), "Destination": "/work"}],
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        action = next(
+            row for row in report["skipped"] if row.get("resource") == "c" * 64
+        )
+        self.assertEqual(action["task_id"], "task-done")
+        self.assertIn("not proven disposable", " ".join(action["reasons"]))
+
+    def test_active_or_recently_completed_task_protects_container(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        self.runner.add_container(
+            "a" * 64, "active", labels=self.discard_labels("task-active")
+        )
+        active = self.make_snapshot(self.active_thread("task-active"))
+        report = self.cleanup_with(cfg, snapshot=active)
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "a" * 64
+                and action.get("status") == "protected"
+                and any(
+                    "task protection" in reason for reason in action.get("reasons", [])
+                )
+                for action in report["skipped"]
+            )
+        )
+        self.runner.containers = []
+        self.runner.add_container(
+            "b" * 64, "recent", labels=self.discard_labels("task-recent")
+        )
+        recent = self.make_snapshot(self.completed_thread("task-recent", age_hours=0.1))
+        report = self.cleanup_with(cfg, snapshot=recent)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "b" * 64
+                and "task completed too recently" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+
+    def test_running_container_requires_old_start_and_uses_graceful_stop(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        self.runner.add_container(
+            "d" * 64,
+            "restarted",
+            running=True,
+            started_at=iso(utcnow() - timedelta(minutes=5)),
+            labels=self.discard_labels("task-old"),
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertTrue(
+            any(
+                "abandoned-running grace" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+        self.runner.containers = []
+        self.runner.calls.clear()
+        self.runner.add_container(
+            "e" * 64,
+            "abandoned",
+            running=True,
+            started_at=iso(utcnow() - timedelta(hours=2)),
+            labels=self.discard_labels("task-old"),
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        stop_calls = [
+            call for call in self.runner.calls if call[:2] == ["docker", "stop"]
+        ]
+        rm_calls = [call for call in self.runner.calls if call[:2] == ["docker", "rm"]]
+        self.assertEqual(len(stop_calls), 1, report)
+        self.assertEqual(stop_calls[0][:4], ["docker", "stop", "--time", "10"])
+        self.assertNotIn("--force", stop_calls[0])
+        self.assertEqual(len(rm_calls), 1, report)
+        self.assertLess(
+            self.runner.calls.index(stop_calls[0]),
+            self.runner.calls.index(rm_calls[0]),
+        )
+        self.assertTrue(
+            any(action.get("graceful_stop") for action in report["executed"])
+        )
+
+    def test_graceful_stop_failure_blocks_container_removal(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        cfg["dedicated"]["allow_unsynchronized_container_stop"] = True
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        self.runner.command_failures.add("docker stop")
+        self.runner.add_container(
+            "f" * 64,
+            "stuck",
+            running=True,
+            started_at=iso(utcnow() - timedelta(hours=2)),
+            labels=self.discard_labels("task-old"),
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("status") == "failed"
+                and "graceful stop failed" in action.get("error", "")
+                for action in report["failed"]
+            )
+        )
+
+    def test_unassociated_container_protected_while_active(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        self.runner.add_container("1" * 64, "orphan")
+        active = self.make_snapshot(self.active_thread("task-live"))
+        report = self.cleanup_with(cfg, snapshot=active)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "1" * 64
+                and "no reliable task association"
+                in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+
+    def test_idle_host_reconciles_explicit_disposable_unassociated_resources(self):
+        cfg = self.dcfg(["abandoned-containers", "unused-networks", "unused-images"])
+        snapshot = self.make_snapshot(self.completed_thread("task-idle"))
+        self.assertFalse(snapshot.has_live_activity())
+        self.runner.add_container(
+            "2" * 64, "test-orphan", labels={"io.t3code.role": "test"}
+        )
+        self.runner.add_network("3" * 64, "orphan-net", age_hours=3)
+        self.runner.add_image("sha256:" + "b" * 64, age_hours=48, tags=["old:1"])
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertTrue(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls), report
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "network", "rm"] for call in self.runner.calls)
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
+        )
+
+    def test_unassociated_network_and_image_protected_while_active(self):
+        cfg = self.dcfg(["unused-networks", "unused-images"])
+        active = self.make_snapshot(self.active_thread("task-live"))
+        self.runner.add_network("4" * 64, "live-net", age_hours=3)
+        image_id = "sha256:" + "c" * 64
+        self.runner.add_image(image_id, age_hours=48, tags=["live:1"])
+        report = self.cleanup_with(cfg, snapshot=active)
+        self.assertFalse(
+            any(call[:3] == ["docker", "network", "rm"] for call in self.runner.calls)
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "image", "rm"] for call in self.runner.calls)
+        )
+        protected_ids = {
+            action.get("resource")
+            for action in report["skipped"]
+            if action.get("status") == "protected"
+        }
+        self.assertIn("4" * 64, protected_ids)
+        self.assertIn(image_id, protected_ids)
+
+    def test_postgres_style_persistent_volume_and_restart_policy_protect(self):
+        cfg = self.dcfg(["abandoned-containers", "disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-db"))
+        self.runner.add_volume("pgdata")
+        self.runner.add_container(
+            "5" * 64,
+            "postgres",
+            labels=self.discard_labels("task-db"),
+            mounts=[
+                {
+                    "Type": "volume",
+                    "Name": "pgdata",
+                    "Destination": "/var/lib/postgresql/data",
+                }
+            ],
+            restart_policy="unless-stopped",
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "volume", "rm"] for call in self.runner.calls)
+        )
+        reasons = " ".join(
+            reason
+            for action in report["skipped"]
+            for reason in action.get("reasons", [])
+        )
+        self.assertIn("unclassified named volume", reasons)
+        self.assertIn("restart policy", reasons)
+
+    def test_disposable_volumes_removed_after_container_removal(self):
+        cfg = self.dcfg(["abandoned-containers", "disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-test"))
+        self.runner.add_volume("anon-test", labels={"com.docker.volume.anonymous": ""})
+        self.runner.add_volume("test-vol", labels=self.discard_labels("task-test"))
+        self.runner.add_container(
+            "6" * 64,
+            "test-db",
+            labels=self.discard_labels("task-test"),
+            mounts=[
+                {"Type": "volume", "Name": "anon-test", "Destination": "/tmp"},
+                {"Type": "volume", "Name": "test-vol", "Destination": "/data"},
+            ],
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        container_rm = [
+            call for call in self.runner.calls if call[:2] == ["docker", "rm"]
+        ]
+        volume_rm = [
+            call for call in self.runner.calls if call[:3] == ["docker", "volume", "rm"]
+        ]
+        self.assertEqual(len(container_rm), 1, report)
+        self.assertEqual(
+            sorted(call[3] for call in volume_rm), ["anon-test", "test-vol"], report
+        )
+        self.assertLess(
+            self.runner.calls.index(container_rm[0]),
+            min(self.runner.calls.index(call) for call in volume_rm),
+        )
+        self.assertFalse(
+            any(call[:2] in (["docker", "stop"],) for call in self.runner.calls)
+        )
+
+    def test_shared_and_survive_completion_resources_are_protected(self):
+        cfg = self.dcfg(["abandoned-containers", "unused-networks"])
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        self.runner.add_container(
+            "7" * 64,
+            "shared",
+            labels=self.discard_labels("task-old", shared="true"),
+        )
+        self.runner.add_container(
+            "8" * 64,
+            "survivor",
+            labels=self.discard_labels("task-old", **{"survive-completion": "true"}),
+        )
+        self.runner.add_network(
+            "9" * 64,
+            "shared-net",
+            age_hours=3,
+            labels={"io.t3code.shared": "true"},
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertFalse(
+            any(call[:3] == ["docker", "network", "rm"] for call in self.runner.calls)
+        )
+        reasons = " ".join(
+            reason
+            for action in report["skipped"]
+            for reason in action.get("reasons", [])
+        )
+        self.assertIn("shared", reasons)
+        self.assertIn("survive-completion", reasons)
+
+    def test_concurrent_task_resume_after_plan_blocks_cleanup(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        initial = self.make_snapshot(self.completed_thread("task-resume"))
+        active = self.make_snapshot(self.active_thread("task-resume"))
+        self.runner.add_container(
+            "aa" * 32, "resumable", labels=self.discard_labels("task-resume")
+        )
+        ctx = engine.Context(
+            cfg=cfg,
+            runner=self.runner,
+            session=self.session(cfg),
+            registry=Registry.load(),
+            snapshot=initial,
+            registry_loader=lambda: Registry.load(self.state / "ownership.json"),
+            snapshot_loader=lambda: active,
+        )
+        report = self.cleanup_with(cfg, ctx=ctx)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("resource") == "aa" * 32
+                and action.get("status") == "protected"
+                and any(
+                    "task protection" in reason for reason in action.get("reasons", [])
+                )
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+
+    def test_revalidation_failure_blocks_remaining_docker_actions(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        for letter in ("bb", "cc"):
+            self.runner.add_container(
+                letter * 32,
+                "worker-" + letter,
+                labels=self.discard_labels("task-old"),
+            )
+
+        def fail_snapshot():
+            raise MaintenanceError("T3 state vanished during cleanup")
+
+        ctx = engine.Context(
+            cfg=cfg,
+            runner=self.runner,
+            session=self.session(cfg),
+            registry=Registry.load(),
+            snapshot=snapshot,
+            registry_loader=lambda: Registry.load(self.state / "ownership.json"),
+            snapshot_loader=fail_snapshot,
+        )
+        report = self.cleanup_with(cfg, ctx=ctx)
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertTrue(report["failed"])
+        self.assertTrue(
+            any(action.get("status") == "skipped" for action in report["skipped"])
+        )
+
+    def test_buildkit_budget_and_critical_retention_in_dedicated_mode(self):
+        cfg = self.dcfg(["docker-build-cache"], capabilities={"buildkit": True})
+        self.cleanup_with(cfg)
+        prune_calls = [
+            call
+            for call in self.runner.calls
+            if call[:3] == ["docker", "buildx", "prune"] and "--help" not in call
+        ]
+        self.assertEqual(len(prune_calls), 1, self.runner.calls)
+        self.assertIn("--filter", prune_calls[0])
+        self.assertIn("until=24h", prune_calls[0])
+        self.assertIn("--max-used-space", prune_calls[0])
+        self.assertIn("2048MiB", prune_calls[0])
+        self.runner.calls.clear()
+        critical = self.cleanup_with(cfg, disk=make_disk(90, 100 * 1024), force=True)
+        prune_calls = [
+            call
+            for call in self.runner.calls
+            if call[:3] == ["docker", "buildx", "prune"] and "--help" not in call
+        ]
+        self.assertEqual(len(prune_calls), 1, self.runner.calls)
+        self.assertIn("until=6h", prune_calls[0])
+        self.assertTrue(critical.get("critical_pressure"))
+
+    def test_pressure_staging_stops_when_target_is_met(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        for letter in ("dd", "ee"):
+            self.runner.add_container(
+                letter * 32,
+                "worker-" + letter,
+                labels=self.discard_labels("task-old"),
+            )
+        values = disk_values(
+            make_disk(80, 4 * 1024 * 1024),
+            make_disk(80, 4 * 1024 * 1024),
+            make_disk(55, 10 * 1024 * 1024),
+            make_disk(55, 10 * 1024 * 1024),
+        )
+        report = engine.cleanup(
+            cfg, use_lock=False, ctx=self.ctx(cfg, snapshot=snapshot), disk_fn=values
+        )
+        self.assertTrue(report["target_reached"], report)
+        self.assertEqual(len(report["executed"]), 1, report)
+        self.assertTrue(
+            any(
+                action.get("status") == "skipped"
+                and "recovery target met" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+        self.assertEqual(len(self.runner.containers), 1)
+
+    def test_dry_run_reports_full_state_without_mutating_or_persisting_inventory(self):
+        cfg = self.dcfg(["abandoned-containers", "package-caches", "logs"])
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        self.runner.add_container(
+            "ff" * 32, "dry", labels=self.discard_labels("task-old")
+        )
+        cache = self.home / ".npm" / "_cacache"
+        old = cache / "old"
+        old.mkdir(parents=True)
+        (old / "data").write_text("x", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        os.utime(old, (old_time, old_time))
+        os.utime(cache, (old_time, old_time))
+        self.runner.du[str(old)] = 4096
+        logs = self.tmp / "t3" / "userdata" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        active_log = logs / "server.log"
+        active_log.write_text("active", encoding="utf-8")
+        report = self.cleanup_with(cfg, snapshot=snapshot, dry_run=True)
+        self.assertEqual(report["result"], "dry-run")
+        self.assertTrue(report["dry_run"])
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertTrue(old.exists())
+        self.assertTrue(active_log.exists())
+        self.assertFalse(inventory_mod.inventory_path().exists())
+        self.assertTrue(Path(report["report_path"]).exists())
+        for key in (
+            "host_mode",
+            "disk",
+            "inventory",
+            "lifecycle",
+            "reclaimable_by_category",
+            "active_task_protections",
+            "budgets",
+            "planned_actions",
+            "planned",
+            "unreachable_reasons",
+            "service_health",
+            "last_successful_maintenance",
+        ):
+            self.assertIn(key, report)
+        self.assertTrue(
+            any(
+                action.get("stage") == "abandoned-containers"
+                for action in report["planned"]
+            )
+        )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
+
+    def test_inventory_persistence_restart_history_and_fail_closed(self):
+        path = self.state / "inventory.json"
+        store = inventory_mod.ResourceInventory(path)
+        store.observe(
+            [
+                {
+                    "kind": "volume",
+                    "id": "vol",
+                    "name": "vol",
+                    "category": "docker-volumes",
+                    "instance_token": "volume:t1",
+                    "task_id": "task-a",
+                    "details": {"verified_disposable": True},
+                }
+            ],
+            complete_categories={"docker-volumes"},
+        )
+        store.record_outcome(
+            "volume", "vol", action="test", result="protected", reason="held"
+        )
+        first_seen = store.resources["volume:vol"]["first_seen_at"]
+        store.save()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        reloaded = inventory_mod.ResourceInventory.load(path)
+        self.assertFalse(reloaded.load_failed)
+        self.assertEqual(
+            reloaded.resources["volume:vol"]["previous_outcomes"][0]["result"],
+            "protected",
+        )
+        # Incomplete/other-category scan never marks unobserved records missing.
+        reloaded.observe(
+            [
+                {
+                    "kind": "image",
+                    "id": "img",
+                    "name": "img",
+                    "category": "docker-images",
+                    "instance_token": "image:t1",
+                }
+            ],
+            complete_categories={"docker-images"},
+        )
+        self.assertTrue(reloaded.resources["volume:vol"]["present"])
+        # Complete scan of the category marks missing but preserves history.
+        reloaded.observe([], complete_categories={"docker-volumes"})
+        self.assertFalse(reloaded.resources["volume:vol"]["present"])
+        self.assertIsNotNone(reloaded.resources["volume:vol"]["last_missing_at"])
+        # Reappearance after observed absence resets tracking even with the same token.
+        reloaded.observe(
+            [
+                {
+                    "kind": "volume",
+                    "id": "vol",
+                    "name": "vol",
+                    "category": "docker-volumes",
+                    "instance_token": "volume:t1",
+                    "task_id": "task-a",
+                    "details": {"verified_disposable": True},
+                }
+            ],
+            complete_categories={"docker-volumes"},
+        )
+        record = reloaded.resources["volume:vol"]
+        self.assertTrue(record["present"])
+        self.assertNotEqual(record["first_seen_at"], first_seen)
+        self.assertEqual(record["previous_outcomes"], [])
+        # A recreated instance resets metadata and never inherits history.
+        reloaded.observe(
+            [
+                {
+                    "kind": "volume",
+                    "id": "vol",
+                    "name": "vol",
+                    "category": "docker-volumes",
+                    "instance_token": "volume:t2",
+                    "task_id": "task-a",
+                    "details": {"verified_disposable": True},
+                }
+            ],
+            complete_categories={"docker-volumes"},
+        )
+        record = reloaded.resources["volume:vol"]
+        self.assertEqual(record["instance_token"], "volume:t2")
+        self.assertEqual(record["previous_outcomes"], [])
+        self.assertNotEqual(record["first_seen_at"], first_seen)
+        reloaded.save()
+        path.write_text('{"schema": 999, "resources": {}}', encoding="utf-8")
+        broken = inventory_mod.ResourceInventory.load(path)
+        self.assertTrue(broken.load_failed)
+        with self.assertRaises(MaintenanceError):
+            broken.save()
+
+    def test_changed_volume_instance_never_reuses_history_and_corrupt_inventory_blocks(
+        self,
+    ):
+        from t3maintenance.docker import Volume
+
+        cfg = self.dcfg(["abandoned-containers", "disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-a"))
+        now = utcnow()
+        volume = Volume(
+            name="vol",
+            driver="local",
+            created=iso(now - timedelta(days=2)),
+            labels={},
+            attached=[],
+            anonymous=True,
+            instance_token="volume:new",
+        )
+        previous = {
+            "instance_token": "volume:old",
+            "details": {"verified_disposable": True},
+            "task_id": "task-a",
+        }
+        assessment = lifecycle.assess_volume(
+            volume, cfg, snapshot, inventory_record=previous, now=now
+        )
+        self.assertFalse(assessment["cleanup_eligible"])
+        self.assertTrue(
+            any("unreferenced" in reason for reason in assessment["protected_reasons"])
+        )
+        # Corrupt persisted inventory fails closed before any Docker mutation.
+        self.runner.add_container(
+            "12" * 32, "worker", labels=self.discard_labels("task-a")
+        )
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "inventory.json").write_text(
+            '{"schema": 999, "resources": {}}', encoding="utf-8"
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(
+                call[:2] in (["docker", "rm"], ["docker", "stop"])
+                for call in self.runner.calls
+            )
+        )
+        self.assertIn("inventory", report.get("blockers", {}))
+        self.assertTrue(
+            any(
+                "persisted inventory could not be loaded" in reason
+                for reasons in report["blockers"].values()
+                for reason in reasons
+            )
+        )
+
+    def test_apt_lock_and_partial_are_never_cache_cleanup_targets(self):
+        cfg = self.dcfg(
+            ["package-caches"],
+            dedicated={"cache_budgets_mib": {"apt": 100}},
+        )
+        apt = self.home / "apt-archives"
+        apt.mkdir(parents=True)
+        lock = apt / "lock"
+        lock.write_text("", encoding="utf-8")
+        partial = apt / "partial"
+        partial.mkdir()
+        partial_file = partial / "download.deb"
+        partial_file.write_text("partial", encoding="utf-8")
+        package = apt / "old.deb"
+        package.write_text("package", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        for path in (lock, partial_file, package, partial, apt):
+            os.utime(path, (old_time, old_time))
+        data = host.cache_inventory(cfg, self.runner)
+        self.assertTrue(data["ok"], data)
+        self.runner.du[str(package)] = 2048
+        actions = host.plan_cache_actions(data, cfg, self.runner)
+        paths = {action.get("path") for action in actions}
+        self.assertIn(str(package), paths)
+        self.assertNotIn(str(lock), paths)
+        self.assertNotIn(str(partial), paths)
+        self.assertNotIn(str(partial_file), paths)
+
+    def test_cache_entry_age_budget_cleanup_and_exclusion_scope(self):
+        cfg = self.dcfg(
+            ["package-caches"],
+            dedicated={"cache_budgets_mib": {"npm": 100}},
+        )
+        cache = self.home / ".npm" / "_cacache"
+        old = cache / "old-entry"
+        new = cache / "new-entry"
+        old.mkdir(parents=True)
+        new.mkdir(parents=True)
+        (old / "blob").write_text("old", encoding="utf-8")
+        (new / "blob").write_text("new", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        os.utime(old, (old_time, old_time))
+        os.utime(cache, (old_time, old_time))
+        self.runner.du[str(old)] = 4096
+        self.runner.du[str(new)] = 1024
+        report = self.cleanup_with(cfg)
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
+        self.assertFalse(report["executed"])
+
+    def test_excluded_cache_is_protected_without_blocking_unrelated_cache(self):
+        npm_cache = self.home / ".npm" / "_cacache"
+        old = npm_cache / "old-entry"
+        old.mkdir(parents=True)
+        (old / "blob").write_text("old", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        os.utime(old, (old_time, old_time))
+        os.utime(npm_cache, (old_time, old_time))
+        uv_cache = self.home / "uv-cache"
+        uv_cache.mkdir(parents=True)
+        os.utime(uv_cache, (old_time, old_time))
+        cfg = self.dcfg(
+            ["package-caches"],
+            dedicated={"cache_budgets_mib": {"npm": 100, "uv": 100}},
+            exclusions={
+                "paths": [str(npm_cache)],
+                "containers": [],
+                "volumes": [],
+                "images": [],
+                "networks": [],
+            },
+        )
+        data = host.cache_inventory(cfg, self.runner)
+        self.assertTrue(data["ok"], data)
+        npm = next(entry for entry in data["entries"] if entry.get("key") == "npm")
+        self.assertTrue(npm.get("excluded"))
+        self.assertTrue(npm.get("protected"))
+        self.assertFalse(npm.get("cleanup_eligible"))
+        report = self.cleanup_with(cfg)
+        self.assertTrue(old.exists())
+        self.assertTrue(
+            any(call[:2] == ["uv", "cache"] for call in self.runner.calls),
+            self.runner.calls,
+        )
+        self.assertFalse(
+            any(
+                action.get("stage") == "package-caches"
+                and action.get("status") == "skipped"
+                and "cache inventory is incomplete"
+                in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+
+    def test_log_cleanup_is_report_only_even_for_old_rotated_logs(self):
+        cfg = self.dcfg(["logs"])
+        logs = self.tmp / "t3" / "userdata" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        active = logs / "server.log"
+        active.write_text("active-log-data", encoding="utf-8")
+        rotated = logs / "server.log.1"
+        rotated.write_text("rotated-log-data" * 100, encoding="utf-8")
+        expired = logs / "server.log.2.gz"
+        expired.write_bytes(b"expired-gzip-data" * 20)
+        recent = logs / "server.log.3"
+        recent.write_text("recent", encoding="utf-8")
+        now = utcnow()
+        old_active = (now - timedelta(days=30)).timestamp()
+        os.utime(active, (old_active, old_active))
+        old_rotated = (now - timedelta(hours=48)).timestamp()
+        os.utime(rotated, (old_rotated, old_rotated))
+        old_expired = (now - timedelta(days=8)).timestamp()
+        os.utime(expired, (old_expired, old_expired))
+        os.utime(recent, None)
+        report = self.cleanup_with(cfg)
+        for path in (active, rotated, expired, recent):
+            self.assertTrue(path.exists())
+        self.assertFalse((logs / "server.log.1.gz").exists())
+        self.assertFalse(report["executed"])
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["logs"])
+
+    def test_excluded_logs_do_not_create_budget_pressure_for_managed_logs(self):
+        logs = self.tmp / "t3" / "userdata" / "logs"
+        protected_dir = logs / "archive"
+        protected_dir.mkdir(parents=True, exist_ok=True)
+        protected_file = protected_dir / "server.log.1"
+        protected_file.write_bytes(b"p" * (2 * 1024 * 1024))
+        managed = logs / "server.log"
+        managed.write_bytes(b"m" * 1024)
+        cfg = self.dcfg(
+            ["logs"],
+            dedicated={"log_max_total_mib": 1},
+            exclusions={
+                "paths": [str(protected_dir)],
+                "containers": [],
+                "volumes": [],
+                "images": [],
+                "networks": [],
+            },
+        )
+        data = host.log_inventory(cfg, self.runner)
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(data["protected_bytes"], 2 * 1024 * 1024)
+        self.assertLess(data["managed_bytes"], 1024 * 1024)
+        actions = host.plan_log_actions(data, cfg)
+        self.assertEqual(actions, [], actions)
+        self.assertFalse(
+            any(
+                item.get("path") == str(protected_file) and not item.get("protected")
+                for item in data["files"]
+            )
+        )
+        report = self.cleanup_with(cfg)
+        self.assertTrue(protected_file.exists())
+        self.assertTrue(managed.exists())
+        self.assertTrue(
+            any(
+                "excluded by configured path rule" in reason
+                for reasons in report.get("blockers", {}).values()
+                for reason in reasons
+            )
+        )
+
+    def test_over_budget_managed_non_rotated_log_reports_blocker(self):
+        cfg = self.dcfg(["logs"], dedicated={"log_max_total_mib": 1})
+        logs = self.tmp / "t3" / "userdata" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        current = logs / "custom.ndjson"
+        current.write_bytes(b"c" * (2 * 1024 * 1024))
+        report = self.cleanup_with(cfg)
+        self.assertTrue(current.exists())
+        self.assertFalse(
+            any(
+                action.get("kind") == "log" and action.get("status") == "executed"
+                for action in report["actions"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "still exceed" in reason and "budget" in reason
+                for reasons in report.get("blockers", {}).values()
+                for reason in reasons
+            ),
+            report.get("blockers"),
+        )
+
+    def test_dedicated_audit_reuses_single_cache_inventory_scan(self):
+        cfg = self.dcfg([])
+        self.runner.set_disk(80, 4 * 1024 * 1024)
+        from t3maintenance import caches as caches_mod
+
+        with mock.patch.object(
+            caches_mod, "cache_inventory", wraps=caches_mod.cache_inventory
+        ) as scanned:
+            audit = engine.audit_report(cfg, self.runner)
+        self.assertEqual(scanned.call_count, 1)
+        self.assertEqual(audit["caches"], audit["host_caches"])
+
+    def test_runtime_versions_keep_current_and_rollback_and_unknown_current_fails_closed(
+        self,
+    ):
+        cfg = self.dcfg(["runtime-versions"])
+        versions = self.home / ".t3" / "runtime" / "versions"
+        for name in ("1.0.0", "1.1.0", "2.0.0"):
+            (versions / name).mkdir(parents=True)
+        metadata = config.t3_base_dir() / "userdata" / "server-runtime.json"
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text(json.dumps({"serverVersion": "2.0.0"}), encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=40)).timestamp()
+        for child in versions.iterdir():
+            os.utime(child, (old_time, old_time))
+        report = self.cleanup_with(cfg)
+        self.assertTrue(
+            all((versions / name).exists() for name in ("1.0.0", "1.1.0", "2.0.0"))
+        )
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["runtime-versions"])
+        # Unknown current version fails closed and protects all versions.
+        probe = self.tmp / "runtime-probe"
+        for name in ("1.0.0", "2.0.0"):
+            (probe / name).mkdir(parents=True)
+        empty_proc = self.tmp / "empty-proc"
+        empty_proc.mkdir()
+        with mock.patch.object(
+            host.config, "t3_base_dir", return_value=self.tmp / "probe-base"
+        ):
+            unknown = host.runtime_inventory(
+                cfg, self.runner, runtime_root=probe, proc_root=empty_proc
+            )
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["candidate_versions"], [])
+        self.assertTrue(
+            all(not entry["cleanup_eligible"] for entry in unknown["entries"])
+        )
+        # Critical retention reevaluates only age-protected entries; current
+        # and retained rollback versions stay protected.
+        extra = versions / "0.9.0"
+        extra.mkdir(parents=True)
+        recent_time = (utcnow() - timedelta(days=2)).timestamp()
+        os.utime(extra, (recent_time, recent_time))
+        normal = host.runtime_inventory(
+            cfg, self.runner, runtime_root=versions, proc_root=empty_proc
+        )
+        self.assertTrue(normal["ok"])
+        self.assertEqual(
+            [a["id"] for a in host.plan_runtime_actions(normal, cfg)], ["1.0.0"]
+        )
+        critical_actions = host.plan_runtime_actions(normal, cfg, critical=True)
+        self.assertEqual(
+            {action.get("id") for action in critical_actions}, {"1.0.0", "0.9.0"}
+        )
+
+    def test_playwright_browser_cleanup_respects_manifests_and_unresolved_links(self):
+        cfg = self.dcfg(["browser-caches"])
+        root = self.home / ".cache" / "ms-playwright"
+        old_browser = root / "chromium-100"
+        referenced = root / "firefox-200"
+        old_browser.mkdir(parents=True)
+        referenced.mkdir(parents=True)
+        old_time = (utcnow() - timedelta(days=40)).timestamp()
+        for child in (old_browser, referenced):
+            os.utime(child, (old_time, old_time))
+        manifest = self.project / "node_modules" / "playwright-core" / "browsers.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(
+            json.dumps({"browsers": [{"name": "firefox", "revision": "200"}]}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root)}):
+            report = self.cleanup_with(cfg)
+        self.assertTrue(old_browser.exists())
+        self.assertTrue(referenced.exists())
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["browser-caches"])
+        # A symlinked/unreadable .links entry fails closed for all browsers.
+        unresolved_root = self.home / ".cache" / "ms-playwright-unresolved"
+        browser = unresolved_root / "chromium-300"
+        browser.mkdir(parents=True)
+        os.utime(browser, (old_time, old_time))
+        links = unresolved_root / ".links"
+        links.mkdir()
+        target = self.tmp / "missing-link-target"
+        (links / "abc").symlink_to(target)
+        with mock.patch.dict(
+            os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(unresolved_root)}
+        ):
+            inv = host.playwright_inventory(cfg, self.runner, worktree_paths=[])
+        self.assertTrue(inv["unresolved_references"])
+        self.assertFalse(inv["browsers"][0]["cleanup_eligible"])
+        self.assertTrue(
+            any(
+                "unresolved" in reason
+                for reason in inv["browsers"][0]["protected_reasons"]
+            )
+        )
+        self.assertEqual(host.plan_browser_actions(inv, cfg, critical=True), [])
+        # Duplicate normalized browser names/revisions are reported.
+        duplicate_root = self.home / ".cache" / "ms-playwright-dup"
+        for name in ("chromium_headless_shell-400", "chromium-headless-shell-400"):
+            (duplicate_root / name).mkdir(parents=True)
+        with mock.patch.dict(
+            os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(duplicate_root)}
+        ):
+            dup_inventory = host.playwright_inventory(
+                cfg, self.runner, worktree_paths=[]
+            )
+        self.assertTrue(dup_inventory["browsers"])
+        self.assertTrue(all(item["duplicate"] for item in dup_inventory["browsers"]))
+
+    def test_redis_style_persistent_and_disposable_volumes_are_separated(self):
+        cfg = self.dcfg(["abandoned-containers", "disposable-volumes"])
+        snapshot = self.make_snapshot(self.completed_thread("task-redis"))
+        self.runner.add_volume("redis-data")
+        self.runner.add_volume(
+            "redis-test-tmp", labels=self.discard_labels("task-redis")
+        )
+        self.runner.add_container(
+            "21" * 32,
+            "redis-prod",
+            labels=self.discard_labels("task-redis"),
+            mounts=[
+                {
+                    "Type": "volume",
+                    "Name": "redis-data",
+                    "Destination": "/data",
+                }
+            ],
+            restart_policy="always",
+        )
+        self.runner.add_container(
+            "22" * 32,
+            "redis-test",
+            labels=self.discard_labels("task-redis"),
+            mounts=[
+                {
+                    "Type": "volume",
+                    "Name": "redis-test-tmp",
+                    "Destination": "/tmp/redis-test",
+                }
+            ],
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        container_rm = [
+            call for call in self.runner.calls if call[:2] == ["docker", "rm"]
+        ]
+        volume_rm = [
+            call for call in self.runner.calls if call[:3] == ["docker", "volume", "rm"]
+        ]
+        self.assertEqual([call[2] for call in container_rm], ["22" * 32], report)
+        self.assertEqual([call[3] for call in volume_rm], ["redis-test-tmp"], report)
+        self.assertTrue(
+            any(item.get("Name") == "redis-data" for item in self.runner.volumes)
+        )
+        self.assertTrue(
+            any(item.get("Name") == "/redis-prod" for item in self.runner.containers)
+        )
+        reasons = " ".join(
+            reason
+            for action in report["skipped"]
+            for reason in action.get("reasons", [])
+        )
+        self.assertIn("unclassified named volume", reasons)
+
+    def test_shared_scratch_bind_mount_is_protected_even_with_disposable_labels(self):
+        cfg = self.dcfg(["abandoned-containers"])
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        shared = self.scratch / "shared-cache"
+        shared.mkdir(parents=True)
+        self.runner.add_container(
+            "23" * 32,
+            "scratch-user",
+            labels=self.discard_labels("task-old"),
+            mounts=[
+                {
+                    "Type": "bind",
+                    "Source": str(shared),
+                    "Destination": "/shared",
+                }
+            ],
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        self.assertFalse(
+            any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
+        )
+        reasons = " ".join(
+            reason
+            for action in report["skipped"]
+            for reason in action.get("reasons", [])
+        )
+        self.assertIn("scratch outside a verified task scratch folder", reasons)
+
+    def test_pending_volume_is_reported_protected_when_container_stage_is_disabled(
+        self,
+    ):
+        cfg = self.dcfg(["disposable-volumes"], automatic_cleanup=True)
+        snapshot = self.make_snapshot(self.completed_thread("task-test"))
+        self.runner.add_volume(
+            "pending-test-vol", labels=self.discard_labels("task-test")
+        )
+        self.runner.add_container(
+            "24" * 32,
+            "test-owner",
+            labels=self.discard_labels("task-test"),
+            mounts=[
+                {
+                    "Type": "volume",
+                    "Name": "pending-test-vol",
+                    "Destination": "/data",
+                }
+            ],
+        )
+        report = self.cleanup_with(cfg, snapshot=snapshot, automatic=True)
+        self.assertFalse(
+            any(call[:3] == ["docker", "volume", "rm"] for call in self.runner.calls)
+        )
+        self.assertTrue(
+            any(
+                action.get("kind") == "volume"
+                and action.get("resource") == "pending-test-vol"
+                and action.get("status") == "protected"
+                and "still referenced" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            ),
+            report["skipped"],
+        )
+
+    def test_dedicated_stage_order_and_symlinked_playwright_links_fail_closed(self):
+        cfg = self.dcfg(
+            ["abandoned-containers", "package-caches"],
+            automatic_stages={"uv-cache": True},
+        )
+        snapshot = self.make_snapshot(self.completed_thread("task-old"))
+        self.runner.add_container(
+            "25" * 32, "ordered", labels=self.discard_labels("task-old")
+        )
+        cache = self.home / ".npm" / "_cacache"
+        old = cache / "old"
+        old.mkdir(parents=True)
+        (old / "data").write_text("x", encoding="utf-8")
+        old_time = (utcnow() - timedelta(days=10)).timestamp()
+        os.utime(old, (old_time, old_time))
+        os.utime(cache, (old_time, old_time))
+        self.runner.du[str(old)] = 4096
+        self.runner.uv_cache.mkdir(exist_ok=True)
+        os.utime(self.runner.uv_cache, (old_time, old_time))
+        browser_cfg = self.dcfg(["browser-caches"])
+        report = self.cleanup_with(cfg, snapshot=snapshot)
+        stages = [
+            action.get("stage")
+            for action in report["executed"]
+            if action.get("stage") in {"abandoned-containers", "package-caches"}
+        ]
+        self.assertEqual(
+            stages, ["abandoned-containers", "package-caches"], report["executed"]
+        )
+        self.assertTrue(
+            any(
+                action.get("stage") == "uv-cache"
+                and action.get("status") == "skipped"
+                and "legacy shared-mode stage" in " ".join(action.get("reasons", []))
+                for action in report["skipped"]
+            )
+        )
+        root = self.home / ".cache" / "ms-playwright"
+        browser = root / "chromium-500"
+        browser.mkdir(parents=True)
+        os.utime(browser, (old_time, old_time))
+        real_links = self.tmp / "real-links"
+        real_links.mkdir()
+        (root / ".links").symlink_to(real_links)
+        with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root)}):
+            inv = host.playwright_inventory(browser_cfg, self.runner, worktree_paths=[])
+        self.assertTrue(inv["unresolved_references"])
+        self.assertFalse(inv["browsers"][0]["cleanup_eligible"])
+        self.assertTrue(
+            any(
+                ".links metadata path is not a real directory" in item.get("reason", "")
+                for item in inv["references"]["unresolved_links"]
+            )
+        )
+        with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root)}):
+            blocked = self.cleanup_with(browser_cfg, snapshot=snapshot)
+        self.assertFalse(any(call[:2] == ["rm"] for call in self.runner.calls))
+        self.assertTrue(browser.exists())
+        self.assertTrue(
+            any(
+                "unresolved Playwright" in reason
+                for reasons in blocked.get("blockers", {}).values()
+                for reason in reasons
+            )
+        )
+
+    def test_v2_migration_never_enables_dedicated_mode_and_validates_new_config(self):
+        raw = {
+            "config_version": 2,
+            "cleanup_threshold": 72,
+            "critical_threshold": 88,
+            "target_threshold": 58,
+            "min_free_gib": 4.0,
+            "automatic_cleanup": True,
+            "lifecycle_dry_run": False,
+            "automatic_stages": {
+                "owned-containers": True,
+                "owned-networks": False,
+                "owned-images": False,
+                "docker-build-cache": False,
+                "uv-cache": True,
+            },
+            "allow_host_buildkit_prune": False,
+            "retention_hours": {
+                "containers": 12,
+                "networks": 12,
+                "images": 24,
+                "build_cache": 24,
+            },
+            "build_cache_keep_mib": 512,
+            "critical_cooldown_minutes": 60,
+            "recent_protection_hours": 24,
+            "retired_task_grace_hours": 24,
+            "docker": {
+                "allowed_endpoints": [
+                    "unix:///var/run/docker.sock",
+                    "unix:///run/docker.sock",
+                ]
+            },
+            "ownership": {"label_prefix": "io.t3code", "owner": "t3code"},
+            "protected_paths": [],
+        }
+        cfg, notes = config.validate_config(raw)
+        self.assertEqual(cfg["config_version"], 3)
+        self.assertEqual(cfg["host_mode"], "shared")
+        self.assertEqual(cfg["cleanup_threshold"], 72)
+        self.assertTrue(cfg["automatic_stages"]["owned-containers"])
+        self.assertTrue(cfg["automatic_stages"]["uv-cache"])
+        self.assertFalse(cfg["automatic_stages"]["abandoned-containers"])
+        self.assertFalse(cfg["automatic_stages"]["disposable-volumes"])
+        self.assertTrue(any("v2" in note for note in notes))
+        with self.assertRaises(MaintenanceError):
+            config.validate_config(
+                {
+                    "host_mode": "shared",
+                    "automatic_stages": {"abandoned-containers": True},
+                }
+            )
+        cfg, _ = config.validate_config(
+            {
+                "host_mode": "dedicated",
+                "maintenance_interval_minutes": 10,
+                "automatic_stages": {"abandoned-containers": True},
+            }
+        )
+        self.assertEqual(cfg["host_mode"], "dedicated")
+        self.assertEqual(cfg["maintenance_interval_minutes"], 10)
+        with self.assertRaises(MaintenanceError):
+            config.validate_config({"maintenance_interval_minutes": 0})
+        with self.assertRaises(MaintenanceError):
+            config.validate_config({"dedicated": {"runtime_versions_keep": 1}})
+        with self.assertRaises(MaintenanceError):
+            config.validate_config({"config_version": 2, "host_mode": "dedicated"})
+
+    def test_status_audit_and_cleanup_reports_include_required_json_fields(self):
+        cfg = self.dcfg([])
+        self.runner.set_disk(80, 4 * 1024 * 1024)
+        status = engine.status_report(cfg, self.runner)
+        for key in (
+            "host_mode",
+            "disk",
+            "pressure",
+            "target",
+            "inventory",
+            "lifecycle",
+            "reclaimable_by_category",
+            "active_task_protections",
+            "budgets",
+            "planned_actions",
+            "last_successful_maintenance",
+            "service_health",
+            "warnings",
+        ):
+            self.assertIn(key, status)
+        self.assertEqual(status["host_mode"], "dedicated")
+        self.assertEqual(status["budgets"]["buildkit_budget_mib"], 2048)
+        audit = engine.audit_report(cfg, self.runner)
+        for key in (
+            "host_mode",
+            "caches",
+            "host_caches",
+            "logs",
+            "runtime_versions",
+            "playwright",
+            "inventory",
+            "lifecycle",
+            "budgets",
+            "last_cleanup",
+            "service_health",
+        ):
+            self.assertIn(key, audit)
+        cleanup = self.cleanup_with(cfg, dry_run=True)
+        for key in (
+            "host_mode",
+            "disk_before",
+            "disk_after",
+            "inventory",
+            "lifecycle",
+            "reclaimable_by_category",
+            "active_task_protections",
+            "budgets",
+            "planned_actions",
+            "unreachable_reasons",
+            "last_successful_maintenance",
+            "service_health",
+            "report_path",
+        ):
+            self.assertIn(key, cleanup)
+        from t3maintenance import cli
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = cli.main(["status"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["host_mode"], "dedicated")
+        self.assertIn("inventory", payload)
 
 
 class PrivacyTests(unittest.TestCase):

@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from . import __version__, adoption, config, engine, reporting
+from . import __version__, adoption, config, engine, provenance, reporting
 from .docker import DockerSession
 from .registry import Registry
 from .t3state import load_t3_snapshot
@@ -26,6 +26,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("monitor")
     sub.add_parser("version")
     sub.add_parser("resources")
+    sub.add_parser("attribution")
     cleanup_parser = sub.add_parser("cleanup")
     cleanup_parser.add_argument("--dry-run", action="store_true")
     cleanup_parser.add_argument(
@@ -117,6 +118,13 @@ def main(argv=None) -> int:
     try:
         if args.command == "version":
             print(__version__)
+            return 0
+        if args.command == "attribution":
+            try:
+                prefix = config.load_config()["ownership"]["label_prefix"]
+            except (MaintenanceError, OSError):
+                prefix = provenance.DEFAULT_PREFIX
+            _print(provenance.provenance_summary(prefix))
             return 0
         cfg = config.load_config()
         if args.command == "status":

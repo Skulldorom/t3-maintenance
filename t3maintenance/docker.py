@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import socket
 import stat
 import struct
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -326,7 +328,14 @@ class DockerSession:
         if not self.endpoint:
             raise DockerError("Docker endpoint is not known")
         env = os.environ.copy()
-        env.pop("DOCKER_CONTEXT", None)
+        for key in (
+            "DOCKER_CONTEXT",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+            "DOCKER_API_VERSION",
+        ):
+            env.pop(key, None)
         env["DOCKER_HOST"] = self.endpoint
         return env
 
@@ -473,9 +482,7 @@ def _json_inspect(session: DockerSession, kind: str, ids: list[str]) -> list[dic
             if not isinstance(value, dict):
                 raise DockerError(f"docker {kind} inspect returned a non-object")
             identity = value.get("Id") or value.get("Name") or value.get("ID")
-            if kind != "volume" and (
-                not isinstance(identity, str) or identity != requested
-            ):
+            if not isinstance(identity, str) or identity != requested:
                 raise DockerError(
                     f"docker {kind} inspect returned an unexpected identity for {requested}"
                 )
@@ -517,6 +524,15 @@ def instance_token(kind: str, raw: dict) -> str | None:
         return None
     if any(char in created for char in "\0\r\n"):
         return None
+    if kind == "volume":
+        metadata = {
+            key: raw.get(key)
+            for key in ("Labels", "Driver", "Options", "Scope", "Mountpoint")
+        }
+        digest = hashlib.sha256(
+            json.dumps(metadata, sort_keys=True).encode()
+        ).hexdigest()
+        return f"volume:{created}|{digest}"
     if kind == "image":
         metadata = raw.get("Metadata")
         last_tag = metadata.get("LastTagTime") if isinstance(metadata, dict) else None
@@ -533,8 +549,8 @@ def _verify_instance_token(
 ) -> str | None:
     """Return an error when a record cannot prove the live instance identity."""
     if record.instance_token is None:
-        if kind == "image" and not allow_legacy_repair:
-            return "image record predates instance identity; re-adopt it explicitly"
+        if kind in {"image", "volume"} and not allow_legacy_repair:
+            return f"{kind} record predates instance identity; re-adopt it explicitly"
         # Containers and networks have random immutable IDs, so a legacy record
         # without a creation token is still bound to one exact resource. An
         # explicit re-adoption may also repair a legacy image record.
@@ -798,6 +814,11 @@ class Container:
     ownership: Ownership | None = None
     stopped_hours: float | None = None
     instance_token: str | None = None
+    started_at: str | None = None
+    restart_policy: str | None = None
+    size_bytes: int | None = None
+    auto_remove: bool = False
+    named_volume_mounts: set[str] = field(default_factory=set)
 
     def to_dict(self) -> dict:
         return {
@@ -807,6 +828,9 @@ class Container:
             "running": self.running,
             "status": self.status,
             "finished_at": self.finished_at,
+            "started_at": self.started_at,
+            "restart_policy": self.restart_policy,
+            "size_bytes": self.size_bytes,
             "image_id": self.image_id,
             "labels": self.labels,
             "mounts": self.mounts,
@@ -853,12 +877,14 @@ class Image:
     age_hours: float | None = None
     container_references: list = field(default_factory=list)
     instance_token: str | None = None
+    last_tag_time: str | None = None
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
             "tags": self.tags,
             "created": self.created,
+            "last_tag_time": self.last_tag_time,
             "size_bytes": self.size_bytes,
             "labels": self.labels,
             "ownership": self.ownership.to_dict() if self.ownership else None,
@@ -881,6 +907,7 @@ class Volume:
     size_bytes: None = None
     size_reason: str = "not measured: mountpoint probing is intentionally disabled"
     instance_token: str | None = None
+    driver_options: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -952,11 +979,44 @@ def inspect_containers(
             finished_at=finished,
             image_id=str(raw.get("Image") or ""),
             labels=labels,
-            mounts=raw.get("Mounts") or [],
+            mounts=raw.get("Mounts") if isinstance(raw.get("Mounts"), list) else [None],
         )
         if not running and finished:
             item.stopped_hours = age_hours(finished, now)
         item.instance_token = instance_token("container", raw)
+        started = state.get("StartedAt")
+        item.started_at = started if isinstance(started, str) else None
+        host_config = raw.get("HostConfig") or {}
+        restart = (
+            host_config.get("RestartPolicy") if isinstance(host_config, dict) else None
+        )
+        # Missing AutoRemove is ambiguous for running containers: stopping
+        # may implicitly delete data before the volume stage.
+        item.auto_remove = (
+            not isinstance(host_config, dict)
+            or host_config.get("AutoRemove") is not False
+        )
+        if isinstance(host_config, dict):
+            # Docker preserves named -v sources in Binds and --mount sources
+            # in Mounts. VolumesFrom never proves this container created data.
+            for bind in host_config.get("Binds") or []:
+                if isinstance(bind, str) and ":" in bind:
+                    item.named_volume_mounts.add(bind.split(":", 1)[0])
+            for mount in host_config.get("Mounts") or []:
+                if isinstance(mount, dict) and isinstance(mount.get("Source"), str):
+                    item.named_volume_mounts.add(mount["Source"])
+            if host_config.get("VolumesFrom"):
+                item.named_volume_mounts.update(
+                    mount["Name"]
+                    for mount in item.mounts
+                    if isinstance(mount, dict) and isinstance(mount.get("Name"), str)
+                )
+        if isinstance(restart, dict):
+            name = restart.get("Name")
+            item.restart_policy = name if isinstance(name, str) else None
+        size_rw = raw.get("SizeRw")
+        if type(size_rw) is int and size_rw >= 0:
+            item.size_bytes = size_rw
         item.ownership = resolve_ownership(
             "container",
             item.id,
@@ -1014,6 +1074,8 @@ def inspect_images(
         if not isinstance(config_raw, dict):
             raise DockerError("docker image inspect returned malformed Config")
         labels = _labels(config_raw.get("Labels"))
+        metadata = raw.get("Metadata")
+        last_tag = metadata.get("LastTagTime") if isinstance(metadata, dict) else None
         size = raw.get("Size")
         item = Image(
             id=raw["Id"],
@@ -1022,8 +1084,20 @@ def inspect_images(
             size_bytes=size if type(size) is int and size >= 0 else None,
             labels=labels,
             container_references=list(used.get(raw["Id"], [])),
+            last_tag_time=last_tag if isinstance(last_tag, str) and last_tag else None,
         )
-        item.age_hours = age_hours(item.created)
+        # BuildKit may preserve the base image's config Created timestamp even
+        # when the image was just built. The daemon's LastTagTime is the more
+        # recent freshness signal and must reset retention conservatively.
+        ages = [
+            value
+            for value in (
+                age_hours(item.created),
+                age_hours(item.last_tag_time),
+            )
+            if value is not None
+        ]
+        item.age_hours = min(ages) if ages else None
         item.instance_token = instance_token("image", raw)
         item.ownership = resolve_ownership(
             "image",
@@ -1063,6 +1137,7 @@ def inspect_volumes(
             labels=labels,
             attached=sorted(set(attached_by_volume.get(name, []))),
             anonymous=labels.get("com.docker.volume.anonymous") is not None,
+            driver_options=raw.get("Options"),
         )
         item.age_hours = age_hours(item.created)
         item.instance_token = instance_token("volume", raw)
@@ -1132,6 +1207,17 @@ def recheck_image(
     raise DockerError(f"image {identity} disappeared after inventory")
 
 
+def recheck_volume(
+    session: DockerSession, registry: Registry, cfg: dict, name: str
+) -> Volume:
+    containers = inspect_containers(session, registry, cfg)
+    values = inspect_volumes(session, registry, cfg, containers)
+    for item in values:
+        if item.name == name:
+            return item
+    raise DockerError(f"volume {name} disappeared after inventory")
+
+
 def protected_reasons(
     kind: str,
     item,
@@ -1139,6 +1225,16 @@ def protected_reasons(
     snapshot,
     now=None,
 ) -> tuple[bool, list[str]]:
+    from .inventory import exclusion_match
+
+    identity = item.name if kind == "volume" else item.id
+    exclusion = exclusion_match(kind, identity, getattr(item, "name", None), cfg)
+    if exclusion:
+        return True, [exclusion]
+    for tag in getattr(item, "tags", ()):
+        exclusion = exclusion_match(kind, item.id, tag, cfg)
+        if exclusion:
+            return True, [exclusion]
     ownership = item.ownership
     reasons = []
     if ownership is None or not ownership.owned:
@@ -1155,6 +1251,19 @@ def protected_reasons(
     if not ownership.task_id:
         reasons.append("owned resource has no task reference")
         return True, reasons
+    for protection in ("pinned", "shared", "survive-completion"):
+        label = (item.labels or {}).get(
+            f"{cfg['ownership']['label_prefix']}.{protection}"
+        )
+        if label not in (None, "false"):
+            return True, [f"resource protected by {protection} label"]
+    prefix = cfg["ownership"]["label_prefix"]
+    disposition = (item.labels or {}).get(f"{prefix}.disposable")
+    if disposition not in (None, "true"):
+        return True, ["explicit disposable label protects this resource"]
+    role = (item.labels or {}).get(f"{prefix}.role")
+    if role is not None and role.strip().lower() in PROTECTED_ROLES:
+        return True, [f"protected resource role: {role}"]
     if not ownership.disposable:
         reasons.append("ownership record is not marked disposable")
         return True, reasons
@@ -1277,14 +1386,57 @@ def remove_image(session: DockerSession, identity: str) -> tuple[bool, str]:
         validate_identity("image", identity)
     except ValueError as exc:
         return False, str(exc)
-    proc = session.call(["docker", "image", "rm", identity], timeout=120, mutating=True)
+    proc = session.call(
+        ["docker", "image", "rm", "--no-prune", identity], timeout=120, mutating=True
+    )
     return proc.returncode == 0, failure(proc) if proc.returncode else ""
 
 
-def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
+def remove_volume(session: DockerSession, name: str) -> tuple[bool, str]:
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("volume", name)
+    except ValueError as exc:
+        return False, str(exc)
+    proc = session.call(["docker", "volume", "rm", name], timeout=120, mutating=True)
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def stop_container(
+    session: DockerSession, identity: str, timeout_seconds: int = 10
+) -> tuple[bool, str]:
+    """Gracefully stop one exact container. Never uses --force."""
+    error = _require_verified(session)
+    if error:
+        return False, error
+    try:
+        validate_identity("container", identity)
+    except ValueError as exc:
+        return False, str(exc)
+    timeout = max(1, min(int(timeout_seconds), 300))
     proc = session.call(
-        ["docker", "buildx", "prune", "--help"], timeout=30, mutating=True
+        ["docker", "stop", "--time", str(timeout), identity],
+        timeout=timeout + 60,
+        mutating=True,
     )
+    return proc.returncode == 0, failure(proc) if proc.returncode else ""
+
+
+def _buildx_call(session: DockerSession, args: list[str], *, timeout: int):
+    """Use a fresh CLI config: no selected builders, plugins or named contexts."""
+    with tempfile.TemporaryDirectory(prefix="t3m-buildx-") as directory:
+        env = session.mutation_env()
+        for key in tuple(env):
+            if key.startswith("BUILDX_"):
+                env.pop(key, None)
+        env["DOCKER_CONFIG"] = directory
+        return session.runner(args, timeout=timeout, env=env)
+
+
+def buildx_prune_supported(session: DockerSession) -> tuple[bool, str]:
+    proc = _buildx_call(session, ["docker", "buildx", "prune", "--help"], timeout=30)
     if proc.returncode != 0:
         return False, f"could not inspect docker buildx prune: {failure(proc)}"
     help_text = proc.stdout
@@ -1297,21 +1449,24 @@ def verify_buildx_builder(session: DockerSession) -> tuple[bool, str, dict]:
     """Prove the active builder is the local Docker driver, not a remote node."""
     if not session.verified:
         return False, "Docker daemon is not verified", {}
-    proc = session.call(["docker", "buildx", "inspect"], timeout=60)
+    proc = _buildx_call(
+        session, ["docker", "buildx", "inspect", "--builder", "default"], timeout=60
+    )
     if proc.returncode != 0:
         return (
             False,
             f"could not inspect the active buildx builder: {failure(proc)}",
             {},
         )
-    driver = None
+    drivers = []
     endpoints = []
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
         if line.startswith("Driver:"):
-            driver = line.split(":", 1)[1].strip()
+            drivers.append(line.split(":", 1)[1].strip())
         elif line.startswith("Endpoint:"):
             endpoints.append(line.split(":", 1)[1].strip())
+    driver = drivers[0] if len(drivers) == 1 else None
     details = {"driver": driver, "endpoints": endpoints}
     if driver != "docker":
         return (
@@ -1319,8 +1474,12 @@ def verify_buildx_builder(session: DockerSession) -> tuple[bool, str, dict]:
             f"active buildx builder uses driver {driver!r}, not the local docker driver",
             details,
         )
-    if not endpoints:
-        return False, "active buildx builder reported no endpoint", details
+    if len(endpoints) != 1 or not endpoints[0]:
+        return (
+            False,
+            "default buildx builder did not report exactly one endpoint",
+            details,
+        )
     for endpoint in endpoints:
         if endpoint in {"", "default"}:
             continue
@@ -1336,27 +1495,59 @@ def verify_buildx_builder(session: DockerSession) -> tuple[bool, str, dict]:
     return True, "verified local docker-driver builder", details
 
 
-def prune_build_cache(session: DockerSession, cfg: dict) -> tuple[bool, str, list]:
+def prune_build_cache(
+    session: DockerSession,
+    cfg: dict,
+    *,
+    until_hours: float | None = None,
+    budget_mib: int | None = None,
+) -> tuple[bool, str, list]:
     error = _require_verified(session)
     if error:
         return False, error, []
-    if not cfg["allow_host_buildkit_prune"]:
+    dedicated = cfg.get("host_mode") == "dedicated"
+    if not cfg["allow_host_buildkit_prune"] and not dedicated:
         return False, "host-wide BuildKit pruning is not explicitly enabled", []
+    if dedicated and not cfg.get("capabilities", {}).get("buildkit", True):
+        return False, "capability 'buildkit' is disabled in configuration", []
     ok, reason, _details = verify_buildx_builder(session)
     if not ok:
         return False, reason, []
     ok, reason = buildx_prune_supported(session)
     if not ok:
         return False, reason, []
+    retention = until_hours
+    if retention is None:
+        retention = (
+            cfg.get("dedicated", {})
+            .get("retention_minutes", {})
+            .get("build_cache", 1440)
+            / 60.0
+            if dedicated
+            else cfg["retention_hours"]["build_cache"]
+        )
+    keep = budget_mib
+    if keep is None:
+        keep = (
+            cfg.get("dedicated", {}).get("buildkit_budget_mib", 2048)
+            if dedicated
+            else cfg["build_cache_keep_mib"]
+        )
+    retention_text = (
+        f"{int(retention)}h" if float(retention).is_integer() else f"{retention}h"
+    )
     command = [
         "docker",
         "buildx",
         "prune",
         "--force",
         "--filter",
-        f"until={cfg['retention_hours']['build_cache']}h",
+        f"until={retention_text}",
         "--max-used-space",
-        f"{cfg['build_cache_keep_mib']}MiB",
+        f"{keep}MiB",
+        "--builder",
+        "default",
     ]
-    proc = session.call(command, timeout=1800, mutating=True)
+    session.assert_daemon_identity()
+    proc = _buildx_call(session, command, timeout=1800)
     return proc.returncode == 0, failure(proc) if proc.returncode else "", command

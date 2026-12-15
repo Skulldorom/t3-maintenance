@@ -20,6 +20,7 @@ if str(SOURCE) not in sys.path:
 from t3maintenance import (  # noqa: E402
     __version__,  # noqa: E402
     config,
+    provenance,
     reporting,
 )
 from t3maintenance.util import (  # noqa: E402
@@ -71,8 +72,19 @@ def python_binary() -> str:
     return os.environ.get("T3_MAINT_PYTHON", sys.executable or "/usr/bin/python3")
 
 
-def interval() -> str:
-    value = os.environ.get("T3_MAINT_INTERVAL", "5min")
+def interval(cfg: dict | None = None) -> str:
+    override = os.environ.get("T3_MAINT_INTERVAL")
+    if override is not None:
+        value = override
+    elif cfg is not None:
+        minutes = int(cfg.get("maintenance_interval_minutes", 5))
+        if not 1 <= minutes <= 1440:
+            raise MaintenanceError(
+                "maintenance_interval_minutes must be an integer from 1 to 1440"
+            )
+        value = f"{minutes}min"
+    else:
+        value = "5min"
     if not re.fullmatch(r"[1-9][0-9]*(s|min|h)", value):
         raise MaintenanceError("T3_MAINT_INTERVAL must look like 5min, 300s or 1h")
     return value
@@ -405,7 +417,8 @@ def _launcher() -> str:
     return f'#!/bin/sh\nexec "{python_binary()}" "{install_base() / "t3-maintenance.py"}" "$@"\n'
 
 
-def _service_units() -> tuple[str, str]:
+def _service_units(cfg: dict | None = None) -> tuple[str, str]:
+    timer_interval = interval(cfg)
     service = f"""[Unit]
 Description=T3 Code resource lifecycle maintenance
 
@@ -419,11 +432,11 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Run T3 Code resource lifecycle maintenance every {interval()}
+Description=Run T3 Code resource lifecycle maintenance every {timer_interval}
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec={interval()}
+OnUnitActiveSec={timer_interval}
 Unit=t3-maintenance.service
 
 [Install]
@@ -432,7 +445,118 @@ WantedBy=timers.target
     return service, timer
 
 
-def _install_files(base: Path, systemd_dir: Path, bin_dir: Path) -> None:
+def _is_managed_wrapper(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    return provenance.WRAPPER_MARKER.encode() in head
+
+
+def _install_agent_wrappers(base: Path, cfg: dict | None) -> None:
+    agent_bin = base / "agent-bin"
+    assert_no_symlink_ancestors(agent_bin.parent)
+    if agent_bin.exists() or agent_bin.is_symlink():
+        if agent_bin.is_symlink() or not agent_bin.is_dir():
+            raise MaintenanceError(
+                f"refusing symlinked or non-directory wrapper path: {agent_bin}"
+            )
+    else:
+        agent_bin.mkdir(mode=0o755)
+    prefix = (cfg or {}).get("ownership", {}).get("label_prefix") or "io.t3code"
+    for name, text in provenance.wrapper_scripts(prefix, base).items():
+        target = agent_bin / name
+        if target.is_symlink():
+            raise MaintenanceError(f"refusing symlinked wrapper target: {target}")
+        if target.exists() and not _is_managed_wrapper(target):
+            raise MaintenanceError(
+                f"refusing to overwrite unrecognized file in agent-bin: {target}"
+            )
+        atomic_write_text(target, text, mode=0o755)
+
+
+def _remove_agent_wrappers(agent_bin: Path, *, remove_empty_dir: bool = True) -> None:
+    """Remove only maintenance-owned wrapper files from agent-bin."""
+    if agent_bin.is_symlink() or not agent_bin.is_dir():
+        return
+    for name in provenance.wrapper_scripts().keys():
+        target = agent_bin / name
+        if _is_managed_wrapper(target):
+            target.unlink()
+    if remove_empty_dir:
+        try:
+            agent_bin.rmdir()
+        except OSError:
+            pass
+
+
+def _restore_agent_bin(destination: Path, backup_source: Path) -> None:
+    """Restore agent-bin without deleting unrelated or post-backup user files."""
+    if destination.exists() and (destination.is_symlink() or not destination.is_dir()):
+        raise MaintenanceError(
+            f"refusing to overwrite unrecognized path during rollback: {destination}"
+        )
+    if destination.is_dir():
+        _remove_agent_wrappers(destination, remove_empty_dir=False)
+    if backup_source.is_symlink() or not backup_source.is_dir():
+        if destination.exists():
+            try:
+                destination.rmdir()
+            except OSError as exc:
+                raise MaintenanceError(
+                    f"refusing to overwrite non-empty agent-bin during rollback: {destination}"
+                ) from exc
+        if backup_source.is_symlink():
+            destination.symlink_to(os.readlink(backup_source))
+        elif backup_source.is_dir():
+            shutil.copytree(backup_source, destination, symlinks=True)
+        else:
+            shutil.copy2(backup_source, destination)
+        return
+    destination.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    def merge(source_dir: Path, target_dir: Path) -> None:
+        for child in source_dir.iterdir():
+            target = target_dir / child.name
+            if child.is_symlink():
+                if target.is_symlink() and os.readlink(target) == os.readlink(child):
+                    continue
+                if target.exists() or target.is_symlink():
+                    raise MaintenanceError(
+                        f"refusing to overwrite unrecognized path during rollback: {target}"
+                    )
+                target.symlink_to(os.readlink(child))
+            elif child.is_dir():
+                if target.exists():
+                    if target.is_symlink() or not target.is_dir():
+                        raise MaintenanceError(
+                            f"refusing to overwrite unrecognized path during rollback: {target}"
+                        )
+                else:
+                    target.mkdir(mode=0o755)
+                merge(child, target)
+            else:
+                if target.exists() or target.is_symlink():
+                    if (
+                        target.is_file()
+                        and not target.is_symlink()
+                        and target.read_bytes() == child.read_bytes()
+                    ):
+                        continue
+                    raise MaintenanceError(
+                        f"refusing to overwrite unrecognized path during rollback: {target}"
+                    )
+                shutil.copy2(child, target)
+
+    merge(backup_source, destination)
+
+
+def _install_files(
+    base: Path, systemd_dir: Path, bin_dir: Path, cfg: dict | None = None
+) -> None:
     mode_map = {
         "t3-maintenance.py": 0o755,
         "installer.py": 0o755,
@@ -458,7 +582,8 @@ def _install_files(base: Path, systemd_dir: Path, bin_dir: Path) -> None:
                 )
             shutil.rmtree(target)
         staging.rename(target)
-    service, timer = _service_units()
+    _install_agent_wrappers(base, cfg)
+    service, timer = _service_units(cfg)
     atomic_write_text(systemd_dir / "t3-maintenance.service", service, mode=0o644)
     atomic_write_text(systemd_dir / "t3-maintenance.timer", timer, mode=0o644)
     atomic_write_text(bin_dir / "t3-maintenance", _launcher(), mode=0o755)
@@ -522,14 +647,15 @@ def install() -> dict:
         try:
             _stop_units()
             cfg, notes, created = _prepare_config(base)
-            _install_files(base, systemd_dir, bin_dir)
+            _install_files(base, systemd_dir, bin_dir, cfg)
             manifest = {
                 "schema": 1,
                 "version": __version__,
                 "installed_at": iso(),
                 "source": str(SOURCE),
                 "source_commit": _source_git_commit(),
-                "interval": interval(),
+                "interval": interval(cfg),
+                "host_mode": cfg["host_mode"],
                 "config_created": created,
                 "migration_notes": notes,
                 "previous_service_state": {
@@ -576,10 +702,14 @@ def install() -> dict:
             "backup": str(backup) if backup else None,
             "config_created": created,
             "migration_notes": notes,
-            "interval": interval(),
+            "interval": interval(cfg),
+            "host_mode": cfg["host_mode"],
             "automatic_cleanup": cfg["automatic_cleanup"],
             "lifecycle_dry_run": cfg["lifecycle_dry_run"],
             "automatic_stages": cfg["automatic_stages"],
+            "attribution_wrappers": provenance.wrapper_paths(
+                cfg["ownership"]["label_prefix"], base
+            ),
             "previous_service_state": {
                 "active": previous_active,
                 "enabled": previous_enabled,
@@ -600,7 +730,13 @@ def install() -> dict:
 
 
 def _remove_managed_artifacts(base: Path) -> None:
-    for name in (*MANAGED_FILES, *MANAGED_DIRS, "installed.json", "config.json"):
+    _remove_agent_wrappers(base / "agent-bin")
+    for name in (
+        *MANAGED_FILES,
+        *MANAGED_DIRS,
+        "installed.json",
+        "config.json",
+    ):
         target = base / name
         if target.is_symlink():
             target.unlink()
@@ -621,10 +757,19 @@ def _restore_backup(base: Path, backup: Path) -> None:
     managed_names = (
         set(MANAGED_FILES)
         | set(MANAGED_DIRS)
-        | {"installed.json", "config.json", "state", f".{MANAGED_DIRS[0]}.new"}
+        | {
+            "installed.json",
+            "config.json",
+            "state",
+            f".{MANAGED_DIRS[0]}.new",
+        }
     )
     for child in list(base.iterdir()):
         if child.name in {"backups", "maintenance.lock"}:
+            continue
+        if child.name == "agent-bin" and not child.is_symlink() and child.is_dir():
+            # Merge/remove maintenance wrappers later; never delete unrelated
+            # user files that may have been added to agent-bin after backup.
             continue
         if child.name not in backup_names and child.name not in managed_names:
             continue
@@ -634,8 +779,13 @@ def _restore_backup(base: Path, backup: Path) -> None:
             shutil.rmtree(child)
         else:
             child.unlink()
+    if "agent-bin" not in backup_names:
+        _remove_agent_wrappers(base / "agent-bin")
     for child in files.iterdir():
         target = base / child.name
+        if child.name == "agent-bin":
+            _restore_agent_bin(target, child)
+            continue
         if target.exists() or target.is_symlink():
             raise MaintenanceError(
                 f"refusing to overwrite unrecognized path during rollback: {target}"
@@ -693,6 +843,7 @@ def _latest_backup(base: Path) -> Path:
 
 def _remove_installation(base: Path) -> list[str]:
     """Remove known maintenance artifacts but leave unrecognized files."""
+    _remove_agent_wrappers(base / "agent-bin")
     for name in (
         *MANAGED_FILES,
         *MANAGED_DIRS,

@@ -2,35 +2,108 @@
 
 ## Non-negotiable rules
 
-The implementation enforces these rules in code, not documentation alone:
+These rules are enforced in code, not documentation alone:
 
 1. Never run `docker system prune`.
-2. Never run `docker image prune --all` or any unowned image pruning.
-3. Never run `docker volume prune` or remove a volume.
+2. Never run `docker image prune --all`, `docker volume prune` or any
+   unowned/broad Docker pruning.
+3. In shared mode, never remove a Docker volume and never stop or restart a
+   container.
 4. Never pass `--force` to `docker rm`, `docker image rm` or
    `docker network rm`. The only `--force` in the codebase is BuildKit's
-   non-interactive confirmation on the opt-in host-wide cache stage.
-5. Never stop or restart a container.
-6. Never mutate a remote Docker endpoint.
-7. Never delete a worktree, scratch folder, Playwright browser, npm/npx/pip/pnpm
-   cache or global package.
-8. Never continue after a failed or incomplete disk measurement.
+   non-interactive confirmation on the explicitly enabled/verified BuildKit cache
+   stage. Dedicated container stop is graceful (`docker stop --time`), never
+   forced.
+5. Never mutate a remote Docker endpoint.
+6. Never delete T3 session databases, conversation history, credentials, active
+   or resumable worktrees, uncommitted work, active scratch folders, persistent
+   OpenCode data, UV Python/tool installations, required runtime versions,
+   persistent/unclassified volumes, or unknown/unverified active-task resources.
+7. Never weak-safeguard shared-host behavior or auto-enable dedicated mode
+   through migration.
+8. Never continue destructive cleanup after a failed or incomplete disk
+   measurement, incomplete inventory category, failed daemon revalidation or
+   corrupted registry/inventory.
 9. Never treat "command succeeded" as "space was recovered".
-10. Never delete a resource when Docker, the registry or T3 state is uncertain.
+10. Never delete a resource when Docker, ownership, task state, references or
+    instance identity is uncertain.
 11. Never mutate Docker when the socket peer cannot be proven to be the native
-    local daemon; fall back to metadata-only reads.
+    local `dockerd`; fall back to metadata-only reads.
 12. Never continue a Docker sweep after a daemon/state revalidation failure.
 13. Never treat an archived, old or inactive thread alone as deletion
-    authorization, and never infer settlement from inactivity or age.
+    authorization, and never infer settlement or completion from inactivity or
+    age alone.
 14. Never treat a release as permission to delete a conversation or worktree.
-    Release itself deletes nothing; it authorizes cleanup of only the exact
-    released resource, subject to retention and fresh revalidation.
-15. Never let a settled conversation authorize deletion of a resource it does
-    not own, or of a protected/reserved resource. Settlement authorizes only
-    that conversation's own disposable resources.
-16. Never let a stale settlement, release or registry decision survive a resume
-    or a recreated resource. Every destructive step re-reads the authoritative
-    state and re-inspects the exact instance.
+    Release deletes nothing; it authorizes cleanup of only the exact released
+    resource, subject to retention and fresh revalidation.
+15. Never let a settled/completed conversation authorize deletion of a resource
+    it does not reliably own/associate with, or of a protected/reserved resource.
+16. Never let a stale settlement, completion, release, inventory record or
+    registry decision survive a resume, incomplete scan or recreated resource.
+    Every destructive step re-reads authoritative state and re-inspects the
+    exact instance.
+17. Never consider a volume disposable merely because it is unreferenced.
+    Explicit protection always wins, including for anonymous volumes: shared,
+    persistent, pinned, restart-policy, protected-role, malformed-label,
+    unclassified and excluded protections block volume removal even when a
+    disposable container attached to it is removed.
+18. Non-native host filesystem cleanup is report-only. Native uv prune is
+    pinned to a reviewed cache path and cannot overlap protected/excluded paths.
+19. Wrapper-injected task-id/provenance labels are attribution evidence, never
+    deletion authorization. Named volumes require an explicit disposable/test
+    role or adoption; provenance alone cannot authorize named-volume removal.
+20. Never continue destructive Docker actions after a post-mutation check shows
+    a task resumed or an idle-host reconciliation became active.
+
+## Host-mode boundary
+
+- **Shared mode** (default): v2 behavior. Only explicitly labelled or adopted
+  Docker resources can be removed; volumes, containers are never stopped,
+  caches/browsers/logs/runtimes are report-only, and `uv cache prune` remains
+  the only inherited cache mutation.
+- **Dedicated mode**: explicit `host_mode: "dedicated"` opt-in plus individual
+  stage flags. It adds task-aware classification well beyond manual ownership
+  labels, but does not remove any shared safeguard. Both modes keep local-only
+  Docker verification, exact-ID mutation, locking, audit/reporting, disk
+  measurement and fail-closed behavior.
+- Migration from v1/v2 keeps `host_mode="shared"` and all dedicated stages
+  `false`.
+
+## Dedicated protections
+
+Dedicated cleanup protects resources that are:
+
+- associated with an active, recent, resumable, snoozed, reopened or
+  non-terminal task (no verified terminal run / no completion proof);
+- running less than the abandoned-running activity grace;
+- stopped less than disposable retention;
+- labelled shared, `survive-completion`, pinned, `disposable=false`, malformed
+  safety label or protected role (`db`, `database`, `postgres`, `data`,
+  `persistent`, `keep`, `state`, `volume`, `cache`, `protected`);
+- containers with restart policies, persistent/unclassified named volume mounts,
+  non-local volume drivers, or bind mounts outside a verified task
+  worktree/scratch;
+- networks with attachments or built-in names;
+- images referenced by containers;
+- volumes still referenced by any container (unless a pending disposable volume
+  is verified again after its disposable referencing containers are removed);
+- unassociated resources while any task has live activity or T3 state is
+  unverified;
+- wrapper-labelled named volumes without an explicit disposable/test role or
+  adoption;
+- images whose freshest of config creation and daemon `LastTagTime` is below
+  image retention (prevents freshly built BuildKit images inheriting an old
+  base-image `Created` timestamp);
+- selected by configured `exclusions` or disabled `capabilities`;
+- referenced by any Playwright manifest or when any `.links` metadata is
+  unresolved/malformed/symlinked/unreadable;
+- current T3 runtime version, retained rollback versions, or all versions when
+  current version cannot be verified;
+- active log files or excluded/protected logs/caches/runtime/browser paths.
+
+An unassociated resource is eligible only with verified idle-host evidence
+and explicit disposal intent. A local image, network or writable layer is not
+marked disposable by age, provenance or idleness.
 
 ## Fail-closed matrix
 
@@ -39,187 +112,192 @@ The implementation enforces these rules in code, not documentation alone:
 | `DOCKER_HOST` and `DOCKER_CONTEXT` both set | Docker verification fails. |
 | Endpoint is TCP, SSH or an unlisted socket | Docker verification fails. |
 | Socket peer is a proxy or not the native `dockerd` | Metadata-only; no Docker mutation. |
-| A stale dockerd holds the same socket path but the connected peer is different | Metadata-only; only the connected peer or, for PID 1 socket activation, the single listening socket owner is trusted. |
-| More than one listening inode is advertised for the Docker socket path | Metadata-only; the accepted listener is ambiguous. |
-| Peer is in a different mount or root namespace | Metadata-only; no Docker mutation. |
-| `docker info` fails, or root dir or daemon identity is malformed | Docker verification fails. |
-| Daemon identity or socket locality changes between verification and mutation | Remaining Docker and BuildKit actions blocked for the sweep. |
-| Docker inspect output is malformed or short | Inventory fails; no mutation. |
-| Registry JSON is corrupt, duplicate-keyed or schema-mismatched | Load fails; ownership-sensitive deletion blocked. |
+| Stale dockerd holds same socket path but connected peer differs | Metadata-only; only connected peer or PID 1 socket activation owner is trusted. |
+| Multiple listening inodes advertised for socket path | Metadata-only; accepted listener ambiguous. |
+| Peer in different mount/root namespace | Metadata-only; no Docker mutation. |
+| `docker info` fails or daemon identity/root dir malformed | Docker verification fails. |
+| Daemon identity/locality changes between verification and mutation | Remaining Docker actions blocked for the sweep. |
+| Docker inspect output malformed/short | Inventory fails; no mutation. |
+| Registry JSON corrupt, duplicate-keyed or schema-mismatched | Load fails; ownership-sensitive deletion blocked. |
 | Registry key and immutable ID disagree | Load fails; deletion blocked. |
-| Registry ID is a short prefix or arbitrary string | Load or command rejected. |
+| Registry ID is short prefix/arbitrary string | Load/command rejected. |
 | Registry record belongs to another daemon | Conflict; resource protected. |
-| Registry record has no daemon binding | Untrusted for cleanup; release and re-adopt. |
-| Lock path is outside the private installation root or has a symlinked ancestor | Lock acquisition refused. |
-| Installer bin/systemd path has a symlinked ancestor before removal | Removal refused; target preserved. |
-| Registry record has no live resource | Reported stale; never deleted automatically. |
-| T3 database missing or schema incomplete | Snapshot unverified; owned resources protected. |
-| Thread payload malformed | Snapshot unverified; fail closed. |
-| Thread column and payload disagree on archive or deletion state | Snapshot unverified; fail closed. |
-| Unknown or malformed settlement override | Snapshot unverified; fail closed. |
-| Task unknown, active, recent, archived, or not deleted long enough | Resource protected. |
-| Deleted task still has pending background work | Treated as live activity; resource protected even after the retirement grace period. |
-| Conversation not settled, or settled with no verified timestamp | Resource protected unless the exact resource was explicitly released. |
-| Conversation settled, but a live run, provider session/thread, pending runtime request or pending background work remains | Resource protected; settlement is not proven. |
-| `unsettledAt` is newer than `settledAt`, or the conversation is snoozed | Resource protected. |
-| Settlement is newer than the retirement grace period | Resource protected. |
-| Registry record instance fingerprint does not match the live resource (for example a recreated content-identical image) | Resource protected; re-adopt explicitly. |
-| Legacy image record has no instance fingerprint | Resource protected until explicitly re-adopted. |
-| Container running or stop time unknown | Resource protected. |
-| Network attached to a container or built-in | Resource protected. |
-| Image referenced by a container | Resource protected. |
-| BuildKit builder driver or endpoint is not the verified local daemon | Host BuildKit pruning blocked. |
-| `df` fails or is internally inconsistent | Cleanup blocked before mutation. |
-| Disk recheck fails before an action | Action marked failed; run stops. |
-| Post-action measurement fails | Never reports target reached. |
+| Registry record has no daemon binding | Untrusted for cleanup; release/re-adopt. |
+| Persisted inventory unreadable/corrupt/unsupported schema | Dedicated lifecycle cleanup blocked; inventory never overwritten. |
+| Image freshness uses `Created` only with old base timestamp | `LastTagTime` also checked; fresh tag/build protected. |
+| Inventory scan incomplete for a category | Absent records preserved as unknown; no inferred deletion. |
+| Instance token missing or changed (recreated resource) | Protected; no stale authorization/history reuse. |
+| Malformed/shared/survive/pin/protected-role labels | Resource protected. |
+| Anonymous volume has explicit/persistent/shared/pinned/restart protection | Volume and container protected; explicit protection always wins. |
+| Wrapper attribution unresolved (no env/unique OpenCode mapping) | Original command passes through with no labels; resource fails closed until verified mount/adoption/idle-host proof. |
+| Conflicting task-id/provenance labels in command or Compose service | Wrapper exits non-zero instead of guessing attribution. |
+| Compose `config --format json` fails/malformed | Wrapper refuses to inject partial attribution and exits non-zero. |
+| Unlabelled Docker event or ambiguous provider-session mapping | No attribution recorded; fail closed. |
+| Task unknown/active/recent/resumable/snoozed/reopened | Resource protected. |
+| Deleted task still has pending background/runtime/provider work | Treated as live; resource protected. |
+| T3 database missing, schema incomplete or payload/column conflict | Snapshot unverified; lifecycle/ownership deletion blocked. |
+| Container start/stop/creation time unknown | Running/stopped resource protected. |
+| Volume unreferenced but not explicitly/historically proven disposable | Protected; unreferenced is not disposable. |
+| Volume named/persistent/unclassified/non-local driver | Protected. |
+| Playwright reference unresolved/malformed/symlinked | All browser installations protected. |
+| Current T3 runtime unknown | All runtime versions protected. |
+| Runtime/browser/log/cache path symlink, outside managed root, excluded or protected | Mutation refused; resource reported protected/failed safely. |
+| Target mtime/size/instance changed since planning | Protected/skipped; no mutation. |
+| BuildKit builder driver/endpoint not verified local daemon | BuildKit pruning blocked. |
+| `df` fails or internally inconsistent | Cleanup blocked before mutation. |
+| Disk recheck fails before/after action | Action failed/run stops; never claims target reached. |
+| Incomplete pre/post disk measurement | No recovery number claimed; run blocked. |
+| Log/cache budget overage remains after safe actions | Reported blocker, not bypassed by deleting active/protected data. |
+| `/proc` activity unknown or active/open/downloading entry | Entry protected/skipped; fail closed on uncertainty (root scans all UIDs; unprivileged runs inspect same UID and document the limitation). |
+| Cache/log entry token/mtime/size/activity changes before action | Action refused; no deletion. |
+| Task resume detected after Docker mutation | Remaining destructive Docker actions blocked, including dependent volume cleanup. |
 
 ## Race handling
 
-Inventory is a snapshot, so every action performs an ordered just-in-time
-revalidation. For Docker resources, immediately before the action:
+Maintenance holds its own lock; agents, T3, and direct Docker clients do not.
+The final checks narrow rather than eliminate the mutation window. Recheck
+current T3/registry/daemon/object evidence immediately before mutation, then
+block remaining Docker work when a resume is detected. Never restart a workload
+automatically to compensate. Stopped-container removal is not forced, and Docker
+protects currently referenced volumes, in-use images and attached networks.
+Docker has no compare-and-delete for volume names; a replacement racing the
+final check or a same-second recreation with identical metadata cannot be ruled
+out. Volume removal is off unless `dedicated.allow_unsynchronized_volume_removal`
+is enabled. Do not reuse disposable volume names during maintenance. Image content IDs are not unique installation identities;
+fresh tag timestamps protect retags when the daemon provides them.
 
-1. the exact resource is re-inspected by immutable ID, proving it still exists,
-   is the same instance (creation fingerprint) and, for containers, is still
-   stopped;
-2. the T3 snapshot is re-read from the authoritative database, so a resume,
-   settlement change, deletion or new activity is seen;
-3. the ownership registry is re-read from disk, so an adoption, release or
-   revocation is seen, and ownership/protection is re-resolved against the fresh
-   record and instance fingerprint;
-4. protection is re-evaluated against the fresh resource, ownership and T3
-   snapshot, including settlement, release, protected roles, retention,
-   attachment, running state and image references;
-5. the daemon identity is re-read and compared with the verified daemon, and the
-   socket peer is re-proven to be the native local `dockerd`;
-6. disk and the recovery target are rechecked;
-7. only then is the exact immutable ID removed, without `--force`.
+Running-container stop is independently gated by
+`dedicated.allow_unsynchronized_container_stop=false` by default. A resume may
+still race an opted-in stop, and Docker can kill a process after its timeout.
+AutoRemove containers are never stopped by maintenance: Docker would bypass
+the post-stop and volume checks.
+BuildKit targets only the built-in Docker driver with a fresh CLI config pinned
+to the verified local endpoint. BuildKit, not maintenance, decides which cache
+records are in use; it is host-wide cache eviction, not per-task proof or a
+promise that future rebuilds remain offline.
 
-Steps 1-7 run with no lengthy work in between. One revalidation or
-resource-recheck failure blocks all remaining Docker and BuildKit actions for
-that sweep. Independent stages such as `uv-cache` may still run.
+No filesystem mutation other than native uv prune is enabled by maintenance.
+A quarantine recovery never overwrites a replacement file, directory or symlink;
+unsupported no-overwrite primitives fail closed. Unknown orphan data is retained.
 
-Between the recheck and the removal there is still a tiny unavoidable window.
-The Docker daemon itself provides the final guard:
+## Disk measurement and pressure
 
-- `docker rm` refuses to remove a running container;
-- `docker network rm` refuses to remove a network with active endpoints;
-- `docker image rm` refuses to remove an image used by a container;
-- no `--force` is passed to `rm`; the opt-in host BuildKit cache stage is the
-  only place BuildKit's non-interactive confirmation flag is used.
+`df -Pk -- <path>` is parsed strictly. Percentage must agree with `used/total`
+within tolerance; invalid/inconsistent values are rejected. All monitored
+filesystems (`/`, project root, home) must be measurable. Any failure marks
+measurement incomplete and blocks destructive cleanup.
 
-A failure in that window is reported as a failed action, not retried with force.
+The recovery target requires both:
 
-The ownership registry has the same protection: every read-modify-write
-(adoption, release and revocation) and every command that reads it runs while
-holding the single maintenance lock.
-
-## Disk measurement
-
-`df -Pk -- <path>` is parsed strictly. The percentage must agree with
-`used/total` within rounding tolerance. Values are rejected if total is
-non-positive, used or available exceed total, or the row is malformed.
-
-All monitored filesystems must be measurable. A failure on any monitored path
-marks the state incomplete, and incomplete state blocks destructive cleanup.
-This is intentionally stricter than "the root filesystem looked fine".
-
-The target requires both:
-
-- every monitored filesystem at or below `target_threshold`, and
+- every monitored filesystem at or below `target_threshold`;
 - every monitored filesystem with at least `min_free_gib` free.
 
-Reclaimed space is the positive available-space delta per shared filesystem.
-It is a measurement, not a promise. Concurrent activity can make it inaccurate;
-the report says so. If either the pre- or post-action measurement is incomplete,
-`reclaimed_complete` is `false` and no recovery number is claimed.
+Reclaimed space is the positive available-space delta per shared filesystem. It
+is a measurement, not a promise; concurrent activity can affect it. If either
+pre/post measurement is incomplete, `reclaimed_complete` is `false` and no
+recovery number is claimed. Cleanup starts under pressure at
+`cleanup_threshold` or below `min_free_gib`, maintains hysteresis until target,
+and in dedicated mode may perform maintenance-only sweeps below pressure without
+claiming recovery needed. Critical pressure may shorten retention only for
+already-disposable resources and escalate safe cache reclamation as configured.
 
 ## Docker endpoint verification
 
 Accepted endpoints are local Unix sockets only:
 
 1. if `DOCKER_HOST` is set, use it;
-2. otherwise inspect the selected Docker context;
+2. otherwise inspect selected Docker context;
 3. reject non-`unix:///` endpoints;
-4. resolve the socket path and require it in `docker.allowed_endpoints`;
-5. run `docker info` and require a valid absolute `DockerRootDir`, `ID` and
-   daemon name;
-6. prove locality: the socket peer, and the process holding the listening
-   socket inode, must include a root-owned, non-group/other-writable native
-   `dockerd` in the same mount and root namespaces.
+4. resolve socket path and require it in `docker.allowed_endpoints`;
+5. run `docker info` and require valid absolute `DockerRootDir`, `ID` and daemon
+   name;
+6. prove locality: socket peer and process holding listening socket inode must
+   include a root-owned, non-group/other-writable native `dockerd` in same mount
+   and root namespaces.
 
-Setting both `DOCKER_HOST` and `DOCKER_CONTEXT` is rejected as ambiguous.
-Every Docker call then runs with `DOCKER_HOST` set to the verified endpoint and
-`DOCKER_CONTEXT` removed, so a later context switch cannot redirect a removal.
-The daemon identity is re-read before every mutation; a changed `ID`, name or
-root directory blocks the sweep.
+Setting both `DOCKER_HOST` and `DOCKER_CONTEXT` is rejected as ambiguous. Every
+Docker call runs with `DOCKER_HOST` set to the verified endpoint and
+`DOCKER_CONTEXT` removed, so a later context switch cannot redirect removal. The
+daemon identity is re-read before every mutation; changed `ID`, name or root
+directory blocks the sweep.
 
 If locality cannot be proven, the session is **metadata-only**: `docker info`
 and read-only inventories/reports remain available, while every Docker and
-BuildKit mutation is refused. This is deliberately conservative for proxies,
-forwarded sockets, rootless daemons and containerized daemons.
+BuildKit mutation is refused. This is conservative for proxies, forwarded
+sockets, rootless daemons and containerized daemons.
 
-## Settlement and release authorization
+## Settlement, completion and release authorization
 
-Settlement is the primary automatic authorization. A conversation that T3
-reports as settled, with no live run, provider session/thread, pending runtime
-request or pending background work, and past the retirement grace period,
-authorizes cleanup of its own disposable resources without any manual release.
-The predicate fails closed on unknown override values, a missing timestamp, a
-newer `unsettledAt`, snooze, or any live execution evidence. Inactivity, age and
-archiving are never treated as settlement.
+Settlement is the primary shared-mode automatic authorization. A conversation
+T3 reports as settled, with no live activity and past retirement grace,
+authorizes cleanup of its own disposable resources. It fails closed on unknown
+override, missing timestamp, newer `unsettledAt`, snooze or live evidence.
+Inactivity, age and archiving are never settlement.
+
+Dedicated completed-task cleanup uses a separate completion proof: terminal
+latest run, no live execution/provider/background/request, not snoozed or
+reopened without newer terminal run, and past completed-task grace. The owning
+task must remain resolved/associated; resources are never deleted merely because
+they are old.
 
 `release` remains an explicit, resource-scoped override for a completed,
-non-live task, including a resumable thread that has not been archived, deleted
-or settled. It validates exact resource identity, registry adoption, task match,
-the daemon binding and instance fingerprint, fresh T3 state and a non-empty
-reason. It removes the ownership record and writes an auditable ledger entry with
-the prior record, and is revocable before cleanup. The release authorizes cleanup
-of only that exact resource, after retention and a fresh revalidation; it never
-deletes or authorizes deletion of the conversation, worktree or any other
-resource. If the task resumes, the release no longer authorizes deletion, even
-though the conversation may later become settled again. Released resources with
-no daemon binding or a conflicting label/record are report-only, and re-adoption
-is refused until the release is revoked.
+non-live task. It validates exact identity, registry adoption, task match,
+daemon binding, instance fingerprint, fresh T3 state and non-empty reason. It
+removes the ownership record, writes an auditable ledger entry and is revocable
+before cleanup. Release authorizes cleanup of only that exact resource after
+retention/fresh revalidation; it never deletes or authorizes deletion of the
+conversation, worktree or other resources. If the task resumes, release no
+longer authorizes deletion. Released resources without daemon binding or with
+conflicting labels/records are report-only and re-adoption is refused until
+revoked.
 
 ## BuildKit gate
 
-Host-wide BuildKit pruning requires all of:
+BuildKit cache pruning requires:
 
-- `allow_host_buildkit_prune=true` and the `docker-build-cache` stage enabled;
+- `docker-build-cache` stage enabled and `allow_host_buildkit_prune=true` in
+  shared mode (dedicated mode uses the configured BuildKit retention/budget);
 - a verified local Docker daemon;
 - a successful fresh Docker inventory;
-- a verified T3 snapshot and loadable ownership registry;
-- `buildx inspect` showing the local `docker` driver and only endpoints that
-  resolve to the verified daemon;
+- verified T3 snapshot and loadable ownership registry (dedicated inventory must
+  load successfully);
+- `capabilities.buildkit` enabled;
+- `buildx inspect` showing local `docker` driver and only endpoints resolving to
+  the verified daemon;
 - BuildKit support for `--filter` and `--max-used-space`.
 
 Any failure disables the stage. Broad `docker system prune` is never used.
 
-## Privacy
+## Privacy and installer safety
 
 The utility reads only lifecycle metadata from T3 state. It never selects
 message bodies, conversation titles, prompts, credentials or provider secrets.
 Reports contain resource IDs, names, sizes, reasons and timestamps. Ownership
-state and reports live in a `0700` directory with `0600` files.
+state, inventory and reports live in a `0700` directory with `0600` files.
 
-The installer never downloads or executes a remote script. The public
-repository must not contain installation-specific paths, personal conversation
-IDs, tokens or private repository names; CI runs a secret-pattern scan and the
-tests assert that runtime files are ignored.
+The installer never downloads or executes a remote script. Installation is
+transactional: shutdown is verified, activation/health check must pass, prior
+files/wrappers/service state is restored on failure. It installs attribution
+wrappers under `<base>/agent-bin` only when safe (refuses symlink/non-marker
+overwrites and never modifies PATH or the T3 service environment); uninstall
+and rollback remove/restore only marker-owned wrapper files and merge backups
+without clobbering unrelated files. `rollback.sh`, `installer.py` and backups
+live under the installation base. Uninstall refuses symlinked or unexpected
+destinations and leaves unknown files untouched. CI runs secret-pattern scans
+and tests assert runtime files are ignored.
 
 ## Operational guardrails
 
 - New destructive stages default to disabled.
-- `lifecycle_dry_run=true` blocks every new destructive stage, including manual
-  runs.
-- Host-wide BuildKit pruning requires both a stage flag and
-  `allow_host_buildkit_prune=true`.
-- A single `flock`-based lock prevents concurrent runs and covers registry
-  reads, adoption, release and revocation.
-- Installation is transactional: shutdown is verified, activation and a health
-  check must pass, and prior files plus the recorded service state are restored
-  on failure.
-- `rollback.sh`, `installer.py` and backups live under the installation base, so
-  permanent rollback does not depend on the installation checkout.
-- Uninstall refuses symlinked or unexpected destinations and leaves unknown
-  files untouched.
+- `lifecycle_dry_run=true` blocks every destructive stage except inherited
+  `uv-cache`, including manual runs.
+- Dedicated mode requires explicit host-mode opt-in; migration never enables it.
+- Host-wide BuildKit pruning requires both stage flag and
+  `allow_host_buildkit_prune=true` in shared mode.
+- A single `flock`-based lock prevents concurrent runs and covers registry reads,
+  adoption, release and revocation; provenance event ledger updates use their
+  own lock and symlink-safe atomic file.
+- Attribution wrappers are installed but PATH changes remain manual and are
+  reported as `path_modified: false`; `attribution` shows wrapper/active status.
+- Shared mode remains conservative even if wrappers are active: wrapper labels
+  carry task-id/provenance, not shared-mode ownership/authorization labels.

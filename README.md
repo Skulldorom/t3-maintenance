@@ -11,18 +11,88 @@ A small, safety-first resource lifecycle companion for a self-hosted
 > ([pingdotgg/t3code#46700](https://github.com/pingdotgg/t3code/pull/46700)) is
 > released.
 
-Version 2 is ownership-aware. It removes Docker resources only when ownership is
-explicit, the owning T3 task is retired or genuinely settled, and every safety
-check passes. A conversation that T3 reports as settled automatically authorizes
-cleanup of its own disposable resources; an active, resumable or unsettled
-conversation keeps them protected. Volumes,
-worktrees, scratch folders, Playwright browsers, npm/npx/pip/pnpm caches and
-globally installed packages are **report-only**. Broad Docker pruning is never
-run by default; optional host-wide BuildKit cache pruning is off unless an
-operator explicitly enables it. It never forces a resource removal and never
-stops a running container.
+Version 3 keeps the conservative, ownership-aware shared-host default from v2
+and adds an explicit, opt-in `dedicated` host mode for single-tenant T3 Code
+hosts. Shared mode still removes Docker resources only when ownership is
+explicit, the owning task is retired or genuinely settled, and every safety
+check passes; volumes, worktrees, scratch folders, Playwright browsers,
+package caches and globally installed packages remain **report-only**.
+Dedicated mode adds a task-aware, persistent inventory and staged lifecycle for
+completed-task containers, disposable test volumes, temporary networks, unused
+images, BuildKit/cache budgets, logs, T3 runtime versions and unreferenced
+Playwright browser installations. Dedicated mode is never enabled by migration:
+it requires an explicit `host_mode: "dedicated"` opt-in and per-stage flags.
+
+Broad Docker pruning (`docker system prune`, `docker image prune --all`,
+`docker volume prune`) is never run. Docker never removes a resource with
+`--force` in shared mode or for dedicated container/network/volume/image
+removal. A running container can be stopped gracefully only in dedicated mode
+after completion, activity-age and disposable/resource proof. Host-wide BuildKit
+pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
+
+## What changed in v3
+
+- **Explicit dedicated-host mode.** `host_mode` defaults to `"shared"`. v1/v2
+  configs migrate to v3 with `host_mode="shared"`, the legacy stages preserved
+  and every new dedicated stage disabled.
+- **Persistent resource inventory.** `state/inventory.json` tracks first/last
+  seen, instance tokens, task association/evidence, ownership hints, shared and
+  survival flags, reclaimable estimates, protection reasons and recent action
+  outcomes across restarts and incomplete scans. Missing scans are recorded as
+  unknown rather than treated as deletions.
+- **Task-aware Docker lifecycle.** Dedicated mode classifies containers,
+  networks, images and volumes from labels, registry records, T3 worktree and
+  scratch mounts and volume attachments. It tracks completed-task grace,
+  stopped/running activity, shared/survive-completion/pinned/protected-role
+  protections and image/network/volume references. Image freshness considers
+  the daemon's `LastTagTime` as well as config creation time, because BuildKit
+  can retain the base image's old `Created` timestamp. Resources without
+  reliable task association fail closed while tasks are active; verified
+  idle-host reconciliation still requires explicit disposable proof.
+- **Optional Docker attribution.** The PATH wrapper annotates supported local
+  Docker create commands only. It does not create volumes, rewrite Compose or
+  touch Buildx commands. Attribution never declares resources disposable.
+- **Bounded concurrency.** No T3 hook or lock coordinates cleanup with a
+  resumed task. Running-container shutdown is separately gated and off by
+  default. Host filesystem cleanup other than native uv prune is report-only.
+
+- **Explicit protection fixes.** Anonymous-volume protection can no longer be
+  bypassed by a disposable container: explicit, shared, persistent, pinned,
+  restart-policy and unclassified protections always win. Reports and inventory
+  include structured `protected_reason_categories` alongside human reasons.
+- **Isolated real-Docker integration coverage.** The test suite includes a
+  real private `dockerd` integration harness (temporary socket/data/exec roots,
+  never the host daemon for mutations) that reproduces abandoned agent-created
+  PostgreSQL/Redis raw-Docker and Compose workloads, volumes, images, resumable
+  conversations, races and fail-closed cases. It skips cleanly when local Docker
+  images/prerequisites are unavailable.
+- **Verified disposable volumes only.** Named persistent/unclassified volumes
+  are protected. Anonymous or explicitly disposable test volumes require a
+  completed task (or verified same-instance inventory history / idle-host
+  proof), no remaining references and fresh revalidation. Volumes pending
+  removal of their referencing containers are reported protected until those
+  containers are removed and the volume is re-verified.
+- **Staged pressure recovery.** Stopped test containers and proven disposable
+  volumes, networks and images are eligible after grace and retention. Local
+  BuildKit cache has a 2 GiB budget. Pressure cannot override protections.
+- **Host inventory.** Package caches, logs, browsers and runtime versions are
+  inventoried. Native `uv cache prune` is the only package-cache mutation.
+
+- **Richer status, audit and cleanup reporting.** Reports include host mode,
+  disk/pressure/target, inventory totals and managed/unmanaged/protected counts,
+  protected reasons, reclaimable estimates by category, active-task
+  protections, budgets, planned actions, unreachable reasons, last successful
+  maintenance, service/timer health, capabilities and exclusions. JSON remains
+  compatible for existing fields; dry runs are non-destructive.
+- **Config-driven timer interval.** `maintenance_interval_minutes` (default 5)
+  controls the installed systemd timer; `T3_MAINT_INTERVAL` can override it at
+  install time.
+- **Explicit protection controls.** `capabilities`, `exclusions` (names/patterns
+  for containers, volumes, images, networks and paths), `protected_paths` and
+  per-resource protected roles/`disposable=false`/shared/survive-completion/pin
+  labels all fail closed.
 
 ## What changed in v2
 
@@ -94,9 +164,11 @@ The installer:
    `/opt/t3-maintenance/backups/`;
 3. stops the timer and service and verifies both are inactive;
 4. installs the package and rewrites the units;
-5. starts and enables the timer, then runs an installed-entrypoint health check;
-6. on any failure, restores the prior files and the recorded timer/service state,
-   and reports where the backup was preserved.
+5. installs attribution wrappers under `<base>/agent-bin` if they can be
+   created safely (PATH and the T3 service environment are not modified);
+6. starts and enables the timer, then runs an installed-entrypoint health check;
+7. on any failure, restores the prior files, wrappers and recorded timer/service
+   state, and reports where the backup was preserved.
 
 It is idempotent. An existing `config.json`, ownership registry and report
 history are preserved.
@@ -112,8 +184,11 @@ sudo env \
   ./install.sh
 ```
 
-`T3_MAINT_INTERVAL` accepts values such as `300s`, `5min` or `1h`. The default
-is `5min`.
+`T3_MAINT_INTERVAL` accepts values such as `300s`, `5min` or `1h` and
+overrides the unit interval for that install. Without it, the installer uses
+`maintenance_interval_minutes` from the validated config (default `5` minutes,
+range 1-1440). Re-run the installer after changing the config interval so the
+unit is regenerated.
 
 ### Roll back
 
@@ -153,11 +228,13 @@ wrong types and unsafe paths are rejected.
 
 ```json
 {
-  "config_version": 2,
-  "cleanup_threshold": 75,
+  "config_version": 3,
+  "host_mode": "shared",
+  "cleanup_threshold": 70,
   "critical_threshold": 85,
   "target_threshold": 60,
   "min_free_gib": 3.0,
+  "maintenance_interval_minutes": 5,
   "automatic_cleanup": false,
   "lifecycle_dry_run": true,
   "automatic_stages": {
@@ -165,7 +242,15 @@ wrong types and unsafe paths are rejected.
     "owned-networks": false,
     "owned-images": false,
     "docker-build-cache": false,
-    "uv-cache": false
+    "uv-cache": false,
+    "abandoned-containers": false,
+    "unused-networks": false,
+    "unused-images": false,
+    "disposable-volumes": false,
+    "package-caches": false,
+    "logs": false,
+    "runtime-versions": false,
+    "browser-caches": false
   },
   "allow_host_buildkit_prune": false,
   "retention_hours": {
@@ -178,6 +263,63 @@ wrong types and unsafe paths are rejected.
   "critical_cooldown_minutes": 60,
   "recent_protection_hours": 24,
   "retired_task_grace_hours": 24,
+  "dedicated": {
+    "retention_minutes": {
+      "completed_task_grace": 30,
+      "stopped_containers": 60,
+      "volumes": 60,
+      "networks": 60,
+      "images": 1440,
+      "build_cache": 1440,
+      "logs": 10080,
+      "runtime_versions": 20160,
+      "browsers": 43200
+    },
+    "critical_retention_minutes": {
+      "completed_task_grace": 5,
+      "stopped_containers": 15,
+      "volumes": 15,
+      "networks": 15,
+      "images": 360,
+      "build_cache": 360,
+      "logs": 1440,
+      "runtime_versions": 1440,
+      "browsers": 1440
+    },
+    "buildkit_budget_mib": 2048,
+    "cache_budgets_mib": {
+      "npm": 1024,
+      "npx": 512,
+      "pnpm": 512,
+      "uv": 1024,
+      "pip": 512,
+      "corepack": 256,
+      "apt": 256,
+      "t3_compile": 256,
+      "opencode": 256
+    },
+    "cache_retention_hours": 168,
+    "log_max_total_mib": 256,
+    "log_compress_after_hours": 24,
+    "runtime_versions_keep": 2,
+    "stop_timeout_seconds": 10,
+    "critical_escalate_safe_caches": true
+  },
+  "capabilities": {
+    "docker": true,
+    "buildkit": true,
+    "package_caches": true,
+    "logs": true,
+    "runtime_versions": true,
+    "browser_caches": true
+  },
+  "exclusions": {
+    "containers": [],
+    "volumes": [],
+    "images": [],
+    "networks": [],
+    "paths": []
+  },
   "docker": {
     "allowed_endpoints": [
       "unix:///var/run/docker.sock",
@@ -193,25 +335,74 @@ wrong types and unsafe paths are rejected.
 ```
 
 Thresholds must satisfy
-`target_threshold < cleanup_threshold < critical_threshold`.
+`target_threshold < cleanup_threshold < critical_threshold`. Defaults are 70%
+cleanup, 85% critical, 60% target and 3 GiB minimum free.
 
-Cleanup starts only when disk usage is at or above `cleanup_threshold` **or**
-free space is below `min_free_gib`. It stops when both the percentage target and
-the minimum-free target are met.
+Cleanup starts under pressure when disk usage is at or above `cleanup_threshold`
+**or** free space is below `min_free_gib`. In dedicated mode, under-pressure
+cleanup stops when both the percentage target and the minimum-free target are
+met; critical pressure may also escalate safe cache reclamation and use
+`dedicated.critical_retention_minutes` for already-disposable resources. Below
+pressure, dedicated mode runs a maintenance-only sweep for enabled stages so
+completed-task resources past grace, cache budgets, log rotation/expiry and
+retained runtime versions are maintained without waiting for pressure.
 
 `automatic_cleanup` is the master switch for the timer. `automatic_stages`
 selects which reviewed stages may run automatically. `lifecycle_dry_run` blocks
-every new destructive stage (`owned-*` and host BuildKit pruning), including
-manual runs, until an operator explicitly disables it. `uv-cache` remains the
-only inherited stage that is not gated, because v1 already validated it.
+every destructive stage except the inherited `uv-cache` stage, including manual
+runs, until an operator explicitly disables it. All dedicated stages
+(`abandoned-containers`, `unused-networks`, `disposable-volumes`,
+`unused-images`, `package-caches`, `logs`, `runtime-versions`, `browser-caches`)
+require `host_mode="dedicated"` and default to `false`.
 
-`docker-build-cache` is host-wide BuildKit pruning and additionally requires
-`allow_host_buildkit_prune=true`. It never removes named volumes.
+`docker-build-cache` in shared mode is host-wide BuildKit pruning and
+additionally requires `allow_host_buildkit_prune=true`. In dedicated mode it
+uses the configured BuildKit retention and `dedicated.buildkit_budget_mib`
+(default 2048 MiB) only through the verified local builder gate. Broad Docker
+pruning and named-volume pruning are never used.
+
+`dedicated` configures retention/budgets (completed-task grace 30m, disposable
+stopped containers 1h, volumes/networks 1h, images 24h, BuildKit 24h, cache
+retention 168h, report-only log budget 256 MiB, runtime current + rollback
+inventory, browser retention). `capabilities` can disable a stage, and
+`exclusions` protects matching resources or paths from cleanup. Excluded or
+protected logs/caches are reported separately and are not counted against
+managed cleanup budgets.
+
+### Migrating from v2
+
+v2 configs validate as v3 automatically. Migration preserves v2 settings and
+enables nothing new: `host_mode` stays `"shared"`, all dedicated stages stay
+`false`, and thresholds/defaults not present in v2 are filled with the v3
+defaults. The original config is backed up by the installer before rewriting.
+Enabling dedicated mode is a deliberate operator edit after reviewing
+`status`, `audit` and `cleanup --dry-run`.
+
+## Task attribution wrappers (optional PATH activation)
+
+The installer places wrappers under `/opt/t3-maintenance/agent-bin` without
+changing service or agent PATH. From the actual task shell, prepend the directory
+and check `command -v docker` and `t3-maintenance attribution`. The wrapper takes
+`T3CODE_THREAD_ID` or a unique read-only `OPENCODE_SESSION_ID` mapping from T3
+state. Unqualified local `docker run/create`, `container run/create`,
+`network create` and `volume create` can receive task and provenance labels after
+allowlist and native Unix peer verification. Explicit contexts, custom CLI
+configs, remote and uncertain endpoints, label files, Compose and image builds
+pass through. Named volumes are never pre-created or relabelled.
+
+For a test-only invocation in dedicated mode, set `T3_MAINT_DISPOSABLE_TASK`
+to the resolved task ID. A supported container create then declares its
+writable layer and eligible anonymous test volumes disposable. Keep the setting
+scoped to that invocation or a known test script. Never set it service-wide.
+It does not cover named volumes, networks or images. For those, use intentional
+labels or exact adoption. Compose can declare intent directly in its normal
+project files. See [Operations](docs/operations.md) for setup and rollback.
 
 ## Commands
 
 ```sh
 sudo t3-maintenance status                 # compact JSON status
+sudo t3-maintenance attribution            # wrapper PATH status, ledger and manual guidance
 sudo t3-maintenance audit                  # full inventory; persists a private report
 sudo t3-maintenance resources              # ownership registry and Docker decisions
 sudo t3-maintenance cleanup --dry-run      # plan only, no mutations
@@ -236,15 +427,64 @@ t3-maintenance release --revoke <release-id> --by operator --apply
 Reports are written atomically with mode `0600` under
 `/opt/t3-maintenance/state/reports/`.
 
+`status`, `audit` and `cleanup --dry-run` report host mode, disk/pressure/target
+state, total inventory, managed/unmanaged/protected counts, protected reasons,
+reclaimable estimates by category, active-task protections, budgets, planned
+actions, unreachable reasons, last successful maintenance and timer/service
+health. Dry runs plan exactly what would run without mutating Docker,
+filesystems or persistent inventory. Existing JSON fields remain available;
+new fields are additive.
+
 Exit codes:
 
 - `0`: success, dry run, or intentionally skipped;
 - `1`: blocked/partial cleanup, Docker inventory failure, or critical pressure;
 - `2`: invalid configuration, unsafe request, or internal maintenance error.
 
+## Host modes
+
+### Shared mode (default)
+
+Shared mode is the conservative v2 model. Only Docker resources with explicit
+`io.t3code.*` ownership labels or an explicit registry adoption are eligible,
+and only after the owning task is retired or genuinely settled or the exact
+resource was explicitly released. Volumes are always report-only. Package
+caches except native `uv cache prune`, logs, browser installations and runtime
+versions are report-only. No container is stopped.
+
+### Dedicated mode (explicit opt-in)
+
+Dedicated mode combines independent evidence: ownership, attribution,
+completion, disposal intent, reconstructability and current authorization.
+A task label or worktree bind mount establishes association only. Neither it,
+host idleness nor an unreferenced state proves data can be discarded. Explicit
+protection always wins. Named volumes require explicit disposal intent; volumes
+with other referrers, custom driver options or uncertain backing stay protected.
+Unknown workloads, including databases without restart policies and locally
+built images without explicit disposal intent, stay protected.
+
+Stopped test containers, unused disposable networks/images, and detached proven
+volumes are eligible after a terminal run, no live activity, completion grace
+(default 30m), and applicable retention (1h for stopped containers, volumes and
+networks; 24h for images). Anonymous volumes can inherit intent only from a
+verified disposable container, with fresh reference and identity checks.
+Volume removal requires `dedicated.allow_unsynchronized_volume_removal`, off
+by default because Docker cannot delete a volume by immutable ID. Do not reuse
+disposable volume names while that policy is enabled.
+`dedicated.allow_unsynchronized_container_stop` defaults to `false`. When
+explicitly enabled, Docker may stop a verified test container after activity
+grace, then re-evaluate before any removal. Docker may send SIGKILL after the
+stop timeout; maintenance never issues forced removal or a blind restart.
+
+Non-native cache cleanup, log deletion/compression, runtime and browser removal
+are report-only. Process and file identity observations cannot exclude a late
+writer or launcher. Persistent files, T3 state, worktrees, scratch and arbitrary
+temporary directories are never deletion targets.
+
 ## Ownership model
 
-A Docker resource is eligible only if **all** of these are true:
+Shared mode eligibility. A Docker resource is eligible only if **all** of these
+are true:
 
 1. ownership comes from valid `io.t3code.*` labels or an explicit registry record;
 2. the immutable ID is exact and stable (`sha256:` for images);
@@ -259,10 +499,12 @@ A Docker resource is eligible only if **all** of these are true:
 8. the registry record, when present, is bound to the same verified Docker
    daemon and its immutable ID and instance fingerprint still match.
 
-Containers must be stopped for the configured retention period. Running
-containers are never stopped or removed. Networks with attached containers and
-built-in networks are protected. Images referenced by any container are
-protected. Volumes are always report-only.
+In shared mode, containers must be stopped for the configured retention
+period, running containers are never stopped or removed, networks with attached
+containers and built-in networks are protected, images referenced by any
+container are protected, and volumes are always report-only. In dedicated mode
+the additional task-aware classification and protections above apply instead of
+explicit ownership being mandatory for every resource.
 
 ### Settled conversations
 
@@ -368,7 +610,8 @@ The state database location defaults to
 
 ## Report-only inventory
 
-The following are measured and reported but never removed automatically:
+In shared mode the following are measured and reported but never removed
+automatically:
 
 - Docker volumes, including anonymous volumes;
 - git worktrees and T3 scratch folders;
@@ -377,7 +620,15 @@ The following are measured and reported but never removed automatically:
 - globally installed npm packages, including OpenCode platform binaries;
 - build output and dependency directories inside worktrees.
 
-`uv cache prune` is the only cache mutation, using uv's native cache lock.
+`uv cache prune` is the only cache mutation in shared mode, using uv's native
+cache lock.
+
+In dedicated mode, stages opt in individually to the task-aware lifecycle.
+Always report-only (never deleted) in dedicated mode: T3 worktrees and scratch
+folders, persistent OpenCode data, UV Python/tool installations, unclassified or
+persistent Docker volumes, globally installed packages/custom browser
+installations, and build output/dependency directories inside worktrees. A
+disabled capability or exclusion also makes a category report-only.
 
 ## Safety and races
 
@@ -396,25 +647,43 @@ The following are measured and reported but never removed automatically:
   `sha256:` image IDs and exact volume names. Short prefixes and arbitrary
   strings are rejected in the registry and on the command line.
 - Mutations use exact immutable IDs, never pass `--force` to `rm`, and never use
-  `--all`, `prune -a` or a remote endpoint. The only `--force` is BuildKit's
-  non-interactive confirmation on the opt-in host-wide cache stage.
+  `--all`, `prune -a`, `docker system prune`, `docker volume prune` or a remote
+  endpoint. The only `--force` is BuildKit's non-interactive confirmation on the
+  explicitly enabled/verified BuildKit cache stage. Dedicated container stop is
+  graceful with `--time`, never forced; a failed stop blocks Docker removal.
 - Immediately before each destructive Docker action, the daemon identity,
   ownership registry and T3 snapshot are re-read. The action's resource is then
   re-inspected. A failed revalidation or resource recheck blocks every remaining
   Docker and BuildKit action for that sweep. Independent stages such as
   `uv-cache` may still run.
+- Dedicated Docker cleanup also performs a fresh T3 authorization immediately
+  before stop/removal and a post-mutation recheck. If the task resumes or an
+  idle-host reconciliation becomes non-idle after a mutation, remaining
+  destructive Docker actions (including dependent volume cleanup) are blocked
+  for that sweep. There is no atomic synchronization with T3/agents: a resume
+  in the final read-to-stop window can receive the graceful stop; post-stop
+  reassessment validates fresh T3 state before removal, and volume cleanup
+  re-reads T3/registry/Docker before deciding.
 - Host-wide BuildKit pruning additionally requires a verified local Docker
   driver builder whose endpoint is the verified daemon, a healthy registry and
   T3 snapshot, a successful fresh inventory and
-  `allow_host_buildkit_prune=true`. Any missing safeguard disables the stage.
+  explicit stage enablement for automation (plus `allow_host_buildkit_prune=true`
+  in shared mode). The default builder uses an isolated CLI config.
 - Registry reads and every read-modify-write (adopt, release, revoke) happen
   while holding the single maintenance `flock`. Commands that read the registry
   also hold the lock, so a concurrent adoption or release cannot be missed.
 - Disk pressure that triggers cleanup and the recovery target are evaluated
   separately and re-measured before each operation. A failed or incomplete
   measurement stops the run.
-- A corrupted ownership registry or unavailable T3 state blocks
-  ownership-sensitive deletion.
+- A corrupted ownership registry, corrupted persisted inventory or unavailable
+  T3 state blocks lifecycle/ownership-sensitive deletion in the affected sweep.
+  Incomplete category scans are recorded as unknown and never imply deletion.
+- Host filesystem cleanup is native uv prune only. Quarantine remnants from
+  interrupted or earlier maintenance are reported and never scavenged.
+- Protected/excluded paths, secrets, T3 state databases, conversation history,
+  credentials, active worktrees/scratch and persistent data volumes are never
+  deletion targets. Volumes are not considered disposable merely because they
+  are unreferenced.
 - Any command failure is reported separately from "not enough space was
   recovered". The tool never claims success it cannot measure.
 
@@ -431,8 +700,27 @@ The following are measured and reported but never removed automatically:
 - There is an unavoidable tiny window between the final recheck and a Docker
   mutation. The daemon's own refusal rules are the last guard; failures are
   reported, never retried with force.
-- BuildKit pruning is host-wide and therefore disabled by default.
-- Volume sizes are not measured; mount-point probing is intentionally disabled.
+- BuildKit pruning is host-wide and therefore disabled by default; in dedicated
+  mode it still requires the verified local builder gate and explicit stage.
+- Volume sizes are not estimated; volume removal is decided by verified
+  classification/references/retention, not size.
+- Dedicated task association relies on verified labels, mounts/worktrees and
+  volume attachments. A misconfigured shared bind mount or unknown task fails
+  closed. Unassociated resources are only reconciled on a proven idle host and
+  only with explicit disposable proof. Automatic wrapper attribution
+  requires the wrapper directory to be ahead of `/usr/bin` on PATH; resources
+  created outside that environment, or whose worktree evidence is gone, need
+  manual adoption/classification or stay protected.
+- No atomic synchronization exists between maintenance and T3/agents or other
+  processes. Resume races are bounded by fresh authorization, graceful
+  stop/reassessment and post-mutation blocking, not eliminated; a resume in the
+  final read-to-stop interval can observe a graceful stop. Host `/proc` activity
+  inspection covers all UIDs when running as root and same-UID processes when
+  unprivileged; unprivileged runs cannot inspect other-UID activity, which
+  remains a documented limitation.
+- Dedicated mode is not a general host cleaner. It does not manage system
+  packages, arbitrary directories, user data, credentials, databases outside its
+  classified lifecycle, or caches owned by other users.
 - Caches owned by other users, hidden registries and non-Docker runtimes are out
   of scope.
 - The `df` available-space delta can include unrelated concurrent activity.
@@ -466,9 +754,14 @@ shellcheck install.sh uninstall.sh rollback.sh
 python3 scripts/scan_secrets.py
 ```
 
-CI runs the suite on Python 3.9 through 3.13. Tests use temporary directories,
-fake Docker/git/cache commands and isolated SQLite fixtures. They never contact
-the live Docker daemon destructively.
+CI runs the suite on Python 3.9 through 3.13. Unit tests use temporary
+directories, fake Docker/git/cache commands and isolated SQLite fixtures. The
+`tests/test_docker_integration.py` suite additionally starts a private
+`dockerd` on a temporary Unix socket/data/exec root, loads locally available
+Redis/PostgreSQL images exported read-only from the host image store, and runs
+real workload/reclamation/race scenarios against only that disposable daemon.
+It skips cleanly when Linux/root/dockerd/images are unavailable and never
+mutates the host Docker daemon's resources.
 
 See [`docs/architecture.md`](docs/architecture.md),
 [`docs/safety.md`](docs/safety.md) and [`docs/operations.md`](docs/operations.md)

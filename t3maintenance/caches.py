@@ -9,6 +9,8 @@ from pathlib import Path
 from . import config
 from .util import MaintenanceError, failure, human_kib, is_within, run
 
+APT_CACHE_PATH = Path("/var/cache/apt/archives")
+
 MANUAL_CACHE_COMMANDS = {
     "npm download cache": "npm cache clean --force",
     "npx cache": 'rm -rf "$HOME/.npm/_npx"',
@@ -119,7 +121,7 @@ def cache_inventory(runner=None, cfg: dict | None = None) -> dict:
             "COREPACK_HOME", str(Path.home() / ".cache" / "node" / "corepack")
         )
     )
-    apt_path = Path("/var/cache/apt/archives")
+    apt_path = APT_CACHE_PATH
     entries = [
         _cache_entry(
             "npm download cache",

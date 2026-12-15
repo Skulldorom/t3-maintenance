@@ -10,8 +10,11 @@ sudo t3-maintenance status
 sudo t3-maintenance audit
 ```
 
-The default configuration is monitoring-only: automatic cleanup is off, all
-automatic stages are off and `lifecycle_dry_run` is on.
+The default configuration is monitoring-only: `host_mode` is `shared`,
+automatic cleanup is off, all automatic stages are off and
+`lifecycle_dry_run` is on. The timer runs every `maintenance_interval_minutes`
+(default 5); change the config value and re-run the installer to regenerate the
+unit, or set `T3_MAINT_INTERVAL` for that install.
 
 ## Enabling stages safely
 
@@ -48,6 +51,127 @@ For Docker ownership stages:
 The timer runs `monitor`, which invokes automatic cleanup only when pressure is
 active and `automatic_cleanup=true`.
 
+## Dedicated-host mode (explicit opt-in)
+
+Start with the shared defaults and read `audit`, `resources` and
+`cleanup --dry-run`. Back up the configuration before editing. Initial profile:
+
+```json
+{
+  "host_mode": "dedicated",
+  "lifecycle_dry_run": true,
+  "automatic_cleanup": false,
+  "automatic_stages": {
+    "abandoned-containers": true,
+    "disposable-volumes": true,
+    "unused-networks": true,
+    "unused-images": true,
+    "docker-build-cache": true,
+    "package-caches": true
+  },
+  "dedicated": {
+    "allow_unsynchronized_container_stop": false,
+    "allow_unsynchronized_volume_removal": false
+  }
+}
+```
+
+Run `sudo t3-maintenance cleanup --automatic --dry-run` after setting
+`automatic_cleanup=true` in a reviewed setup, or use `cleanup --dry-run` for a
+manual plan. Confirm task activity, persistent and excluded resources, daemon
+identity, and BuildKit builder. Turn off `lifecycle_dry_run` only after review.
+`package-caches` executes only native uv prune. Log, runtime, and browser stages
+are inventory/report-only even when requested. Defaults: cleanup 70%, critical
+85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
+volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
+
+## Attribution setup and verification
+
+Prefer task-local activation first. In the actual task shell:
+
+```sh
+saved_path=$PATH
+export PATH=/opt/t3-maintenance/agent-bin:$PATH
+command -v docker
+t3-maintenance attribution
+# Restore after the test:
+export PATH=$saved_path
+```
+
+`attribution` reports the caller's PATH. Running it via `sudo` does not prove
+an agent's environment. Verify from actual provider tool subprocesses and
+terminals. Absolute Docker paths, direct Engine API use, independently launched
+providers, Compose and Buildx bypass injection. Do not activate PATH globally
+until provider inheritance has been verified. The installed config is private
+and peer verification needs access to root-owned daemon process metadata. The
+root service/agent path was inspected; non-root attribution is not supported
+when either check cannot be performed. The wrapper then passes through without
+adding labels. Do not relax file or process protection to enable attribution. If the administrator later chooses a
+systemd override, preserve the unit's existing PATH, prepend the wrapper path in
+an isolated named drop-in, and review the change before daemon-reload or restart.
+Rollback removes only that drop-in and restores the previous PATH at the next
+approved restart. No installer step writes that drop-in or restarts T3.
+
+For a test-only task command, substitute its verified T3 thread ID when direct
+`T3CODE_THREAD_ID` is unavailable:
+
+```sh
+T3_MAINT_DISPOSABLE_TASK="$T3CODE_THREAD_ID" docker create --name my-test-redis redis:7-alpine
+```
+
+A matching value in dedicated mode authorizes classification of that
+container's writable layer and eligible anonymous mounts, not a stop or an
+immediate deletion. A stopped test resource is the safe default. For Compose,
+put explicit task/disposable labels in a test-only Compose file or shared test
+label template. For a named temporary volume, define its own labels at creation
+or adopt the exact instance. Do not retrofit database or cache data as disposable.
+Existing adopted volumes whose tokens predate the stronger volume fingerprint
+must be re-adopted only after reviewing the current exact instance.
+
+## Live compatibility evidence
+
+Read-only inspection on the dedicated host found `t3code.service` running as
+root under `/usr/bin/node`, with a separate Claude drop-in and no maintenance
+wrapper directory on the running service or sampled agent PATHs. Sampled
+OpenCode tools/shells had `OPENCODE_SESSION_ID` but not `T3CODE_THREAD_ID`;
+three distinct sampled native IDs each mapped uniquely in
+`/opt/t3code/userdata/statev2.sqlite`. T3 Code v0.1.16 sources describe direct
+thread environment for terminal, ACP and Codex paths; live inheritance was not
+verified across those providers. No supported public Docker lifecycle hook,
+shared lease, or execution lock was found. Service startup/configuration were
+inspected, not modified, and no live restart was performed.
+
+## Quarantine recovery
+
+Inspect `quarantine.entries` in `resources`, `audit`, or cleanup reports. Entries
+are discovered at managed roots and one directory level below; deeper legacy
+log directories may need a separate read-only search. The `.json` sidecar, when
+present, gives original and quarantine paths and the previous identity. A sidecar
+can also remain after restoration or a crash before the move. Older orphan
+contents without metadata are never treated as disposable. Stop cooperating
+writers before recovery, compare both paths, and preserve both versions. Never
+use an overwrite rename to restore. If uncertain, copy the retained data to a
+new reviewed recovery path and leave the original intact.
+
+## Race and concurrency expectations
+
+Dedicated Docker cleanup refreshes T3 state before every stop/removal, stops
+running containers gracefully and re-assesses them before removal, blocks all
+remaining destructive Docker actions after a post-mutation resume detection,
+and re-reads T3/registry/Docker before volume cleanup. There is no atomic
+synchronization with T3 or agent processes: a resume in the final read-to-stop
+window can receive the graceful stop, but post-stop validation prevents
+removal; an already issued removal cannot be recalled. Keep retention/grace
+conservative and use dry-run before enabling automatic cleanup.
+
+Caches other than uv, logs, runtimes and browsers are inventory only. An
+activity scan cannot exclude a late writer. The native uv command uses the
+inspected cache path explicitly and refuses overlapping protected/excluded
+paths. Volume removal is separately opt-in because Docker removes by name
+without compare-and-delete. Enable it only if test volume names are unique and
+operators and agents will not reuse names during maintenance. Do not enable
+running stops for workloads that must resume with their running state intact.
+
 ## Automatic settlement authorization
 
 You do not need to release each resource. When T3 Code records a conversation as
@@ -75,7 +199,7 @@ If a task is completed but should be cleaned up before T3 settles it, use the
 explicit `release` override below. Release is optional; settlement is the normal
 path.
 
-## Upgrading from v1
+## Upgrading from v1 or v2
 
 ```sh
 cd /path/to/trusted/checkout
@@ -86,22 +210,27 @@ sudo ./install.sh
 
 The v1 baseline is available for inspection as tag `v0.1.0`
 (`git show v0.1.0:t3-maintenance.py`). Do not check out v0.1.0 and then run its
-installer if you intend to upgrade; run the v2 installer from the v2 checkout.
+installer if you intend to upgrade; run the new installer from the reviewed
+checkout.
 
-The installer backs up the live installation first, then migrates the v1 config.
-Shutdown is verified, activation and a health check must pass, and any failure
-restores the prior files and timer/service state automatically. The backup path
-is reported if manual recovery is needed.
-Expected migration notes:
+The installer backs up the live installation first, then migrates v1/v2 config
+to schema v3. Shutdown is verified, activation and a health check must pass, and
+any failure restores the prior files and timer/service state automatically. The
+backup path is reported if manual recovery is needed. Expected migration notes:
 
-- `docker-images` becomes `owned-images`;
-- legacy `docker-build-cache` is disabled;
-- thresholds, `automatic_cleanup` and `uv-cache` are preserved;
-- `lifecycle_dry_run=true` and `min_free_gib=3.0` are added.
+- `host_mode` remains `"shared"`; enabling dedicated mode is never automatic;
+- all new dedicated stages remain `false`;
+- v2 settings are preserved (with conservative v3 defaults added for new keys);
+- from v1, `docker-images` becomes `owned-images`, legacy host-wide
+  `docker-build-cache` is disabled, thresholds/`automatic_cleanup`/`uv-cache`
+  are preserved, `lifecycle_dry_run=true` and `min_free_gib=3.0` are added;
+- schema v3 defaults fill new budget/retention/exclusion/capability settings.
 
 Review `/opt/t3-maintenance/config.json` after upgrading. If you want a
-conservative live profile, leave only `uv-cache` enabled and keep ownership
-stages disabled until validated.
+conservative live profile, leave `host_mode="shared"` and only `uv-cache`
+enabled until validated. Re-run the installer after changing
+`maintenance_interval_minutes` so the timer unit is regenerated; installation
+reports include the interval and host mode.
 
 ## Rollback
 
@@ -116,9 +245,14 @@ ls /opt/t3-maintenance/backups
 sudo ./rollback.sh --backup <timestamp>-preinstall
 ```
 
-Backups are pruned to the five most recent entries. `rollback.sh`,
-`installer.py` and the backup directories live under `/opt/t3-maintenance`, so
-permanent rollback does not depend on the checkout that performed the install.
+Rollback restores previous package/config/state/units/launcher and attribution
+wrappers recorded in the backup manifest; if the prior install had no
+`agent-bin`, marker-owned wrapper files are removed, and unrelated files in that
+directory are preserved. Removal refuses symlinked/non-marker destinations and
+merges backups without clobbering unrelated files. Backups are pruned to the
+five most recent entries. `rollback.sh`, `installer.py` and the backup
+directories live under `/opt/t3-maintenance`, so permanent rollback does not
+depend on the checkout that performed the install.
 
 ## Release a completed task's resource early (optional)
 
@@ -176,9 +310,13 @@ systemctl list-timers t3-maintenance.timer
 journalctl -u t3-maintenance.service --since '1 hour ago'
 ```
 
-`monitor` is quiet when healthy. It prints JSON when there are warnings, a
-critical condition, an inventory failure or a cleanup result. Exit code `1`
-means critical pressure, a Docker inventory failure or a failed cleanup.
+`monitor` is quiet when healthy in shared mode. It prints JSON when there are
+warnings, a critical condition, an inventory failure or a cleanup result (in
+dedicated mode with automatic cleanup enabled it reports the maintenance/cleanup
+result each run). Exit code `1` means critical pressure, a Docker/inventory
+failure or a failed/blocked/partial cleanup. In dedicated mode below pressure,
+enabled stages run as maintenance-only (`recovery_result: not-required`) without
+requiring a recovery target.
 
 Critical warnings are rate-limited by `critical_cooldown_minutes`; the pressure
 condition is still evaluated every run.
@@ -205,6 +343,27 @@ Useful fields:
 | `reclaimed_complete` | Whether both disk measurements were complete; `false` means no recovery number is claimed. |
 | `ownership_decisions` | Why each owned resource was or was not eligible. |
 | `failed` | Revalidation, recheck or command failures; Docker sweep blocking is called out. |
+| `host_mode` | `shared` or `dedicated`. |
+| `concurrency` | Reported `CONCURRENCY_MODEL` and residual race limitations. |
+| `attribution` | Wrapper status/path precedence, provenance summary and manual attribution guidance. |
+| `inventory` | Total/managed/unmanaged/protected records, scan completeness and warnings from `state/inventory.json`. |
+| `lifecycle` | Per-kind Docker totals, eligible/pending/protected counts, reasons and inventory summary. |
+| `reclaimable_by_category` | Estimated reclaimable bytes/human and eligible counts by category. |
+| `active_task_protections` | Active tasks and their protected resource counts/reasons. |
+| `planned_actions` | Inventory actions currently eligible (bounded list). |
+| `unreachable_reasons` | Why recovery target was not met or why dry-run/monitor could not proceed. |
+| `last_successful_maintenance` | Last successful maintenance timestamp (dry runs never overwrite it). |
+| `service_health` | Read-only systemd timer/service active/enabled health and errors. |
+| `budgets`, `exclusions`, `capabilities` | Effective policy reported for auditability. |
+| `blockers` | Per-stage protected/skipped reasons, including over-budget or protected-log explanations. |
+
+Persistent state files: `state/ownership.json` (adoption/release registry),
+`state/inventory.json` (cross-restart resource tracking),
+`state/maintenance.json` (last attempt/success) and optional
+`state/provenance-events.json` (sanitized wrapper-labelled event evidence), all
+private. A corrupted inventory or event ledger blocks/fails closed rather than
+being overwritten; restore from backup or repair only while cleanup is not
+active.
 
 ## Common failures
 
@@ -254,6 +413,29 @@ work; Docker mutations are refused. Common causes:
 Systemd socket activation is supported: verification resolves the listening
 socket inode to the process that holds it.
 
+### Dedicated resources are protected
+
+Use `status`/`audit` inventory reasons and `cleanup --dry-run` blockers. Common
+causes: task still active/recent/resumable/snoozed, running container activity
+below grace, stopped container/volume/network/image below retention, missing T3
+state snapshot, unassociated resource while host has active tasks, persistent
+or unclassified named volume, restart policy, shared bind mount outside task
+worktree/scratch, shared/survive/pin/protected-role labels, configured
+exclusion/capability, unresolved Playwright link/manifest, unknown/current T3
+runtime, or incomplete/corrupt persisted inventory.
+
+### Dedicated volume never selected
+
+Unreferenced does not mean disposable. A named volume needs explicit disposable
+labels or adoption. An anonymous volume can also qualify through a verified
+disposable test container that mounted it anonymously, or daemon-bound history
+for that same instance. Mounting an existing anonymous volume by name does
+not inherit disposal intent. The separate removal opt-in must also be enabled.
+Persistent/unclassified/non-local/restart-policy/shared volumes remain
+protected. A volume still referenced by a disposable container is reported
+protected/pending until the container stage removes it and the volume is
+re-verified in the same sweep.
+
 ### Registry corrupt
 
 The registry is never overwritten when it cannot be loaded. Restore it from a
@@ -275,10 +457,27 @@ inventory and uv-cache cleanup can still run.
 
 A cleanup can legitimately remove everything eligible and still not reach the
 target. The report says `recovery_result: insufficient` and lists which
-percentage or minimum-free requirement failed. The tool does not prune volumes,
-worktrees or unowned resources to compensate.
+percentage or minimum-free requirement failed plus `unreachable_reasons` and
+`blockers`. In shared mode it does not prune volumes/worktrees/unowned resources.
+In dedicated mode it removes only verified lifecycle-eligible resources and
+reports protected/unassociated/active reasons instead of bypassing safeguards.
 
-## Local validation checklist
+## Isolated real-Docker integration validation
+
+The repository test suite includes `tests/test_docker_integration.py`. On Linux
+as root with `dockerd`/`docker` and locally available `redis:7-alpine` and
+`postgres:16-alpine` images, it starts a private disposable `dockerd` on a
+temporary Unix socket/data/exec root, verifies locality with the real verifier,
+loads images read-only from the host image store, and reproduces abandoned
+raw-Docker/Compose PostgreSQL/Redis test resources, persistent/restart/shared/
+unknown/excluded protections, concurrent tasks, resume/identity races, remote/
+incomplete discovery, critical pressure, wrapper build/BuildKit gating, manual
+adoption and shared-mode conservatism. It never mutates the host Docker daemon
+and skips cleanly when prerequisites are absent:
+
+```sh
+python3 -m unittest tests.test_docker_integration -v
+```
 
 Before enabling a new stage on a live host:
 
