@@ -535,8 +535,9 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
             runtime_action,
             instance_token=f"dir:{runtime}:{info.st_dev}:{info.st_ino}",
             source_size_bytes=info.st_size,
+            # Back-to-back writes can share a ctime on some filesystems.
+            source_ctime_ns=info.st_ctime_ns - 1,
         )
-        self.assertNotEqual(info.st_ctime_ns, runtime_action["source_ctime_ns"])
         ok, error, _details = host.execute_runtime_action(
             reused_token_action, cfg, self.runner
         )
