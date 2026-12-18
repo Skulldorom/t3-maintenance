@@ -48,6 +48,7 @@ from t3maintenance import (  # noqa: E402
 )
 from t3maintenance.util import MaintenanceError, iso, utcnow  # noqa: E402
 
+REAL_RESOLVE_TOOL = caches.resolve_tool
 STAGE = "anonymous-volumes"
 GIB = 1024 * 1024
 A = "a1" * 32
@@ -1052,7 +1053,6 @@ class PackageCacheTests(_RecoveryCase):
         self.assertFalse(self.commands("npm", "cache", "clean"))
 
     def test_path_tools_require_trusted_parents_and_recheck_identity(self):
-        real_resolve = caches.resolve_tool.side_effect
         real_identity = caches.executable_identity.side_effect
         # Use a trusted ancestor to exercise both secure and insecure paths.
         with tempfile.TemporaryDirectory(
@@ -1074,16 +1074,16 @@ class PackageCacheTests(_RecoveryCase):
             safe_tool.chmod(0o755)
             self.assertIsNotNone(real_identity(safe_tool))
             with mock.patch.dict(os.environ, {"PATH": f"{writable}:{safe}"}):
-                self.assertEqual(real_resolve("npm"), str(safe_tool))
+                self.assertEqual(REAL_RESOLVE_TOOL("npm"), str(safe_tool))
             with mock.patch.object(config, "project_root", return_value=safe):
-                self.assertIsNone(real_resolve(str(safe_tool)))
+                self.assertIsNone(REAL_RESOLVE_TOOL(str(safe_tool)))
             self.assertIsNone(real_identity(alias))
-            self.assertIsNone(real_resolve(str(stored)))
+            self.assertIsNone(REAL_RESOLVE_TOOL(str(stored)))
             project_tool = self.project / "npm"
             project_tool.parent.mkdir(parents=True, exist_ok=True)
             project_tool.write_text("#!/bin/sh\nexit 0\n")
             project_tool.chmod(0o755)
-            self.assertIsNone(real_resolve(str(project_tool)))
+            self.assertIsNone(REAL_RESOLVE_TOOL(str(project_tool)))
         self.oversize(self.npm_root / "_cacache")
         cfg = self.dcfg(["package-caches"])
         original = host.cache_action_blockers
