@@ -1305,6 +1305,8 @@ def recent_events(session: DockerSession, since) -> dict:
         return result
     # One second of overlap: the CLI filter has whole-second granularity.
     start = int(since.timestamp()) - 1
+    # Keep fractional seconds so Docker includes events from the current second.
+    end = utcnow().isoformat()
     proc = session.call(
         [
             "docker",
@@ -1312,7 +1314,7 @@ def recent_events(session: DockerSession, since) -> dict:
             "--since",
             str(start),
             "--until",
-            "0s",
+            end,
             "--format",
             "{{json .}}",
         ],
