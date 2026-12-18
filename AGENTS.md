@@ -20,8 +20,24 @@ docker run -d --name "$NAME" \
 ```
 
 For a network or image, set `io.t3code.resource` to `network` or `image`.
-Volumes are report-only and are never removed automatically. Never label a
-database, cache, source archive or other data-bearing resource as disposable.
+Never label a database, cache, source archive or other data-bearing resource as
+disposable.
+
+## Clean up volumes at the source
+
+Images such as PostgreSQL and Redis create an anonymous volume per container. It
+does not inherit your labels and outlives a plain `docker rm`. Remove it yourself:
+
+- use `docker run --rm`, or `docker rm -v "$NAME"`;
+- use `docker compose down -v` for test-only projects (it also removes their
+  named volumes);
+- leave Testcontainers' Ryuk enabled;
+- prefer `--tmpfs` for test databases that need no persistence.
+
+Put data that must survive in a **named** volume. On dedicated hosts with the
+`anonymous-volumes` stage enabled, any anonymous volume that no container has
+referenced for an hour (15 minutes under critical disk pressure) is removed,
+whichever task created it. Named volumes are never removed for being unused.
 
 ## Adopt when you create it; release only for early cleanup
 
@@ -63,7 +79,8 @@ sudo t3-maintenance release --revoke <release-id> --by "$USER" --apply
 - Never use broad `docker system prune`, `docker image prune -a` or `docker
   volume prune` as a substitute for ownership labels.
 - Never stop or remove a running container to make cleanup succeed.
-- Never delete a volume, worktree, scratch directory or T3 state database.
+- Never delete a worktree, scratch directory, T3 state database or any volume
+  except the anonymous volumes of your own test containers.
 - Never rely on inactivity or age as evidence that a conversation is done.
 - Mark intentional keeps with a protected role (for example `role=keep`) or
   `disposable=false`; that beats both settlement and release.

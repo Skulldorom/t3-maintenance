@@ -48,8 +48,9 @@ For Docker ownership stages:
    retention period;
 4. only then set `lifecycle_dry_run=false` and enable the stage.
 
-The timer runs `monitor`, which invokes automatic cleanup only when pressure is
-active and `automatic_cleanup=true`.
+The timer runs `monitor`. With `automatic_cleanup=true`, dedicated hosts also
+run enabled maintenance stages below the pressure threshold. Automatic cleanup
+preserves running containers.
 
 ## Dedicated-host mode (explicit opt-in)
 
@@ -62,6 +63,7 @@ Start with the shared defaults and read `audit`, `resources` and
   "lifecycle_dry_run": true,
   "automatic_cleanup": false,
   "automatic_stages": {
+    "anonymous-volumes": true,
     "abandoned-containers": true,
     "disposable-volumes": true,
     "unused-networks": true,
@@ -80,10 +82,102 @@ Run `sudo t3-maintenance cleanup --automatic --dry-run` after setting
 `automatic_cleanup=true` in a reviewed setup, or use `cleanup --dry-run` for a
 manual plan. Confirm task activity, persistent and excluded resources, daemon
 identity, and BuildKit builder. Turn off `lifecycle_dry_run` only after review.
-`package-caches` executes only native uv prune. Log, runtime, and browser stages
+`package-caches` runs only package managers' own cleanup commands. Log, runtime, and browser stages
 are inventory/report-only even when requested. Defaults: cleanup 70%, critical
 85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
 volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
+
+## Upgrading a dedicated host to 0.4.0
+
+No reinstall is needed. The installer keeps `config.json`, the ownership registry
+and the inventory, and takes a backup first. The new stage stays off until you
+enable it.
+
+```sh
+cd /path/to/trusted/checkout
+git fetch origin
+git checkout <reviewed-commit>
+sudo ./install.sh
+t3-maintenance version                                   # 0.4.0
+
+# Preview, then enable.
+sudo t3-maintenance stages --enable anonymous-volumes --enable package-caches
+sudo t3-maintenance stages --enable anonymous-volumes --enable package-caches --apply
+sudo t3-maintenance cleanup --dry-run
+```
+
+The timer uses the new settings at its next run. These must already hold for
+automatic cleanup: `host_mode` is `dedicated`, `automatic_cleanup` is `true` and
+`lifecycle_dry_run` is `false`. `stages` prints all three.
+
+The first sweep after the upgrade starts the clock for every unused anonymous
+volume, however old it is. Expect the first removals 60 minutes later, or 15
+minutes later if the disk stays critical.
+
+The upgrade installs `t3-maintenance-events.service` alongside the timer. The
+timer starts and stops the collector, which polls Docker every five seconds
+while the anonymous-volume stage is enabled on a dedicated host. Check
+`systemctl status t3-maintenance-events.service` and the `docker_events` section
+of the cleanup report if retention keeps restarting. The collector writes a
+bounded, private checkpoint under the maintenance state directory. It performs
+no Docker writes. A lost or unreadable checkpoint falls back to verified daemon
+history where available.
+
+Before enabling, check for anonymous volumes you want to keep:
+
+```sh
+docker volume ls --filter dangling=true --filter label=com.docker.volume.anonymous
+```
+
+Exclude one by adding its name to `exclusions.volumes`. To turn the stages off
+again use `stages --disable ... --apply`. `sudo /opt/t3-maintenance/rollback.sh`
+restores 0.3.0 with its configuration.
+
+## Anonymous volumes
+
+Images such as PostgreSQL and Redis declare a `VOLUME`. Docker creates an
+anonymous volume for every container started from them, and `docker rm` without
+`-v` leaves it behind. Docker does not copy the container's labels to the volume,
+so nothing links it to a task afterwards. That is why the stage does not ask for
+a task.
+
+A volume is removed only when all of this holds:
+
+- Docker's `com.docker.volume.anonymous` label, a generated 64-hex name, the
+  `local` driver without options, local scope and the standard mountpoint agree;
+- it has no other labels (Testcontainers' labels are allowed), no protected role,
+  no exclusion, and does not itself name an unfinished task;
+- no container references it, including stopped ones and bind mounts of its
+  directory, and no host process has a file open in it;
+- maintenance has seen it unused for the whole retention period. Creation time is
+  never used. The clock restarts when the volume is mounted, even briefly between
+  two sweeps, when it is recreated, or when the daemon changes;
+- every check passes again immediately before `docker volume rm NAME`.
+
+`anonymous_volumes` in every report counts eligible, waiting, protected and
+removed volumes with their sizes.
+
+### Clean up at the source
+
+Maintenance is a safety net. Test code should not leave volumes behind:
+
+- `docker run --rm` and `docker rm -v` also remove anonymous volumes;
+- `docker compose down -v` removes a test project's volumes, **including named
+  ones**, so use it only for test projects;
+- keep Testcontainers' Ryuk enabled (do not set `TESTCONTAINERS_RYUK_DISABLED`);
+- mount a `tmpfs` over the image's declared volume for databases that never need
+  to persist, for example `--tmpfs /var/lib/postgresql/data` for PostgreSQL 16.
+
+### What attribution can and cannot see
+
+| Created by | Labelled with the task |
+| --- | --- |
+| `docker run/create`, `network create`, `volume create` through the wrapper | yes |
+| The same with a short option containing `l`, such as `-l` | no, passed through unchanged |
+| `docker compose`, `docker build` | no |
+| Testcontainers and other API clients | no, they use the socket directly |
+| `/usr/bin/docker` by absolute path, or a PATH without the wrapper | no |
+| Anonymous volumes from an image's `VOLUME` | no; reports show the last container |
 
 ## Attribution setup and verification
 
@@ -164,10 +258,13 @@ window can receive the graceful stop, but post-stop validation prevents
 removal; an already issued removal cannot be recalled. Keep retention/grace
 conservative and use dry-run before enabling automatic cleanup.
 
-Caches other than uv, logs, runtimes and browsers are inventory only. An
-activity scan cannot exclude a late writer. The native uv command uses the
-inspected cache path explicitly and refuses overlapping protected/excluded
-paths. Volume removal is separately opt-in because Docker removes by name
+Logs, runtimes, browsers and caches without a native command are inventory only:
+an activity scan cannot exclude a late writer. Native cache commands name the
+inspected cache path explicitly (pnpm's is compared instead) and refuse
+overlapping protected/excluded paths. uv and APT take their own lock. npm, npx,
+pip and pnpm do not, so they run only when no such process is active; an install
+that starts in that instant can fail and needs a retry. `disposable-volumes`
+removal is separately opt-in because Docker removes by name
 without compare-and-delete. Enable it only if test volume names are unique and
 operators and agents will not reuse names during maintenance. Do not enable
 running stops for workloads that must resume with their running state intact.
@@ -338,6 +435,11 @@ Useful fields:
 | `command_result` | Whether issued commands succeeded. |
 | `trigger_pressure` | Why cleanup was triggered (cleanup threshold or minimum free space). |
 | `recovery_target` | Whether the target threshold and minimum free space are satisfied. |
+| `recovery` | Measured space recovered, space still needed per filesystem and whether each target is met. |
+| `unresolved_pressure` | Present only when cleanup ran and critical or minimum-free pressure remains. |
+| `anonymous_volumes` | Eligible, waiting, protected and removed anonymous volumes with sizes. |
+| `cache_budgets` | Usage against budget per cache, whether the budget is enforced, partial or advisory, and why it was kept. |
+| `remaining_protected` | What was kept, largest first, with reasons and a suggested action. |
 | `recovery_result` | `target-met`, `insufficient`, `measurement-error` or `not-attempted`. |
 | `reclaimed_kib` | Positive available-space delta on shared filesystems, or 0 when either measurement was incomplete. |
 | `reclaimed_complete` | Whether both disk measurements were complete; `false` means no recovery number is claimed. |
@@ -426,7 +528,9 @@ runtime, or incomplete/corrupt persisted inventory.
 
 ### Dedicated volume never selected
 
-Unreferenced does not mean disposable. A named volume needs explicit disposable
+An anonymous volume needs the `anonymous-volumes` stage; see
+[Anonymous volumes](#anonymous-volumes). For every other volume, unreferenced does
+not mean disposable. A named volume needs explicit disposable
 labels or adoption. An anonymous volume can also qualify through a verified
 disposable test container that mounted it anonymously, or daemon-bound history
 for that same instance. Mounting an existing anonymous volume by name does
@@ -458,7 +562,8 @@ inventory and uv-cache cleanup can still run.
 A cleanup can legitimately remove everything eligible and still not reach the
 target. The report says `recovery_result: insufficient` and lists which
 percentage or minimum-free requirement failed plus `unreachable_reasons` and
-`blockers`. In shared mode it does not prune volumes/worktrees/unowned resources.
+`blockers`. `remaining_protected` lists the largest kept categories and what you
+can do about each. In shared mode it does not prune volumes/worktrees/unowned resources.
 In dedicated mode it removes only verified lifecycle-eligible resources and
 reports protected/unassociated/active reasons instead of bypassing safeguards.
 
@@ -472,7 +577,8 @@ loads images read-only from the host image store, and reproduces abandoned
 raw-Docker/Compose PostgreSQL/Redis test resources, persistent/restart/shared/
 unknown/excluded protections, concurrent tasks, resume/identity races, remote/
 incomplete discovery, critical pressure, wrapper build/BuildKit gating, manual
-adoption and shared-mode conservatism. It never mutates the host Docker daemon
+adoption, shared-mode conservatism, recovery from orphaned anonymous volumes and
+emptying the build cache while a build runs. It never mutates the host Docker daemon
 and skips cleanly when prerequisites are absent:
 
 ```sh

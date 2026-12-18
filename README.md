@@ -18,9 +18,9 @@ explicit, the owning task is retired or genuinely settled, and every safety
 check passes; volumes, worktrees, scratch folders, Playwright browsers,
 package caches and globally installed packages remain **report-only**.
 Dedicated mode adds a task-aware, persistent inventory and staged lifecycle for
-completed-task containers, disposable test volumes, temporary networks, unused
-images, BuildKit/cache budgets, logs, T3 runtime versions and unreferenced
-Playwright browser installations. Dedicated mode is never enabled by migration:
+completed-task containers, disposable test volumes, unreferenced anonymous
+volumes, temporary networks, unused images, BuildKit/cache budgets, logs, T3
+runtime versions and unreferenced Playwright browser installations. Dedicated mode is never enabled by migration:
 it requires an explicit `host_mode: "dedicated"` opt-in and per-stage flags.
 
 Broad Docker pruning (`docker system prune`, `docker image prune --all`,
@@ -31,6 +31,33 @@ after completion, activity-age and disposable/resource proof. Host-wide BuildKit
 pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
+
+## What changed in 0.4.0
+
+Automatic recovery on dedicated hosts. Nothing new runs until you enable it.
+
+- **Anonymous volumes no longer need a task.** The new `anonymous-volumes` stage
+  removes volumes that Docker itself marks as anonymous and that no container,
+  running or stopped, has referenced for 60 minutes (15 under critical
+  pressure). Active T3 tasks do not block it. Named volumes are never touched.
+- **Package caches are cleaned with their own commands.** `package-caches` now
+  covers npm, npx, pip and APT (budget enforced) and uv and pnpm (pruned, so the
+  budget can be missed). Active installs are left alone. Corepack, the T3 compile
+  cache and OpenCode have no safe native command, so their budgets are advisory.
+- **BuildKit helps under critical pressure.** Cache below its budget used to be
+  kept even on a full disk. Critical cleanup now steps the budget down to half, a
+  quarter and zero, and stops as soon as the disk targets are met.
+- **Clearer reports.** `status`, `audit`, `resources` and `cleanup` share one
+  eligibility decision and add `anonymous_volumes`, `cache_budgets`,
+  `build_cache` and `remaining_protected`. Cleanup adds `recovery`, and
+  `unresolved_pressure` when a critical disk could not be fixed.
+- **`t3-maintenance stages`** shows, previews and changes the stage flags.
+- **Better attribution.** Codex and Claude Code session IDs now resolve to their
+  T3 task, as OpenCode's already did. The event ledger links anonymous volumes to
+  the container that used them. Neither ever authorizes deletion.
+
+Thresholds, budgets and the config version are unchanged. See
+[Upgrading to 0.4.0](docs/operations.md#upgrading-a-dedicated-host-to-040).
 
 ## What changed in v3
 
@@ -56,7 +83,7 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   touch Buildx commands. Attribution never declares resources disposable.
 - **Bounded concurrency.** No T3 hook or lock coordinates cleanup with a
   resumed task. Running-container shutdown is separately gated and off by
-  default. Host filesystem cleanup other than native uv prune is report-only.
+  default. Host files are only cleaned by a package manager's own command.
 
 - **Explicit protection fixes.** Anonymous-volume protection can no longer be
   bypassed by a disposable container: explicit, shared, persistent, pinned,
@@ -69,7 +96,7 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   conversations, races and fail-closed cases. It skips cleanly when local Docker
   images/prerequisites are unavailable.
 - **Verified disposable volumes only.** Named persistent/unclassified volumes
-  are protected. Anonymous or explicitly disposable test volumes require a
+  are protected. In the `disposable-volumes` stage, test volumes require a
   completed task (or verified same-instance inventory history / idle-host
   proof), no remaining references and fresh revalidation. Volumes pending
   removal of their referencing containers are reported protected until those
@@ -78,7 +105,7 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   volumes, networks and images are eligible after grace and retention. Local
   BuildKit cache has a 2 GiB budget. Pressure cannot override protections.
 - **Host inventory.** Package caches, logs, browsers and runtime versions are
-  inventoried. Native `uv cache prune` is the only package-cache mutation.
+  inventoried.
 
 - **Richer status, audit and cleanup reporting.** Reports include host mode,
   disk/pressure/target, inventory totals and managed/unmanaged/protected counts,
@@ -246,6 +273,7 @@ wrong types and unsafe paths are rejected.
     "abandoned-containers": false,
     "unused-networks": false,
     "unused-images": false,
+    "anonymous-volumes": false,
     "disposable-volumes": false,
     "package-caches": false,
     "logs": false,
@@ -268,6 +296,7 @@ wrong types and unsafe paths are rejected.
       "completed_task_grace": 30,
       "stopped_containers": 60,
       "volumes": 60,
+      "anonymous_volumes": 60,
       "networks": 60,
       "images": 1440,
       "build_cache": 1440,
@@ -279,6 +308,7 @@ wrong types and unsafe paths are rejected.
       "completed_task_grace": 5,
       "stopped_containers": 15,
       "volumes": 15,
+      "anonymous_volumes": 15,
       "networks": 15,
       "images": 360,
       "build_cache": 360,
@@ -351,15 +381,47 @@ retained runtime versions are maintained without waiting for pressure.
 selects which reviewed stages may run automatically. `lifecycle_dry_run` blocks
 every destructive stage except the inherited `uv-cache` stage, including manual
 runs, until an operator explicitly disables it. All dedicated stages
-(`abandoned-containers`, `unused-networks`, `disposable-volumes`,
+(`anonymous-volumes`, `abandoned-containers`, `unused-networks`, `disposable-volumes`,
 `unused-images`, `package-caches`, `logs`, `runtime-versions`, `browser-caches`)
 require `host_mode="dedicated"` and default to `false`.
 
 `docker-build-cache` in shared mode is host-wide BuildKit pruning and
 additionally requires `allow_host_buildkit_prune=true`. In dedicated mode it
 uses the configured BuildKit retention and `dedicated.buildkit_budget_mib`
-(default 2048 MiB) only through the verified local builder gate. Broad Docker
-pruning and named-volume pruning are never used.
+(default 2048 MiB) only through the verified local builder gate. Under critical
+pressure it then lowers the budget in steps, down to zero, until the disk targets
+are met; set `critical_escalate_safe_caches=false` to keep the budget. BuildKit
+never removes cache that a running build holds. Broad Docker pruning and
+named-volume pruning are never used.
+
+`anonymous-volumes` needs only its stage flag.
+`allow_unsynchronized_volume_removal` still governs the other volume stage.
+
+Change stage flags with a validated command instead of editing JSON. It keeps the
+previous file beside the config:
+
+```sh
+sudo t3-maintenance stages                                      # show
+sudo t3-maintenance stages --enable anonymous-volumes           # preview
+sudo t3-maintenance stages --enable anonymous-volumes --apply   # write
+```
+
+#### Cache budgets
+
+| Cache | Command | Budget |
+| --- | --- | --- |
+| npm | `npm cache clean --force` | enforced |
+| npx | `npm cache npx rm KEY`, oldest idle installs first | enforced |
+| pip | `pip cache purge` | enforced |
+| APT | `apt-get clean` | enforced |
+| uv | `uv cache prune` | partial: only unreferenced entries go |
+| pnpm | `pnpm store prune` | partial: only unreferenced packages go |
+| Corepack, T3 compile, OpenCode | none | advisory: reported only |
+
+An enforced cache is emptied once it exceeds its budget. A cache is skipped, with
+the reason in `cache_budgets`, while its package manager is running, when the
+tool is not installed, or when it is excluded. Files are never deleted directly
+as a fallback. npx budgets need an npm with `npm cache npx rm`.
 
 `dedicated` configures retention/budgets (completed-task grace 30m, disposable
 stopped containers 1h, volumes/networks 1h, images 24h, BuildKit 24h, cache
@@ -383,8 +445,8 @@ Enabling dedicated mode is a deliberate operator edit after reviewing
 The installer places wrappers under `/opt/t3-maintenance/agent-bin` without
 changing service or agent PATH. From the actual task shell, prepend the directory
 and check `command -v docker` and `t3-maintenance attribution`. The wrapper takes
-`T3CODE_THREAD_ID` or a unique read-only `OPENCODE_SESSION_ID` mapping from T3
-state. Unqualified local `docker run/create`, `container run/create`,
+`T3CODE_THREAD_ID`, or a unique read-only mapping of `OPENCODE_SESSION_ID`,
+`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` from T3 state. Unqualified local `docker run/create`, `container run/create`,
 `network create` and `volume create` can receive task and provenance labels after
 allowlist and native Unix peer verification. Explicit contexts, custom CLI
 configs, remote and uncertain endpoints, label files, Compose and image builds
@@ -405,6 +467,7 @@ sudo t3-maintenance status                 # compact JSON status
 sudo t3-maintenance attribution            # wrapper PATH status, ledger and manual guidance
 sudo t3-maintenance audit                  # full inventory; persists a private report
 sudo t3-maintenance resources              # ownership registry and Docker decisions
+sudo t3-maintenance stages                 # show or change automatic stages
 sudo t3-maintenance cleanup --dry-run      # plan only, no mutations
 sudo t3-maintenance cleanup                # respects lifecycle_dry_run
 sudo t3-maintenance cleanup --force        # ignore disk pressure, not safety checks
@@ -466,9 +529,11 @@ built images without explicit disposal intent, stay protected.
 Stopped test containers, unused disposable networks/images, and detached proven
 volumes are eligible after a terminal run, no live activity, completion grace
 (default 30m), and applicable retention (1h for stopped containers, volumes and
-networks; 24h for images). Anonymous volumes can inherit intent only from a
+networks; 24h for images). With the `anonymous-volumes` stage, a volume that
+Docker marks as anonymous needs no task or intent, only 60 minutes observed
+without any container reference. Without it, anonymous volumes can inherit intent only from a
 verified disposable container, with fresh reference and identity checks.
-Volume removal requires `dedicated.allow_unsynchronized_volume_removal`, off
+That path requires `dedicated.allow_unsynchronized_volume_removal`, off
 by default because Docker cannot delete a volume by immutable ID. Do not reuse
 disposable volume names while that policy is enabled.
 `dedicated.allow_unsynchronized_container_stop` defaults to `false`. When
@@ -476,7 +541,7 @@ explicitly enabled, Docker may stop a verified test container after activity
 grace, then re-evaluate before any removal. Docker may send SIGKILL after the
 stop timeout; maintenance never issues forced removal or a blind restart.
 
-Non-native cache cleanup, log deletion/compression, runtime and browser removal
+Cache cleanup without a native command, log deletion/compression, runtime and browser removal
 are report-only. Process and file identity observations cannot exclude a late
 writer or launcher. Persistent files, T3 state, worktrees, scratch and arbitrary
 temporary directories are never deletion targets.
@@ -625,8 +690,8 @@ cache lock.
 
 In dedicated mode, stages opt in individually to the task-aware lifecycle.
 Always report-only (never deleted) in dedicated mode: T3 worktrees and scratch
-folders, persistent OpenCode data, UV Python/tool installations, unclassified or
-persistent Docker volumes, globally installed packages/custom browser
+folders, persistent OpenCode data, UV Python/tool installations, named or
+persistent Docker volumes without disposal intent, globally installed packages/custom browser
 installations, and build output/dependency directories inside worktrees. A
 disabled capability or exclusion also makes a category report-only.
 
@@ -647,9 +712,10 @@ disabled capability or exclusion also makes a category report-only.
   `sha256:` image IDs and exact volume names. Short prefixes and arbitrary
   strings are rejected in the registry and on the command line.
 - Mutations use exact immutable IDs, never pass `--force` to `rm`, and never use
-  `--all`, `prune -a`, `docker system prune`, `docker volume prune` or a remote
-  endpoint. The only `--force` is BuildKit's non-interactive confirmation on the
-  explicitly enabled/verified BuildKit cache stage. Dedicated container stop is
+  `docker system prune`, `docker image prune`, `docker volume prune` or a remote
+  endpoint. Docker's only `--force` is BuildKit's non-interactive confirmation on
+  the explicitly enabled/verified BuildKit cache stage. `--all` is passed only to
+  that stage, for its final zero-budget step under critical pressure. Dedicated container stop is
   graceful with `--time`, never forced; a failed stop blocks Docker removal.
 - Immediately before each destructive Docker action, the daemon identity,
   ownership registry and T3 snapshot are re-read. The action's resource is then
@@ -678,12 +744,12 @@ disabled capability or exclusion also makes a category report-only.
 - A corrupted ownership registry, corrupted persisted inventory or unavailable
   T3 state blocks lifecycle/ownership-sensitive deletion in the affected sweep.
   Incomplete category scans are recorded as unknown and never imply deletion.
-- Host filesystem cleanup is native uv prune only. Quarantine remnants from
+- Host files are cleaned only by package managers' native commands. Quarantine remnants from
   interrupted or earlier maintenance are reported and never scavenged.
 - Protected/excluded paths, secrets, T3 state databases, conversation history,
   credentials, active worktrees/scratch and persistent data volumes are never
-  deletion targets. Volumes are not considered disposable merely because they
-  are unreferenced.
+  deletion targets. A named volume is never disposable merely because it is
+  unreferenced.
 - Any command failure is reported separately from "not enough space was
   recovered". The tool never claims success it cannot measure.
 
@@ -702,8 +768,12 @@ disabled capability or exclusion also makes a category report-only.
   reported, never retried with force.
 - BuildKit pruning is host-wide and therefore disabled by default; in dedicated
   mode it still requires the verified local builder gate and explicit stage.
-- Volume sizes are not estimated; volume removal is decided by verified
-  classification/references/retention, not size.
+- Volume sizes come from `docker system df` and are informational. They never
+  decide removal.
+- An unused anonymous volume is removed even if someone wanted its contents. Use a
+  named volume for anything worth keeping, or list the volume in `exclusions`.
+- Most package managers take no shared lock. An install that starts in the moment
+  between the last check and the native command can fail and need a retry.
 - Dedicated task association relies on verified labels, mounts/worktrees and
   volume attachments. A misconfigured shared bind mount or unknown task fails
   closed. Unassociated resources are only reconciled on a proven idle host and
@@ -756,12 +826,16 @@ python3 scripts/scan_secrets.py
 
 CI runs the suite on Python 3.9 through 3.13. Unit tests use temporary
 directories, fake Docker/git/cache commands and isolated SQLite fixtures. The
-`tests/test_docker_integration.py` suite additionally starts a private
-`dockerd` on a temporary Unix socket/data/exec root, loads locally available
-Redis/PostgreSQL images exported read-only from the host image store, and runs
-real workload/reclamation/race scenarios against only that disposable daemon.
-It skips cleanly when Linux/root/dockerd/images are unavailable and never
-mutates the host Docker daemon's resources.
+`tests/test_docker_integration.py` suite runs workloads against private Docker
+and containerd daemons with temporary sockets and storage, in a private network
+namespace. It exports locally available Redis/PostgreSQL fixture images from
+the host image store read-only. CI also runs the suite in a private mount
+namespace. Use the same isolation for local integration runs:
+
+```sh
+sudo unshare --mount --propagation private -- env T3_MAINT_REQUIRE_REAL_DOCKER=1 \
+  python3 -m unittest discover -s tests -p test_docker_integration.py -v
+```
 
 See [`docs/architecture.md`](docs/architecture.md),
 [`docs/safety.md`](docs/safety.md) and [`docs/operations.md`](docs/operations.md)

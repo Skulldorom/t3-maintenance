@@ -42,13 +42,16 @@ These rules are enforced in code, not documentation alone:
     registry decision survive a resume, incomplete scan or recreated resource.
     Every destructive step re-reads authoritative state and re-inspects the
     exact instance.
-17. Never consider a volume disposable merely because it is unreferenced.
+17. Never consider a named volume disposable merely because it is unreferenced.
+    The one exception for unreferenced volumes is the opt-in `anonymous-volumes`
+    stage on dedicated hosts, described below.
     Explicit protection always wins, including for anonymous volumes: shared,
     persistent, pinned, restart-policy, protected-role, malformed-label,
     unclassified and excluded protections block volume removal even when a
     disposable container attached to it is removed.
-18. Non-native host filesystem cleanup is report-only. Native uv prune is
-    pinned to a reviewed cache path and cannot overlap protected/excluded paths.
+18. Host files are removed only by a package manager's own cache command, pinned
+    to a reviewed cache path that cannot overlap protected/excluded paths. There
+    is no direct-deletion fallback.
 19. Wrapper-injected task-id/provenance labels are attribution evidence, never
     deletion authorization. Named volumes require an explicit disposable/test
     role or adoption; provenance alone cannot authorize named-volume removal.
@@ -85,7 +88,7 @@ Dedicated cleanup protects resources that are:
   worktree/scratch;
 - networks with attachments or built-in names;
 - images referenced by containers;
-- volumes still referenced by any container (unless a pending disposable volume
+- volumes still referenced by any container, running or stopped (unless a pending disposable volume
   is verified again after its disposable referencing containers are removed);
 - unassociated resources while any task has live activity or T3 state is
   unverified;
@@ -129,7 +132,7 @@ marked disposable by age, provenance or idleness.
 | Instance token missing or changed (recreated resource) | Protected; no stale authorization/history reuse. |
 | Malformed/shared/survive/pin/protected-role labels | Resource protected. |
 | Anonymous volume has explicit/persistent/shared/pinned/restart protection | Volume and container protected; explicit protection always wins. |
-| Wrapper attribution unresolved (no env/unique OpenCode mapping) | Original command passes through with no labels; resource fails closed until verified mount/adoption/idle-host proof. |
+| Wrapper attribution unresolved (no env/unique provider-session mapping) | Original command passes through with no labels; resource fails closed until verified mount/adoption/idle-host proof. |
 | Conflicting task-id/provenance labels in command or Compose service | Wrapper exits non-zero instead of guessing attribution. |
 | Compose `config --format json` fails/malformed | Wrapper refuses to inject partial attribution and exits non-zero. |
 | Unlabelled Docker event or ambiguous provider-session mapping | No attribution recorded; fail closed. |
@@ -137,7 +140,12 @@ marked disposable by age, provenance or idleness.
 | Deleted task still has pending background/runtime/provider work | Treated as live; resource protected. |
 | T3 database missing, schema incomplete or payload/column conflict | Snapshot unverified; lifecycle/ownership deletion blocked. |
 | Container start/stop/creation time unknown | Running/stopped resource protected. |
-| Volume unreferenced but not explicitly/historically proven disposable | Protected; unreferenced is not disposable. |
+| Named volume unreferenced but not explicitly/historically proven disposable | Protected; unreferenced is not disposable. |
+| Volume looks generated but Docker's label, driver, scope or mountpoint disagrees | Protected as if named. |
+| Any container has unreadable mount metadata | All anonymous volumes protected. |
+| `docker events` fails or is malformed | All anonymous volumes protected. |
+| Anonymous volume first seen, recreated, remounted or on another daemon | Retention clock starts again. |
+| Package manager active, or the process table unreadable | That cache protected; others continue. |
 | Volume named/persistent/unclassified/non-local driver | Protected. |
 | Playwright reference unresolved/malformed/symlinked | All browser installations protected. |
 | Current T3 runtime unknown | All runtime versions protected. |
@@ -162,7 +170,7 @@ automatically to compensate. Stopped-container removal is not forced, and Docker
 protects currently referenced volumes, in-use images and attached networks.
 Docker has no compare-and-delete for volume names; a replacement racing the
 final check or a same-second recreation with identical metadata cannot be ruled
-out. Volume removal is off unless `dedicated.allow_unsynchronized_volume_removal`
+out. Removal of task-owned and named test volumes is off unless `dedicated.allow_unsynchronized_volume_removal`
 is enabled. Do not reuse disposable volume names during maintenance. Image content IDs are not unique installation identities;
 fresh tag timestamps protect retags when the daemon provides them.
 
@@ -176,9 +184,64 @@ to the verified local endpoint. BuildKit, not maintenance, decides which cache
 records are in use; it is host-wide cache eviction, not per-task proof or a
 promise that future rebuilds remain offline.
 
-No filesystem mutation other than native uv prune is enabled by maintenance.
+No filesystem mutation other than native package-cache commands is enabled.
 A quarantine recovery never overwrites a replacement file, directory or symlink;
 unsupported no-overwrite primitives fail closed. Unknown orphan data is retained.
+
+## Residual risks of automatic recovery
+
+These remain after every check. They are the price of the opt-in stages.
+
+**Anonymous volumes**
+
+- *Wanted data.* If someone removed a container and still wanted its anonymous
+  volume, the data is gone after retention. Docker cannot tell this apart from
+  leftovers. Use named volumes or `exclusions.volumes`.
+- *Attach during removal.* Containers are listed last, directly before
+  `docker volume rm`. If one attaches after that, the daemon refuses the removal,
+  because it checks references itself and `--force` is never used. If the removal
+  wins, `docker run -v <64-hex-name>:/path` creates a new, empty volume under that
+  name. This needs someone to reuse an anonymous volume's ID by hand after an hour
+  unused.
+- *Same name, new volume.* Docker has no compare-and-delete for volumes. A
+  generated name is random, so only deliberate recreation within that instant
+  could collide.
+- *Missed use.* The timer starts a read-only event collector. Short, overlapping
+  queries extend a bounded checkpoint only while the unfiltered event history
+  remains available. A filtered count cannot prove continuity because unrelated
+  events also consume the daemon's 256 slots. The collector stores the latest
+  volume activity and checks an overlapping event when one is available. A full
+  or discontinuous window restarts retention unless a separate verified replay
+  covers it. Daemon process changes, failed inventory and invalid cursors also
+  restart retention.
+- *Bind aliases.* The inventory compares both directions of path containment,
+  resolves symlinks and checks existing directory identities. An unreadable
+  bind source is conservatively treated as a possible reference. Docker volume
+  events do not describe short-lived bind aliases. A bind that exists only
+  between scans, alias changes after inspection, and unrelated nested mounts
+  exposed through a recursive bind remain limitations. Docker itself only
+  interlocks removal against its native volume references.
+- *Host processes.* Open files are checked through `/proc`. A process that opens a
+  volume's directory later is not excluded.
+
+**Package caches**
+
+- Cache probes and cleanup use absolute, verified package-manager commands.
+  Executable and symlink ownership and directory permissions are checked before
+  invoking a tool. Cleanup also compares the executable identity with the one
+  captured during planning. Commands run from the filesystem root with a
+  restricted environment and a trusted interpreter search path.
+- npm, npx, pip and pnpm have no lock shared with running installs. The process
+  table is checked when planning, before the action and directly before the
+  command. An install that starts after that can fail and needs a retry. Project
+  dependencies and credentials are outside these caches.
+- Emptied caches are downloaded again. Offline rebuilds can fail until then.
+- pnpm offers no flag naming the store, so its path is re-read before the command.
+
+**BuildKit**
+
+- Pruning is host-wide. The zero-budget step makes the next build start cold.
+  Records held by a running build are skipped by BuildKit.
 
 ## Disk measurement and pressure
 

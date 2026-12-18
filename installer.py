@@ -34,6 +34,9 @@ from t3maintenance.util import (  # noqa: E402
     utcnow,
 )
 
+EVENTS_UNIT = "t3-maintenance-events.service"
+MANAGED_UNITS = ("t3-maintenance.service", "t3-maintenance.timer", EVENTS_UNIT)
+
 MANAGED_FILES = (
     "t3-maintenance.py",
     "installer.py",
@@ -181,9 +184,11 @@ def _unit_state(name: str) -> tuple[bool, bool]:
 def _stop_units() -> None:
     _run_systemctl("stop", "t3-maintenance.timer")
     _run_systemctl("stop", "t3-maintenance.service")
+    _run_systemctl("stop", EVENTS_UNIT)
     timer_active, _ = _unit_state("t3-maintenance.timer")
     service_active, _ = _unit_state("t3-maintenance.service")
-    if timer_active or service_active:
+    collector_active, _ = _unit_state(EVENTS_UNIT)
+    if timer_active or service_active or collector_active:
         raise MaintenanceError(
             "could not verify that the maintenance timer and service stopped"
         )
@@ -203,6 +208,7 @@ def _restore_service_state(active: bool, enabled: bool) -> None:
     """Best-effort restore of the pre-install unit activation state."""
     _run_systemctl("stop", "t3-maintenance.timer")
     _run_systemctl("stop", "t3-maintenance.service")
+    _run_systemctl("stop", EVENTS_UNIT)
     _run_systemctl("daemon-reload")
     if enabled:
         _run_systemctl("enable", "t3-maintenance.timer", check=True)
@@ -338,7 +344,7 @@ def _backup(base: Path, preserve: Path | None = None) -> Path | None:
         systemd_dir = install_systemd()
         units = staging / "systemd"
         units.mkdir(mode=0o700)
-        for name in ("t3-maintenance.service", "t3-maintenance.timer"):
+        for name in MANAGED_UNITS:
             unit = systemd_dir / name
             if unit.exists():
                 shutil.copy2(unit, units / name)
@@ -433,6 +439,7 @@ StandardError=journal
 """
     timer = f"""[Unit]
 Description=Run T3 Code resource lifecycle maintenance every {timer_interval}
+Wants={EVENTS_UNIT}
 
 [Timer]
 OnBootSec=5min
@@ -586,6 +593,16 @@ def _install_files(
     service, timer = _service_units(cfg)
     atomic_write_text(systemd_dir / "t3-maintenance.service", service, mode=0o644)
     atomic_write_text(systemd_dir / "t3-maintenance.timer", timer, mode=0o644)
+    collector = f"""[Unit]
+Description=Collect Docker event history for T3 Maintenance
+PartOf=t3-maintenance.timer
+
+[Service]
+ExecStart={install_bin() / "t3-maintenance"} collect-docker-events
+Restart=on-failure
+RestartSec=5s
+"""
+    atomic_write_text(systemd_dir / EVENTS_UNIT, collector, mode=0o644)
     atomic_write_text(bin_dir / "t3-maintenance", _launcher(), mode=0o755)
     reporting.ensure_state_ready()
 
@@ -606,7 +623,8 @@ def _source_git_commit() -> str | None:
 def _remove_fresh_service_artifacts(base: Path) -> None:
     _run_systemctl("disable", "--now", "t3-maintenance.timer")
     _run_systemctl("stop", "t3-maintenance.service")
-    for unit in ("t3-maintenance.timer", "t3-maintenance.service"):
+    _run_systemctl("stop", EVENTS_UNIT)
+    for unit in MANAGED_UNITS:
         _safe_unlink(install_systemd() / unit)
     launcher = install_bin() / "t3-maintenance"
     if launcher.exists() and not launcher.is_symlink():
@@ -803,7 +821,7 @@ def _restore_backup(base: Path, backup: Path) -> None:
     if units.is_dir():
         for unit in units.iterdir():
             _copy_file(unit, install_systemd() / unit.name, 0o644)
-    for name in ("t3-maintenance.service", "t3-maintenance.timer"):
+    for name in MANAGED_UNITS:
         if name in backup_units:
             continue
         _safe_unlink(install_systemd() / name)
@@ -954,15 +972,13 @@ def uninstall() -> dict:
         raise MaintenanceError(f"refusing symlinked installation base: {base}")
     handle = reporting.acquire_lock(base / "maintenance.lock")
     try:
-        units = [
-            install_systemd() / unit
-            for unit in ("t3-maintenance.timer", "t3-maintenance.service")
-        ]
+        units = [install_systemd() / unit for unit in MANAGED_UNITS]
         for target in units:
             _check_safe_removal(target)
         launcher = _verify_launcher_removal(base)
         _run_systemctl("disable", "--now", "t3-maintenance.timer")
         _run_systemctl("stop", "t3-maintenance.service")
+        _run_systemctl("stop", EVENTS_UNIT)
         for target in units:
             _safe_unlink(target)
         if launcher is not None:

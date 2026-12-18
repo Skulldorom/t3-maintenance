@@ -24,6 +24,7 @@ from .util import (
     is_within,
     iso,
     load_json,
+    parse_timestamp,
     utcnow,
 )
 
@@ -46,12 +47,46 @@ SAFE_CACHE_KEYS = {
     "t3_compile",
     "opencode",
 }
-# uv has a concurrency-safe native cache lock. Other package caches are
-# reclaimed entry-by-entry using age/budget policy so a concurrent install is
-# never forced through an unsafe whole-cache purge.
-NATIVE_CACHE_COMMANDS = {
-    "uv": ["uv", "cache", "prune"],
+# How each cache can be reduced with the package manager's own command.
+#   purge: empties a pure download cache, so the budget can be enforced.
+#   prune: drops only what the tool knows is unreferenced, so a budget can be
+#          missed without anything being wrong.
+#   report: no supported native command; the budget is advisory.
+CACHE_METHODS = {
+    "npm": "purge",
+    "npx": "purge",
+    "pip": "purge",
+    "apt": "purge",
+    "uv": "prune",
+    "pnpm": "prune",
 }
+# These take their own lock against concurrent users of the same cache.
+SELF_LOCKING_CACHES = {"uv", "apt"}
+ADVISORY_CACHE_REASONS = {
+    "uv": (
+        "uv only prunes unreferenced entries; `uv cache clean` can break "
+        "environments that use symlink link mode"
+    ),
+    "pnpm": "pnpm only prunes packages that no project references",
+    "corepack": (
+        "corepack's cache holds installed package managers; it has no native "
+        "command that skips versions in use"
+    ),
+    "t3_compile": "no native cleanup command exists for the T3 compile cache",
+    "opencode": (
+        "no native cleanup command exists and the cache holds installed "
+        "provider packages"
+    ),
+}
+# uv waits for its lock this long. A long-lived `uvx` process must not stall
+# the maintenance sweep.
+UV_LOCK_TIMEOUT_SECONDS = 20
+# A prune that just ran has nothing left to find; do not repeat it each sweep.
+PRUNE_BACKOFF_MINUTES = 60
+# `npm exec` installs first, then stays resident as the parent of what it runs.
+NPM_EXEC_INSTALL_MINUTES = 30
+NPX_MIN_AGE_MINUTES = 60
+NPX_KEY = re.compile(r"^[0-9a-f]{16}$")
 # APT keeps live lock files and in-progress downloads beside .deb archives.
 # Those are not cache entries and are never deleted entry-by-entry.
 CACHE_PROTECTED_CHILDREN = {
@@ -347,6 +382,194 @@ def action_activity_reasons(
         path, proc_root=proc_root, exclude_pids={os.getpid()}
     )
     return reasons if protected else []
+
+
+# ---------------------------------------------------------------------------
+# Package manager activity
+
+_INTERPRETERS = re.compile(r"^(node|nodejs|bun|deno|python[0-9.]*)$")
+_TOOL_SCRIPTS = {
+    "npm": "npm",
+    "npm-cli.js": "npm",
+    "npx": "npx",
+    "npx-cli.js": "npx",
+    "pnpm": "pnpm",
+    "pnpm.js": "pnpm",
+    "pnpm.cjs": "pnpm",
+    "pnpm.mjs": "pnpm",
+    "pnpx": "pnpm",
+    "pip": "pip",
+    "pip3": "pip",
+    "pipx": "pip",
+}
+_CACHE_USERS = {
+    "npm": {"npm", "npx"},
+    "npx": {"npm", "npx"},
+    "pnpm": {"pnpm"},
+    "pip": {"pip"},
+}
+# These npm commands only run project scripts. An install that such a script
+# starts is a separate process and is seen on its own.
+_NPM_SCRIPT_COMMANDS = {
+    "run",
+    "run-script",
+    "rum",
+    "urn",
+    "start",
+    "stop",
+    "restart",
+    "test",
+    "t",
+    "tst",
+}
+_NPM_EXEC_COMMANDS = {"exec", "x"}
+
+
+def _package_manager(cmdline: bytes) -> tuple[str, str | None] | None:
+    """Return ``(tool, subcommand)`` when a command line is a package manager."""
+    args = [part.decode("utf-8", "replace") for part in cmdline.split(b"\0") if part]
+    if len(args) == 1 and " " in args[0]:
+        # npm replaces its command line with one string such as "npm install x".
+        args = args[0].split()
+    if not args:
+        return None
+    index = 0
+    if _INTERPRETERS.match(Path(args[0]).name):
+        index = 1
+        while index < len(args) and args[index].startswith("-"):
+            if args[index] == "-m":
+                index += 1
+                break
+            index += 1
+    if index >= len(args):
+        return None
+    name = Path(args[index]).name
+    tool = _TOOL_SCRIPTS.get(name)
+    if tool is None and re.match(r"^pip3?\.[0-9.]+$", name):
+        tool = "pip"
+    if tool is None:
+        return None
+    command = next((arg for arg in args[index + 1 :] if not arg.startswith("-")), None)
+    return tool, command
+
+
+def _process_age_minutes(entry: Path) -> float | None:
+    try:
+        # The command name may contain spaces; fields resume after the last ")".
+        fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        uptime = float((entry.parent / "uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return max(0.0, uptime - started) / 60.0
+
+
+def package_manager_activity(key: str, *, proc_root: Path | None = None) -> list[str]:
+    """Why a package manager that shares this cache may be using it right now.
+
+    Any process that cannot be ruled out counts as active. The result never
+    includes command arguments, which can hold secrets.
+    """
+    tools = _CACHE_USERS.get(key)
+    if not tools:
+        return []
+    root = Path(proc_root) if proc_root is not None else PROC_ROOT
+    reasons = []
+    try:
+        entries = [entry for entry in root.iterdir() if entry.name.isdigit()]
+    except OSError as exc:
+        return [f"process activity could not be verified: {exc}"]
+    for entry in sorted(entries, key=lambda item: int(item.name)):
+        if int(entry.name) == os.getpid():
+            continue
+        try:
+            found = _package_manager((entry / "cmdline").read_bytes())
+        except OSError as exc:
+            if exc.errno in PROC_IGNORED_ERRNOS:
+                continue
+            return [f"process activity could not be verified: {exc}"]
+        if found is None or found[0] not in tools:
+            continue
+        tool, command = found
+        if tool == "npm" and command in _NPM_SCRIPT_COMMANDS:
+            continue
+        if tool == "npx" or (tool == "npm" and command in _NPM_EXEC_COMMANDS):
+            age = _process_age_minutes(entry)
+            if age is not None and age >= NPM_EXEC_INSTALL_MINUTES:
+                continue
+        reasons.append(f"{tool} is active (pid {entry.name})")
+    return reasons[:5]
+
+
+def _npx_keys_in_environment(
+    root: Path, *, proc_root: Path | None = None
+) -> tuple[set[str], str | None]:
+    """npx puts its install directory on PATH for everything it starts.
+
+    That survives a changed process title. Only the key is extracted.
+    """
+    pattern = re.compile(re.escape(os.fsencode(str(root))) + rb"/([0-9a-f]{16})/")
+    found = set()
+    base = Path(proc_root) if proc_root is not None else PROC_ROOT
+    try:
+        entries = [entry for entry in base.iterdir() if entry.name.isdigit()]
+    except OSError as exc:
+        return found, str(exc)
+    for entry in entries:
+        try:
+            raw = (entry / "environ").read_bytes()
+        except OSError as exc:
+            if exc.errno in PROC_IGNORED_ERRNOS:
+                continue
+            if os.geteuid() != 0 and _other_user(entry):
+                continue
+            return found, f"process {entry.name} could not be inspected: {exc}"
+        found.update(match.decode() for match in pattern.findall(raw))
+    return found, None
+
+
+def _other_user(entry: Path) -> bool:
+    try:
+        return entry.stat().st_uid != os.geteuid()
+    except OSError:
+        return True
+
+
+def npx_removable_keys(root: Path, budget_mib: int, runner=None) -> tuple[list, list]:
+    """Oldest idle npx installs to remove to meet the budget, and any reasons.
+
+    A key is skipped while any process runs from it or it was installed
+    recently.
+    """
+    children = [child for child in _entry_children(root) if NPX_KEY.match(child.name)]
+    used, error = _npx_keys_in_environment(root)
+    scan = path_activity([str(child) for child in children], exclude_pids={os.getpid()})
+    if error or not scan["known"]:
+        return [], [
+            "process activity could not be verified: " + str(error or scan["error"])
+        ]
+    used.update(Path(item["target"]).name for item in scan["active"])
+    sized = []
+    for child in children:
+        sized.append((child.lstat().st_mtime, child.name, _du_kib(child, runner)))
+    remaining = sum(size for _mtime, _name, size in sized)
+    cutoff = utcnow().timestamp() - NPX_MIN_AGE_MINUTES * 60
+    keys = []
+    skipped = False
+    for mtime, name, size in sorted(sized):
+        if remaining <= budget_mib * 1024:
+            break
+        if name in used or mtime > cutoff:
+            skipped = True
+            continue
+        keys.append(name)
+        remaining -= size
+    reasons = (
+        ["every removable npx install is in use or was installed recently"]
+        if skipped and not keys
+        else []
+    )
+    return keys, reasons
 
 
 def _action_shape(action: dict) -> tuple[str, str]:
@@ -861,7 +1084,13 @@ def quarantine_inventory(roots) -> dict:
 # Caches
 
 
-def cache_inventory(cfg: dict, runner=None) -> dict:
+def cache_inventory(
+    cfg: dict, runner=None, *, critical: bool = False, previous: dict | None = None
+) -> dict:
+    """Measure every cache and decide, once, what may be cleaned and why not.
+
+    Status, audit, dry runs and cleanup all read the decision from here.
+    """
     base = caches.cache_inventory(runner, cfg)
     entries = []
     for entry in base.get("entries", []):
@@ -915,7 +1144,7 @@ def cache_inventory(cfg: dict, runner=None) -> dict:
             if item.get("excluded")
             else (
                 "native"
-                if key in NATIVE_CACHE_COMMANDS
+                if key in CACHE_METHODS
                 else ("entries" if key in SAFE_CACHE_KEYS else "report-only")
             )
         )
@@ -1047,13 +1276,7 @@ def cache_inventory(cfg: dict, runner=None) -> dict:
             and type(size_kib) is int
             and size_kib > budget_mib * 1024
         )
-        entry["cleanup_eligible"] = bool(
-            entry.get("automatic")
-            and not entry.get("excluded")
-            and not entry.get("persistent")
-            and entry.get("ok")
-            and (entry.get("over_budget") or _cache_age_stale(entry, cfg, runner))
-        )
+        _decide_cache(entry, cfg, runner, critical=critical, previous=previous)
     return {
         "ok": all(entry.get("ok") for entry in entries),
         "entries": entries,
@@ -1061,10 +1284,140 @@ def cache_inventory(cfg: dict, runner=None) -> dict:
         "budgets_mib": dict(cfg.get("dedicated", {}).get("cache_budgets_mib", {})),
         "destructive_policy": dict(base.get("destructive_policy", {})),
         "dedicated_policy": (
-            "native cache prune commands, or exact-entry age/budget cleanup of "
-            "recreatable cache entries; persistent data/installations are protected"
+            "package-manager-native commands only; caches without one have an "
+            "advisory budget; persistent data/installations are protected"
         ),
     }
+
+
+def _decide_cache(
+    entry: dict, cfg: dict, runner, *, critical: bool, previous: dict | None
+) -> None:
+    """Set the enforcement class, eligibility and reasons on one cache entry."""
+    key = entry.get("key")
+    method = CACHE_METHODS.get(key)
+    over = entry["over_budget"]
+    entry["cleanup_eligible"] = False
+    entry["cleanup_reasons"] = reasons = []
+    if entry.get("persistent") or entry.get("excluded"):
+        entry["budget_enforcement"] = "protected"
+        reasons.append(entry.get("error") or entry.get("protection") or "protected")
+        return
+    entry["budget_enforcement"] = {
+        "purge": "enforced",
+        "prune": "partial",
+        None: "advisory",
+    }[method]
+    if not entry.get("ok"):
+        reasons.append(entry.get("error") or "cache could not be inspected")
+        return
+    if method is None:
+        reasons.append(ADVISORY_CACHE_REASONS.get(key, HOST_REPORT_ONLY))
+        return
+    if key != "apt" and not entry.get("tool"):
+        entry["budget_enforcement"] = "advisory"
+        reasons.append(
+            f"{key if key != 'npx' else 'npm'} is not installed for the "
+            "maintenance user, so no native cleanup command is available"
+        )
+        return
+    if method == "purge":
+        if not over:
+            reasons.append("within the configured budget")
+            return
+    else:
+        escalate = critical and cfg.get("dedicated", {}).get(
+            "critical_escalate_safe_caches", True
+        )
+        if not (over or escalate or _cache_age_stale(entry, cfg, runner)):
+            reasons.append("within the configured budget and retention")
+            return
+        age = _minutes_since_last_prune(key, entry, previous)
+        if age is not None and age < PRUNE_BACKOFF_MINUTES:
+            reasons.append(f"already pruned {age:.0f}m ago")
+            if over:
+                reasons.append(ADVISORY_CACHE_REASONS[key])
+            return
+    path = Path(entry["path"])
+    if not path.is_dir():
+        reasons.append("cache directory does not exist")
+        return
+    blocked = _cache_busy_reasons(key, path)
+    if key == "npx" and not blocked:
+        if not _npx_rm_supported(entry["tool"], runner):
+            entry["budget_enforcement"] = "advisory"
+            reasons.append("the installed npm has no `npm cache npx rm` command")
+            return
+        try:
+            entry["npx_keys"], blocked = npx_removable_keys(
+                path, entry["budget_mib"], runner
+            )
+        except (MaintenanceError, OSError) as exc:
+            blocked = [f"npx cache could not be inspected: {exc}"]
+        if not entry.get("npx_keys") and not blocked:
+            blocked = ["no recognized npx install can be removed"]
+    if not blocked:
+        try:
+            native_cache_command(
+                key, path, cfg, tool=entry.get("tool"), npx_keys=entry.get("npx_keys")
+            )
+        except MaintenanceError as exc:
+            blocked = [str(exc)]
+    reasons.extend(blocked)
+    entry["cleanup_eligible"] = not blocked
+
+
+def _cache_busy_reasons(key: str, path: Path) -> list[str]:
+    if key in SELF_LOCKING_CACHES:
+        return []
+    reasons = package_manager_activity(key)
+    if key != "npx" and not reasons:
+        # npx installs are checked one by one.
+        reasons = target_activity(path, exclude_pids={os.getpid()})[1]
+    return reasons
+
+
+def _npx_rm_supported(tool: str, runner) -> bool:
+    try:
+        proc = caches.package_command(runner, [tool, "cache", "--help"], timeout=30)
+    except MaintenanceError:
+        return False
+    return "npx rm" in (proc.stdout or "")
+
+
+def _minutes_since_last_prune(key, entry, previous) -> float | None:
+    record = (previous or {}).get(f"cache:{key}") or {}
+    if record.get("instance_token") != entry.get("instance_token"):
+        return None
+    for outcome in reversed(record.get("previous_outcomes") or []):
+        if outcome.get("result") == "executed":
+            at = parse_timestamp(outcome.get("at"))
+            if at is None or at > utcnow():
+                return None
+            return (utcnow() - at).total_seconds() / 60.0
+    return None
+
+
+def cache_budget_report(cache_data: dict) -> list[dict]:
+    """Usage against budget for every cache, with the reason it stays."""
+    rows = []
+    for entry in cache_data.get("entries", []):
+        rows.append(
+            {
+                "cache": entry.get("key"),
+                "resource": entry.get("resource"),
+                "path": entry.get("path"),
+                "size_kib": entry.get("size_kib"),
+                "size_human": entry.get("size_human"),
+                "budget_mib": entry.get("budget_mib"),
+                "over_budget": entry.get("over_budget"),
+                "budget_enforcement": entry.get("budget_enforcement"),
+                "cleanup_eligible": entry.get("cleanup_eligible"),
+                "reasons": list(entry.get("cleanup_reasons") or []),
+                "manual_command": entry.get("manual_command"),
+            }
+        )
+    return rows
 
 
 def _cache_age_stale(entry: dict, cfg: dict, runner=None) -> bool:
@@ -1222,13 +1575,21 @@ def plan_cache_actions(
             continue
         size_kib = entry.get("size_kib") or 0
         budget_kib = (entry.get("budget_mib") or 0) * 1024
-        over = bool(budget_kib and size_kib > budget_kib)
-        stale = _cache_age_stale(entry, cfg, runner)
-        if not (over or stale or critical):
+        over = bool(entry.get("over_budget"))
+        if entry.get("cleanup_strategy") == "native":
+            if not entry.get("cleanup_eligible"):
+                continue
+        elif not (over or critical or _cache_age_stale(entry, cfg, runner)):
             continue
         if entry.get("cleanup_strategy") == "native":
             try:
-                command = native_cache_command(key, Path(entry["path"]), cfg)
+                command = native_cache_command(
+                    key,
+                    Path(entry["path"]),
+                    cfg,
+                    tool=entry.get("tool"),
+                    npx_keys=entry.get("npx_keys"),
+                )
             except MaintenanceError:
                 continue
             actions.append(
@@ -1243,6 +1604,11 @@ def plan_cache_actions(
                     "action": "command",
                     "command": command,
                     "command_text": " ".join(command),
+                    "tool": command[0],
+                    "tool_identity": caches.executable_identity(Path(command[0])),
+                    "npx_keys": entry.get("npx_keys"),
+                    "budget_mib": entry.get("budget_mib"),
+                    "method": CACHE_METHODS[key],
                     "instance_token": entry.get("instance_token"),
                     "source_mtime_ns": entry.get("source_mtime_ns"),
                     "source_size_bytes": entry.get("source_size_bytes"),
@@ -1250,9 +1616,9 @@ def plan_cache_actions(
                     "record_kind": "cache",
                     "record_id": key,
                     "size_bytes": size_kib * KIB,
-                    "reclaimable_estimate_bytes": max(0, (size_kib - budget_kib) * KIB)
-                    if over
-                    else size_kib * KIB,
+                    "reclaimable_estimate_bytes": _cache_estimate(
+                        key, size_kib, budget_kib
+                    ),
                     "reason": (
                         f"{entry.get('resource')} size {entry.get('size_human')} exceeds budget {entry.get('budget_mib')} MiB"
                         if over
@@ -1265,17 +1631,59 @@ def plan_cache_actions(
             entry_actions = _entries_cleanup_plan(
                 entry, cfg, runner, critical=critical, now_ts=now_ts
             )
-            if not entry_actions and (over or critical or stale):
-                # Some caches are a single file/directory with no entry removal
-                # possible safely; report remaining over-budget reason.
-                pass
             actions.extend(entry_actions)
         # report-only entries are never planned
     return actions
 
 
-def native_cache_command(key: str, path: Path, cfg: dict) -> list[str]:
-    if key != "uv" or not path.is_absolute():
+def _cache_estimate(key: str, size_kib: int, budget_kib: int) -> int | None:
+    """Expected bytes freed, or None when only the tool itself can tell."""
+    if CACHE_METHODS.get(key) != "purge":
+        return None
+    if key == "npx":
+        return max(0, size_kib - budget_kib) * KIB
+    return size_kib * KIB
+
+
+def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[str]:
+    if key == "apt":
+        if path != caches.APT_CACHE_PATH:
+            raise MaintenanceError("APT cache is not at the system location")
+        tool = tool or "apt-get"
+        executable = caches.resolve_tool(tool)
+        if not executable or Path(tool).name != "apt-get":
+            raise MaintenanceError("untrusted apt-get executable")
+        return [executable, "clean"]
+    executable = {"npx": "npm"}.get(key, key)
+    tool = tool or executable
+    names = {executable, "pip3"} if key == "pip" else {executable}
+    executable_path = caches.resolve_tool(tool)
+    if Path(tool).name not in names or not executable_path:
+        raise MaintenanceError(f"untrusted {key} executable: {tool}")
+    tool = executable_path
+    if key == "uv":
+        return [tool, "cache", "prune", "--cache-dir", str(path)]
+    if key == "pip":
+        return [tool, "cache", "purge", "--cache-dir", str(path)]
+    if key == "pnpm":
+        # pnpm has no flag that names the versioned store directory; the caller
+        # confirms that `pnpm store path` still returns the planned path.
+        return [tool, "store", "prune"]
+    # npm removes fixed children of its cache root, so pin that root.
+    child = {"npm": "_cacache", "npx": "_npx"}[key]
+    if path.name != child:
+        raise MaintenanceError(f"unexpected {key} cache directory: {path}")
+    if key == "npm":
+        return [tool, "cache", "clean", "--force", "--cache", str(path.parent)]
+    if not npx_keys or not all(NPX_KEY.match(str(item)) for item in npx_keys):
+        raise MaintenanceError("no verified npx install to remove")
+    return [tool, "cache", "npx", "rm", *npx_keys, "--cache", str(path.parent)]
+
+
+def native_cache_command(
+    key: str, path: Path, cfg: dict, *, tool: str | None = None, npx_keys=None
+) -> list[str]:
+    if key not in CACHE_METHODS or not path.is_absolute():
         raise MaintenanceError("native cache target is not verified")
     _assert_safe_target(path, path.parent, cfg)
     for protected in caches.protected_paths(cfg):
@@ -1294,7 +1702,43 @@ def native_cache_command(key: str, path: Path, cfg: dict) -> list[str]:
             or is_within(candidate, path)
         ):
             raise MaintenanceError(f"native cache overlaps excluded path rule {rule!r}")
-    return [*NATIVE_CACHE_COMMANDS[key], "--cache-dir", str(path)]
+    return _native_arguments(key, path, tool, npx_keys)
+
+
+def expected_cache_command(action: dict, cfg: dict) -> list[str]:
+    """Rebuild the only command an action may run, from verified parts."""
+    return native_cache_command(
+        action.get("key") or action.get("id"),
+        Path(action.get("cache_path") or action.get("path") or ""),
+        cfg,
+        tool=action.get("tool"),
+        npx_keys=action.get("npx_keys"),
+    )
+
+
+def cache_action_blockers(action: dict, runner) -> list[str]:
+    """Last check for running users of a cache, just before its command."""
+    key = action.get("key")
+    path = Path(action.get("cache_path") or action.get("path") or "")
+    reasons = _cache_busy_reasons(key, path)
+    if key == "npx" and not reasons:
+        keys = set(action.get("npx_keys") or [])
+        used, error = _npx_keys_in_environment(path)
+        if error:
+            reasons = [f"process activity could not be verified: {error}"]
+        elif keys & used:
+            reasons = ["an npx install came into use since planning"]
+        else:
+            for name in sorted(keys):
+                reasons.extend(
+                    target_activity(path / name, exclude_pids={os.getpid()})[1]
+                )
+    if key == "pnpm" and not reasons:
+        tool = action.get("tool") or "pnpm"
+        live, error = caches._command_path(runner, [tool, "store", "path"])
+        if live != path:
+            reasons = [f"pnpm store path changed since planning: {error or live}"]
+    return reasons
 
 
 def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, dict]:
@@ -1322,22 +1766,44 @@ def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, di
             return False, str(exc), {"path": str(path)}
         key = action.get("key") or action.get("id")
         try:
-            expected = native_cache_command(key, path, cfg)
+            expected = expected_cache_command(action, cfg)
         except MaintenanceError as exc:
             return False, str(exc), {"path": str(path)}
         command = action.get("command")
         if not expected or not isinstance(command, list) or list(command) != expected:
             return False, "native cache command is not verified", {"path": str(path)}
-        proc = runner(command, timeout=600)
+        details = {
+            "command": " ".join(command),
+            "strategy": (
+                "native-locked-command"
+                if key in SELF_LOCKING_CACHES
+                else "native-command-after-activity-check"
+            ),
+        }
+        blocked = cache_action_blockers({**action, "key": key}, runner)
+        if blocked:
+            details["busy"] = True
+            return False, "; ".join(blocked), details
+        identity = caches.executable_identity(Path(command[0]))
+        if not identity or identity != action.get("tool_identity"):
+            return False, "package-manager executable changed since planning", details
+        env = {"UV_LOCK_TIMEOUT": str(UV_LOCK_TIMEOUT_SECONDS)} if key == "uv" else None
+        try:
+            proc = caches.package_command(runner, command, timeout=600, env=env)
+        except MaintenanceError as exc:
+            return False, str(exc), details
         ok = proc.returncode == 0
-        return (
-            ok,
-            failure(proc) if not ok else "",
-            {
-                "command": " ".join(command),
-                "strategy": "native-locked-command",
-            },
-        )
+        error = "" if ok else failure(proc)
+        if not ok and (
+            (key == "uv" and "waiting for lock" in error.lower())
+            or (key == "apt" and "lock" in error.lower())
+        ):
+            details["busy"] = True
+        try:
+            details["size_after_kib"] = _du_kib(path, runner)
+        except MaintenanceError as exc:
+            details["measurement_error"] = str(exc)
+        return ok, error, details
     if action.get("action") == "delete":
         path = Path(action["path"])
         ok, error = _quarantine_remove(action, cfg, runner=runner)
@@ -2474,35 +2940,37 @@ def host_observations(cache_data, log_data, runtime_data, browser_data) -> list[
                 "last_activity_at": None,
                 "size_bytes": size_kib * KIB if type(size_kib) is int else None,
                 "reclaimable_estimate_bytes": (
-                    max(0, size_kib - int(entry.get("budget_mib") or 0) * 1024) * KIB
-                    if type(size_kib) is int and entry.get("budget_mib")
-                    else (size_kib * KIB if type(size_kib) is int else None)
+                    _cache_estimate(
+                        entry["key"],
+                        size_kib,
+                        int(entry.get("budget_mib") or 0) * 1024,
+                    )
+                    if type(size_kib) is int and entry.get("cleanup_eligible")
+                    else None
                 ),
                 "recreatable": True,
                 "references": [path],
                 "protection_status": "managed"
                 if entry.get("cleanup_eligible")
                 else "protected",
-                "protected_reasons": (
+                "protected_reasons": []
+                if entry.get("cleanup_eligible")
+                else (
                     entry.get("protected_reasons")
                     or (
                         ["persistent data/installations are protected"]
                         if entry.get("persistent")
                         else []
                     )
-                    or (
-                        ["within configured cache budget and retention"]
-                        if entry.get("ok")
-                        else [entry.get("error") or "cache unavailable"]
-                    )
+                    or list(entry.get("cleanup_reasons") or [])
                 ),
                 "cleanup_eligible": bool(entry.get("cleanup_eligible")),
                 "cleanup_reason": (
                     "cache over budget or past retention"
                     if entry.get("cleanup_eligible")
                     else (
-                        entry.get("error")
-                        or "cache is within budget/retention or report-only"
+                        "; ".join(entry.get("cleanup_reasons") or [])
+                        or "cache is report-only"
                     )
                 ),
                 "details": {
@@ -2511,6 +2979,7 @@ def host_observations(cache_data, log_data, runtime_data, browser_data) -> list[
                     "budget_mib": entry.get("budget_mib"),
                     "persistent": entry.get("persistent"),
                     "cleanup_strategy": entry.get("cleanup_strategy"),
+                    "budget_enforcement": entry.get("budget_enforcement"),
                 },
             }
         )

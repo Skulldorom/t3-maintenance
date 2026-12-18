@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from t3maintenance import (  # noqa: E402
     caches,
     config,
+    docker,
     engine,
     host,
     lifecycle,
@@ -150,6 +151,26 @@ class FakeRunner:
         self.server_version = "29.0.0"
         self.buildx_driver = "docker"
         self.buildx_endpoint = "default"
+        self.generation = 1
+        self.events = []
+        self.volume_sizes = {}
+        self.build_cache = []
+        self.tools = {"npm", "uv", "pip", "pnpm"}
+        self.npm_has_npx_rm = True
+        # Called with the argument list before each command is answered.
+        self.hooks = []
+
+    def add_event(self, kind, action, identity, *, at=None, **attributes):
+        moment = at or utcnow()
+        self.events.append(
+            {
+                "Type": kind,
+                "Action": action,
+                "Actor": {"ID": identity, "Attributes": attributes},
+                "time": int(moment.timestamp()),
+                "timeNano": int(moment.timestamp() * 1e9),
+            }
+        )
 
     def set_disk(self, percent=80, available_kib=4 * 1024 * 1024, path="/"):
         self.df[str(Path(path))] = (percent, available_kib)
@@ -224,24 +245,60 @@ class FakeRunner:
         )
 
     def add_volume(self, name, *, labels=None, driver="local", age_days=20):
+        data = self.docker_root / "volumes" / name / "_data"
+        data.mkdir(parents=True, exist_ok=True)
         self.volumes.append(
             {
                 "Name": name,
                 "Driver": driver,
                 "CreatedAt": iso(utcnow() - timedelta(days=age_days)),
                 "Labels": labels or {},
+                "Mountpoint": f"{self.docker_root}/volumes/{name}/_data",
+                "Options": None,
+                "Scope": "local",
             }
         )
+
+    def add_anonymous_volume(self, name, *, size="100MB", **kwargs):
+        labels = {"com.docker.volume.anonymous": "", **kwargs.pop("labels", {})}
+        self.add_volume(name, labels=labels, **kwargs)
+        self.volume_sizes[name] = size
+        return name
 
     def _ids_arg(self, args, index):
         return args[index:]
 
-    def __call__(self, args, timeout=60, env=None):
+    def __call__(self, args, timeout=60, env=None, cwd=None):
         args = list(args)
         self.calls.append(args)
         self.envs.append(env)
+        for hook in list(self.hooks):
+            hook(args)
         if args and " ".join(args[:2]) in self.command_failures:
             return proc(args, 1, "", "injected failure")
+        if args and Path(args[0]).name in {"npm", "uv", "pip", "pip3", "pnpm"}:
+            if args[0] not in self.tools:
+                return proc(args, 127, "", "not found")
+        if args[:2] == ["docker", "events"]:
+            since = int(args[args.index("--since") + 1])
+            rows = [
+                row
+                for row in self.events[-docker.DOCKER_EVENT_BUFFER :]
+                if row["time"] >= since
+            ]
+            return proc(args, 0, "".join(json.dumps(row) + "\n" for row in rows))
+        if args[:3] == ["docker", "system", "df"]:
+            payload = {
+                "Volumes": [
+                    {"Name": row["Name"], "Size": self.volume_sizes[row["Name"]]}
+                    for row in self.volumes
+                    if row["Name"] in self.volume_sizes
+                ],
+                "BuildCache": self.build_cache,
+            }
+            return proc(args, 0, json.dumps(payload))
+        if args[:3] == ["npm", "cache", "--help"]:
+            return proc(args, 0, "npm cache npx rm" if self.npm_has_npx_rm else "npm")
         if args[:3] == ["docker", "context", "inspect"]:
             if not self.docker_ok:
                 return proc(args, 1, "", "docker unavailable")
@@ -337,6 +394,12 @@ class FakeRunner:
             return proc(args, 0 if len(self.images) < before else 1)
         if args[:3] == ["docker", "volume", "rm"]:
             name = args[3]
+            if any(
+                mount.get("Name") == name
+                for item in self.containers
+                for mount in item["Mounts"]
+            ):
+                return proc(args, 1, "", f"remove {name}: volume is in use")
             before = len(self.volumes)
             self.volumes = [item for item in self.volumes if item["Name"] != name]
             return proc(args, 0 if len(self.volumes) < before else 1)
@@ -509,6 +572,35 @@ class BaseCase(unittest.TestCase):
             clear=False,
         )
         self.env.start()
+        fake_tools = {"npm", "pip", "pip3", "pnpm", "uv", "apt-get"}
+        real_resolve = caches.resolve_tool
+        tool_patch = mock.patch.object(
+            caches,
+            "resolve_tool",
+            side_effect=lambda name: name if name in fake_tools else real_resolve(name),
+        )
+        tool_patch.start()
+        self.addCleanup(tool_patch.stop)
+        real_identity = caches.executable_identity
+        identity_patch = mock.patch.object(
+            caches,
+            "executable_identity",
+            side_effect=lambda path: (str(path), 0, 0, 0)
+            if str(path) in fake_tools
+            else real_identity(path),
+        )
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+        generation_patch = mock.patch.object(
+            DockerSession,
+            "event_generation",
+            lambda session,
+            **_kwargs: f"test:{session.daemon_id}:{self.runner.generation}"
+            if session.verified
+            else None,
+        )
+        generation_patch.start()
+        self.addCleanup(generation_patch.stop)
         self.peer_patch = mock.patch(
             "t3maintenance.docker.verify_local_daemon",
             return_value=(True, "test local daemon peer"),
@@ -1511,7 +1603,7 @@ class DockerOwnershipTests(BaseCase):
         )
         volume = inv.volumes[0]
         self.assertIsNone(volume.size_bytes)
-        self.assertTrue(volume.to_dict()["report_only"])
+        self.assertNotIn("report_only", volume.to_dict())
         protected, reasons = protected_reasons("volume", volume, cfg, self.snapshot())
         self.assertTrue(protected)
         self.assertIn("report-only", " ".join(reasons))
@@ -4481,6 +4573,31 @@ class InstallationTests(BaseCase):
         self.assertFalse((self.systemd / "t3-maintenance.timer").exists())
         self.assertFalse((self.systemd / "t3-maintenance.service").exists())
 
+    def test_dedicated_upgrade_preserves_configuration_and_inventory(self):
+        source = self.source()
+        cfg = self.write_config(
+            host_mode="dedicated",
+            min_free_gib=4.0,
+            automatic_cleanup=True,
+            lifecycle_dry_run=False,
+        )
+        cfg["dedicated"]["buildkit_budget_mib"] = 1024
+        cfg["automatic_stages"]["docker-build-cache"] = True
+        config.config_path().write_text(json.dumps(cfg))
+        self.state.mkdir(exist_ok=True)
+        state = inventory_mod.ResourceInventory.load()
+        state.save()
+        before = inventory_mod.inventory_path().read_bytes()
+        result = self.run_script(source, "install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config.load_config(), cfg)
+        self.assertEqual(inventory_mod.inventory_path().read_bytes(), before)
+        timer = (self.systemd / "t3-maintenance.timer").read_text()
+        self.assertIn("Wants=t3-maintenance-events.service", timer)
+        self.assertIn("OnUnitActiveSec=5min", timer)
+        collector = (self.systemd / "t3-maintenance-events.service").read_text()
+        self.assertIn("PartOf=t3-maintenance.timer", collector)
+
     def test_upgrade_migrates_v1_config_and_preserves_live_config(self):
         source = self.source()
         self.base.mkdir(parents=True, exist_ok=True)
@@ -5241,8 +5358,18 @@ class DedicatedHostTests(BaseCase):
             for call in self.runner.calls
             if call[:3] == ["docker", "buildx", "prune"] and "--help" not in call
         ]
-        self.assertEqual(len(prune_calls), 1, self.runner.calls)
         self.assertIn("until=6h", prune_calls[0])
+        self.assertIn("2048MiB", prune_calls[0])
+        # Pressure never eases here, so every smaller budget is tried, down to
+        # zero. Only these later passes ignore the age filter.
+        self.assertEqual(
+            [call[4:-2] for call in prune_calls[1:]],
+            [
+                ["--max-used-space", "1024MiB"],
+                ["--max-used-space", "512MiB"],
+                ["--all"],
+            ],
+        )
         self.assertTrue(critical.get("critical_pressure"))
 
     def test_pressure_staging_stops_when_target_is_met(self):
@@ -5287,7 +5414,7 @@ class DedicatedHostTests(BaseCase):
         old_time = (utcnow() - timedelta(days=10)).timestamp()
         os.utime(old, (old_time, old_time))
         os.utime(cache, (old_time, old_time))
-        self.runner.du[str(old)] = 4096
+        self.runner.du[str(cache)] = 64 * 1024 * 1024
         logs = self.tmp / "t3" / "userdata" / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         active_log = logs / "server.log"
@@ -5326,7 +5453,17 @@ class DedicatedHostTests(BaseCase):
                 for action in report["planned"]
             )
         )
-        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
+        self.assertIn(
+            ["npm", "cache", "clean"],
+            [
+                action["command"][:3]
+                for action in report["planned"]
+                if action.get("stage") == "package-caches"
+            ],
+        )
+        self.assertFalse(
+            any(call[:3] == ["npm", "cache", "clean"] for call in self.runner.calls)
+        )
 
     def test_inventory_persistence_restart_history_and_fail_closed(self):
         path = self.state / "inventory.json"
@@ -5473,7 +5610,7 @@ class DedicatedHostTests(BaseCase):
             )
         )
 
-    def test_apt_lock_and_partial_are_never_cache_cleanup_targets(self):
+    def test_apt_is_only_cleaned_by_its_own_locking_command(self):
         cfg = self.dcfg(
             ["package-caches"],
             dedicated={"cache_budgets_mib": {"apt": 100}},
@@ -5493,15 +5630,16 @@ class DedicatedHostTests(BaseCase):
             os.utime(path, (old_time, old_time))
         data = host.cache_inventory(cfg, self.runner)
         self.assertTrue(data["ok"], data)
-        self.runner.du[str(package)] = 2048
+        self.assertEqual(host.plan_cache_actions(data, cfg, self.runner), [])
+        self.runner.du[str(apt)] = 200 * 1024
+        data = host.cache_inventory(cfg, self.runner)
         actions = host.plan_cache_actions(data, cfg, self.runner)
-        paths = {action.get("path") for action in actions}
-        self.assertIn(str(package), paths)
-        self.assertNotIn(str(lock), paths)
-        self.assertNotIn(str(partial), paths)
-        self.assertNotIn(str(partial_file), paths)
+        self.assertEqual(
+            [(action["action"], action["command"]) for action in actions],
+            [("command", ["apt-get", "clean"])],
+        )
 
-    def test_cache_entry_age_budget_cleanup_and_exclusion_scope(self):
+    def test_cache_within_budget_is_kept_whatever_its_entry_age(self):
         cfg = self.dcfg(
             ["package-caches"],
             dedicated={"cache_budgets_mib": {"npm": 100}},
@@ -5521,8 +5659,9 @@ class DedicatedHostTests(BaseCase):
         report = self.cleanup_with(cfg)
         self.assertTrue(old.exists())
         self.assertTrue(new.exists())
-        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["package-caches"])
         self.assertFalse(report["executed"])
+        npm = next(row for row in report["cache_budgets"] if row["cache"] == "npm")
+        self.assertEqual(npm["reasons"], ["within the configured budget"])
 
     def test_excluded_cache_is_protected_without_blocking_unrelated_cache(self):
         npm_cache = self.home / ".npm" / "_cacache"

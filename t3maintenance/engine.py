@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,11 +11,14 @@ from . import caches, host, lifecycle, provenance, reporting, storage, worktrees
 from . import inventory as inventory_mod
 from .docker import (
     DockerSession,
+    build_prune_command,
+    disk_usage,
     protected_reasons,
     prune_build_cache,
     recheck_container,
     recheck_image,
     recheck_network,
+    recheck_unreferenced_volume,
     remove_container,
     remove_image,
     remove_network,
@@ -26,13 +30,16 @@ from .docker import (
 from .docker import (
     inventory as docker_inventory,
 )
+from .event_history import read_events
 from .registry import Registry
 from .t3state import T3Snapshot, load_t3_snapshot
 from .util import (
     MaintenanceError,
     human_kib,
     iso,
+    parse_timestamp,
     run,
+    utcnow,
 )
 
 SHARED_STAGE_ORDER = (
@@ -42,7 +49,11 @@ SHARED_STAGE_ORDER = (
     "docker-build-cache",
     "uv-cache",
 )
+ANONYMOUS_STAGE = lifecycle.ANONYMOUS_STAGE
 DEDICATED_STAGE_ORDER = (
+    # First, because it needs no task evidence: a task that resumes during a
+    # later stage must not hold it up.
+    ANONYMOUS_STAGE,
     "abandoned-containers",
     "unused-networks",
     "disposable-volumes",
@@ -61,12 +72,14 @@ DOCKER_STAGES = {
     "owned-networks",
     "owned-images",
     "docker-build-cache",
+    ANONYMOUS_STAGE,
     "abandoned-containers",
     "unused-networks",
     "disposable-volumes",
     "unused-images",
 }
 STAGE_CAPABILITY = {
+    ANONYMOUS_STAGE: "docker",
     "abandoned-containers": "docker",
     "unused-networks": "docker",
     "disposable-volumes": "docker",
@@ -82,6 +95,7 @@ STAGE_CAPABILITY = {
     "runtime-versions": "runtime_versions",
 }
 DEDICATED_DOCKER_STAGES = {
+    ANONYMOUS_STAGE,
     "abandoned-containers",
     "unused-networks",
     "disposable-volumes",
@@ -100,6 +114,7 @@ LEGACY_SHARED_ONLY_STAGES = {
     "uv-cache",
 }
 DEDICATED_DOCKER_STAGE_MAP = {
+    ANONYMOUS_STAGE: ("volume", "volumes"),
     "abandoned-containers": ("container", "containers"),
     "unused-networks": ("network", "networks"),
     "disposable-volumes": ("volume", "volumes"),
@@ -154,7 +169,10 @@ CONCURRENCY_MODEL = {
         "for a running container a resume in the final read-to-stop window can still receive a graceful stop signal; post-stop revalidation prevents its removal",
         "untracked Docker commands that bypass the wrappers and are not explicitly labelled/adopted cannot be attributed automatically",
         "wrapper provenance never authorizes disposal; named volumes require explicit labels or adoption",
-        "non-native filesystem operations are report-only because activity scans do not exclude late writers",
+        "an unreferenced anonymous volume can be removed between a person noting its ID and attaching it again; Docker itself refuses removal once any container references it",
+        "a mount shorter than one sweep is found through Docker's event buffer, which a busy daemon or a daemon restart can empty",
+        "npm, npx, pip and pnpm take no shared lock: an install that starts between the last activity check and the native command can fail and need a retry",
+        "filesystem operations without a native command are report-only because activity scans do not exclude late writers",
     ],
 }
 DEDICATED_MANUAL_ONLY = (
@@ -169,8 +187,8 @@ DEDICATED_MANUAL_ONLY = (
         "command": None,
     },
     {
-        "resource": "Unclassified or persistent Docker volumes",
-        "reason": "report-only; only verified disposable test volumes are removed",
+        "resource": "Named or persistent Docker volumes",
+        "reason": "report-only; only verified disposable test volumes and, when enabled, unreferenced Docker-anonymous volumes are removed",
         "command": None,
     },
     {
@@ -401,9 +419,32 @@ def _scan_host_state(
     cfg: dict,
     *,
     critical: bool = False,
-    previous_records: dict | None = None,
+    store=None,
 ) -> dict:
-    """Read every managed category once without mutating any resource."""
+    """Read every managed category once without mutating any resource.
+
+    Every command uses this scan, so status, audit, dry runs and cleanup share
+    one set of eligibility decisions.
+    """
+    started_at = utcnow()
+    usable = store is not None and not store.load_failed
+    previous_records = store.resources if usable else {}
+    generation = ctx.session.event_generation() if ctx.session.verified else None
+    since = parse_timestamp(store.scan_started_at) if usable else None
+    continuous = bool(
+        generation
+        and usable
+        and generation == store.event_generation
+        and since is not None
+        and since <= started_at
+    )
+    events = (
+        read_events(ctx.session, since if continuous else None)
+        if ctx.session.verified
+        else {"ok": False, "error": "Docker is unverified", "volume_activity": {}}
+    )
+    events["continuity_reset"] = not continuous
+    usage = {"ok": False, "error": "not measured", "volumes": {}}
     docker_inv = (
         docker_inventory(ctx.session, ctx.registry, cfg)
         if ctx.session.readable
@@ -412,14 +453,20 @@ def _scan_host_state(
     assessments = None
     observations = []
     if docker_inv is not None and docker_inv.ok:
+        if cfg.get("host_mode") == "dedicated":
+            usage = disk_usage(ctx.session)
+            for volume in docker_inv.volumes:
+                volume.size_bytes = usage["volumes"].get(volume.name)
         assessments = lifecycle.assess_all_docker(
             docker_inv,
             cfg,
             ctx.snapshot,
             critical=critical,
-            previous_records=previous_records or {},
+            previous_records=previous_records,
             daemon_id=ctx.session.daemon_id if ctx.session.verified else None,
+            activity=events,
         )
+        _protect_volumes_in_host_use(assessments["volumes"], docker_inv.volumes)
         observations.extend(
             lifecycle.docker_observations(
                 assessments,
@@ -427,7 +474,9 @@ def _scan_host_state(
                 daemon_id=ctx.session.daemon_id if ctx.session.verified else None,
             )
         )
-    cache_data = host.cache_inventory(cfg, ctx.runner)
+    cache_data = host.cache_inventory(
+        cfg, ctx.runner, critical=critical, previous=previous_records
+    )
     log_data = host.log_inventory(cfg, ctx.runner)
     runtime_data = host.runtime_inventory(cfg, ctx.runner)
     worktree_paths = (
@@ -438,10 +487,8 @@ def _scan_host_state(
     )
     host_rows = host.host_observations(cache_data, log_data, runtime_data, browser_data)
     for row in host_rows:
-        if (
-            row.get("kind") == "cache"
-            and row.get("details", {}).get("cleanup_strategy") == "native"
-        ):
+        if row.get("kind") == "cache":
+            # Caches already carry their own decision and reasons.
             continue
         row["cleanup_eligible"] = False
         row["protection_status"] = "protected"
@@ -489,6 +536,11 @@ def _scan_host_state(
     if scratch.get("ok"):
         complete.add("scratch")
     return {
+        "started_at": iso(started_at),
+        "event_generation": generation,
+        "critical": critical,
+        "events": events,
+        "docker_usage": usage,
         "docker_inv": docker_inv,
         "assessments": assessments,
         "cache_data": cache_data,
@@ -503,12 +555,54 @@ def _scan_host_state(
     }
 
 
+def _protect_volumes_in_host_use(assessments: dict, volumes: list) -> None:
+    """Keep an otherwise eligible anonymous volume that a host process has open."""
+    paths = {
+        item.name: item.mountpoint
+        for item in volumes
+        if assessments[item.name].get("cleanup_eligible")
+        and assessments[item.name].get("cleanup_stage") == ANONYMOUS_STAGE
+    }
+    if not paths:
+        return
+    scan = host.path_activity(paths.values())
+    for name, path in paths.items():
+        reasons = host._activity_protection(scan, path)
+        if reasons:
+            assessments[name].update(
+                cleanup_eligible=False,
+                protection_status="protected",
+                protected_reasons=reasons,
+                protected_reason_categories=lifecycle.reason_categories(reasons),
+                cleanup_reason="; ".join(reasons),
+            )
+
+
+def _record_provenance_events(cfg: dict, scan: dict, warnings: list) -> None:
+    """Keep the attribution ledger current. It never authorizes deletion."""
+    lines = scan["events"].get("lines")
+    if not lines:
+        return
+    try:
+        provenance.ingest_docker_events(lines, prefix=cfg["ownership"]["label_prefix"])
+    except (MaintenanceError, OSError) as exc:
+        warnings.append(f"could not update the provenance event ledger: {exc}")
+
+
 def _observe_scan(store, scan: dict, *, persist: bool = False) -> None:
     if store.load_failed:
         return
+    if scan["assessments"] is not None and scan["events"]["ok"]:
+        # Advance the cursor only after both sources were read successfully.
+        store.scan_started_at = scan["started_at"]
+        store.event_generation = scan["event_generation"]
+    else:
+        # The next complete scan starts a fresh unused observation.
+        store.event_generation = None
     store.observe(
         scan["observations"],
         complete_categories=scan["complete_categories"],
+        started_at=scan["started_at"],
     )
     if persist:
         try:
@@ -525,16 +619,11 @@ def _scan_and_observe(
     persist: bool = False,
 ):
     store = inventory_mod.ResourceInventory.load()
-    previous = store.resources if not store.load_failed else {}
-    scan = _scan_host_state(ctx, cfg, critical=critical, previous_records=previous)
+    scan = _scan_host_state(ctx, cfg, critical=critical, store=store)
     _observe_scan(store, scan, persist=persist)
+    if persist:
+        _record_provenance_events(cfg, scan, store.warnings)
     return store, scan
-
-
-def _inventory_for_scan(cfg: dict, scan: dict, *, persist: bool = False):
-    store = inventory_mod.ResourceInventory.load()
-    _observe_scan(store, scan, persist=persist)
-    return store
 
 
 def _inventory_payload(store, scan: dict) -> dict:
@@ -777,6 +866,152 @@ def _reason_counts(items: list[dict]) -> dict:
     return dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
 
 
+REMEDIES = {
+    "docker-containers": (
+        "remove finished test containers with `docker rm -v`, or adopt them with "
+        "`t3-maintenance adopt`"
+    ),
+    "docker-volumes": (
+        "named volumes are kept; remove the ones you no longer need with "
+        "`docker volume rm NAME`"
+    ),
+    "docker-images": (
+        "an unattributed image may be the only copy; review `docker image ls` and "
+        "remove with `docker image rm`"
+    ),
+    "docker-networks": "networks use no disk space",
+    "package-caches": "see cache_budgets for the reason and a manual command",
+    "logs": "report-only; rotate or remove old logs while T3 Code is stopped",
+    "t3-runtime": "report-only; remove old runtime versions while T3 Code is stopped",
+    "playwright-browsers": "report-only; run `npx playwright uninstall`",
+    "worktrees": "owned by T3 Code; delete finished conversations there",
+    "scratch": "owned by T3 Code; delete finished conversations there",
+}
+
+
+def _remaining_protected(store) -> list[dict]:
+    """What is being kept, grouped by category, largest first."""
+    groups: dict[str, dict] = {}
+    for record in store.present_records():
+        if record.get("cleanup_eligible"):
+            continue
+        category = record.get("category") or "other"
+        group = groups.setdefault(
+            category, {"count": 0, "size_bytes": 0, "unsized": 0, "reasons": {}}
+        )
+        group["count"] += 1
+        size = record.get("size_bytes")
+        if type(size) is int:
+            group["size_bytes"] += size
+        else:
+            group["unsized"] += 1
+        for reason in record.get("protected_reasons") or []:
+            # Merge reasons that differ only in an age, size or ID.
+            text = re.sub(r"\b[0-9a-f]{12,}\b|\d+(\.\d+)?", "N", reason)
+            group["reasons"][text] = group["reasons"].get(text, 0) + 1
+    rows = []
+    for category, group in groups.items():
+        reasons = sorted(group["reasons"].items(), key=lambda row: (-row[1], row[0]))
+        remedy = REMEDIES.get(category)
+        if any("cleanup is disabled; enable" in text for text in group["reasons"]):
+            remedy = (
+                "run `t3-maintenance stages --enable anonymous-volumes --apply` to "
+                f"clean up unused anonymous volumes; {remedy}"
+            )
+        rows.append(
+            {
+                "category": category,
+                "count": group["count"],
+                "size_bytes": group["size_bytes"],
+                "size_human": human_kib(group["size_bytes"] / 1024),
+                "unsized": group["unsized"],
+                "reasons": [
+                    {"reason": text, "count": count} for text, count in reasons[:5]
+                ],
+                "action": remedy,
+            }
+        )
+    return sorted(rows, key=lambda row: (-row["size_bytes"], row["category"]))
+
+
+def _size_summary(sizes: list) -> dict:
+    known = [size for size in sizes if type(size) is int]
+    return {
+        "count": len(sizes),
+        "size_bytes": sum(known),
+        "size_human": human_kib(sum(known) / 1024),
+        "unsized": len(sizes) - len(known),
+    }
+
+
+def _anonymous_volume_report(cfg: dict, scan: dict) -> dict:
+    volumes = [
+        item
+        for item in ((scan.get("assessments") or {}).get("volumes") or {}).values()
+        if item.get("anonymous")
+    ]
+    eligible = [
+        item
+        for item in volumes
+        if item.get("cleanup_eligible") and item.get("cleanup_stage") == ANONYMOUS_STAGE
+    ]
+    waiting = [
+        item for item in volumes if (item.get("anonymous_policy") or {}).get("waiting")
+    ]
+    kept = [item for item in volumes if item not in eligible and item not in waiting]
+    return {
+        "stage": ANONYMOUS_STAGE,
+        "enabled": bool(cfg["automatic_stages"].get(ANONYMOUS_STAGE)),
+        "known": scan.get("assessments") is not None,
+        "retention_minutes": lifecycle.retention_minutes(
+            cfg, "anonymous_volumes", critical=bool(scan.get("critical"))
+        ),
+        "total": len(volumes),
+        "eligible": _size_summary([item.get("size_bytes") for item in eligible]),
+        "waiting_for_retention": _size_summary(
+            [item.get("size_bytes") for item in waiting]
+        ),
+        "protected": {
+            **_size_summary([item.get("size_bytes") for item in kept]),
+            "reasons": _reason_counts(kept),
+        },
+        "removed": _size_summary([]),
+        "size_source": (
+            "docker system df"
+            if scan["docker_usage"]["ok"]
+            else f"unavailable: {scan['docker_usage']['error']}"
+        ),
+    }
+
+
+def _recovery_sections(cfg: dict, store, scan: dict) -> dict:
+    """Sections that every command reports in the same form."""
+    build_cache = scan["docker_usage"].get("build_cache_bytes")
+    events = scan["events"]
+    return {
+        "anonymous_volumes": _anonymous_volume_report(cfg, scan),
+        "cache_budgets": host.cache_budget_report(scan["cache_data"]),
+        "build_cache": {
+            "size_bytes": build_cache,
+            "size_human": human_kib(build_cache / 1024)
+            if build_cache is not None
+            else None,
+            "budget_mib": cfg["dedicated"]["buildkit_budget_mib"]
+            if cfg.get("host_mode") == "dedicated"
+            else cfg["build_cache_keep_mib"],
+        },
+        "docker_events": {
+            "ok": events["ok"],
+            "error": events.get("error"),
+            "count": len(events.get("lines") or []),
+            "possibly_truncated": bool(events.get("possibly_truncated")),
+            "collector_coverage": bool(events.get("collector_coverage")),
+            "continuity_reset": bool(events.get("continuity_reset")),
+        },
+        "remaining_protected": _remaining_protected(store),
+    }
+
+
 def _planned_inventory_actions(store) -> list[dict]:
     planned = []
     for record in store.present_records():
@@ -817,6 +1052,13 @@ def _decorate_inventory_report(
     report["inventory"] = _inventory_payload(store, scan)
     report["quarantine"] = scan["quarantine"]
     report["lifecycle"] = _lifecycle_summary(store, scan)
+    removed = [
+        action.get("size_bytes")
+        for action in report["executed"]
+        if action.get("stage") == ANONYMOUS_STAGE
+    ]
+    report.update(_recovery_sections(cfg, store, scan))
+    report["anonymous_volumes"]["removed"] = _size_summary(removed)
     report["reclaimable_by_category"] = _reclaimable_by_category(store)
     report["active_task_protections"] = _active_task_protections(store, ctx.snapshot)
     report["planned_actions"] = _planned_inventory_actions(store)
@@ -1000,6 +1242,12 @@ def _plan_dedicated_stage(
         protected_items = []
         for item in items.values():
             eligible = bool(item.get("cleanup_eligible"))
+            if stage == ANONYMOUS_STAGE and (
+                not item.get("anonymous") or item.get("pending_after_container_removal")
+            ):
+                continue
+            if kind == "volume" and eligible and item.get("cleanup_stage") != stage:
+                continue
             if eligible and not item.get("instance_token"):
                 eligible = False
                 item = dict(item)
@@ -1073,47 +1321,35 @@ def _plan_dedicated_stage(
 
     if stage == "package-caches":
         cache_data = scan.get("cache_data") or {}
-        if not cache_data.get("ok"):
-            reason = "cache inventory is incomplete: " + (
-                cache_data.get("error")
-                or "one or more cache paths could not be verified"
-            )
-            report["failures"].append(f"{stage}: {reason}")
-            _add_blocker(report, stage, reason)
-            _append_action(
-                report, {"stage": stage, "status": "skipped", "reasons": [reason]}
-            )
-            return
+        native = [
+            entry
+            for entry in cache_data.get("entries", [])
+            if entry.get("cleanup_strategy") == "native"
+        ]
+        # Each cache stands alone: one unreadable cache or missing tool never
+        # blocks another.
         for entry in cache_data.get("entries", []):
+            label = entry.get("resource")
+            if entry.get("persistent") or entry.get("cleanup_eligible"):
+                continue
             if entry.get("excluded"):
                 _add_blocker(
+                    report, stage, f"{label}: excluded/protected ({entry.get('error')})"
+                )
+            elif not entry.get("ok"):
+                _add_blocker(report, stage, f"{label}: {entry.get('error')}")
+            elif entry.get("over_budget"):
+                _add_blocker(
                     report,
                     stage,
-                    f"{entry.get('resource')}: excluded/protected ({entry.get('error')})",
+                    f"{label}: {entry.get('size_human')} exceeds the "
+                    f"{entry.get('budget_mib')} MiB {entry['budget_enforcement']} "
+                    "budget: " + "; ".join(entry["cleanup_reasons"]),
                 )
-            elif not entry.get("ok") and entry.get("error"):
-                _add_blocker(
-                    report, stage, f"{entry.get('resource')}: {entry.get('error')}"
-                )
-        native_only = {
-            "entries": [
-                entry
-                for entry in cache_data.get("entries", [])
-                if entry.get("cleanup_strategy") == "native"
-            ]
-        }
         actions = host.plan_cache_actions(
-            native_only, cfg, ctx.runner, critical=critical_host
+            {"entries": native}, cfg, ctx.runner, critical=critical_host
         )
-        for entry in cache_data.get("entries", []):
-            if entry.get("activity_error"):
-                _add_blocker(
-                    report,
-                    stage,
-                    f"{entry.get('resource')}: {entry.get('activity_error')}",
-                )
         actions = [action for action in actions if action.get("action") == "command"]
-        _add_blocker(report, stage, host.HOST_REPORT_ONLY)
         actions.sort(
             key=lambda action: (
                 -(action.get("reclaimable_estimate_bytes") or 0),
@@ -1183,7 +1419,7 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
             except MaintenanceError as exc:
                 return "protected", [str(exc)]
             try:
-                expected = host.native_cache_command(action.get("key"), path, cfg)
+                expected = host.expected_cache_command(action, cfg)
             except MaintenanceError as exc:
                 return "protected", [str(exc)]
             command = action.get("command")
@@ -1193,7 +1429,9 @@ def _revalidate_host_action(ctx: Context, cfg: dict, action: dict, critical: boo
                 or list(command) != expected
             ):
                 return "protected", ["native cache command is not verified"]
-            return "ok", []
+            # The executor repeats this check directly before the command.
+            blocked = host.cache_action_blockers(action, ctx.runner)
+            return ("protected", blocked) if blocked else ("ok", [])
         path = Path(action.get("path") or "")
         root = Path(action.get("root") or "")
         if not path.exists() and not path.is_symlink():
@@ -1409,6 +1647,156 @@ def _prepare_dedicated_docker(
     return fresh, fresh_inv
 
 
+def _remove_anonymous_volume(
+    ctx: Context, cfg: dict, action: dict, store, critical: bool, since
+) -> tuple[str, str, bool]:
+    """Re-prove and remove one anonymous volume by its exact name.
+
+    Returns ``(status, detail, docker_unsafe)``. A problem with this volume
+    skips only this volume; a problem with Docker itself sets
+    ``docker_unsafe`` and ends all Docker work in the sweep.
+    """
+    name = action["resource"]
+    try:
+        ctx.revalidate_docker()
+        ctx.refresh_registry()
+    except MaintenanceError as exc:
+        return "failed", f"Docker revalidation failed: {exc}", True
+    try:
+        snapshot = ctx.refresh_snapshot()
+    except MaintenanceError:
+        # Only a volume that itself names a task needs T3 state, and the
+        # assessment protects such a volume when there is none.
+        snapshot = None
+    fresh_events = {}
+    in_use = []
+
+    def slow_checks(volume):
+        fresh_events.clear()
+        fresh_events.update(read_events(ctx.session, since))
+        if ctx.session.event_generation() != store.event_generation:
+            fresh_events.update(
+                ok=False, error="Docker daemon generation changed since observation"
+            )
+        in_use[:] = host.target_activity(volume.mountpoint or "/")[1]
+        ctx.revalidate_docker()
+
+    try:
+        volume, containers = recheck_unreferenced_volume(
+            ctx.session, ctx.registry, cfg, name, before_references=slow_checks
+        )
+    except MaintenanceError as exc:
+        return "failed", f"Docker revalidation failed: {exc}", True
+    if volume is None:
+        return "skipped", "volume no longer exists", False
+    if not action.get("instance_token") or (
+        volume.instance_token != action["instance_token"]
+    ):
+        return "protected", "volume identity changed since planning", False
+    policy = lifecycle.assess_anonymous_volume(
+        volume,
+        cfg,
+        snapshot,
+        containers=containers,
+        previous=store.resources.get(f"volume:{name}"),
+        daemon_id=ctx.session.daemon_id,
+        activity=fresh_events,
+        critical=critical,
+    )
+    reasons = policy["reasons"] + in_use
+    if reasons:
+        return "protected", "; ".join(reasons), False
+    if ctx.session.event_generation() != store.event_generation:
+        return "failed", "Docker daemon generation changed before removal", True
+    ok, error = remove_volume(ctx.session, name)
+    if ok:
+        return "executed", "", False
+    if "in use" in error.lower():
+        return "protected", "a container began using the volume", False
+    if "no such volume" in error.lower():
+        return "skipped", "volume no longer exists", False
+    return "failed", error or "docker volume rm failed", False
+
+
+# Under critical pressure the normal budget may hold back exactly the space
+# that is needed. Step down, measuring in between, and stop at the target.
+BUILD_CACHE_ESCALATION = (0.5, 0.25, 0.0)
+
+
+def _escalates_build_cache(cfg: dict, critical: bool) -> bool:
+    return bool(
+        critical
+        and cfg.get("host_mode") == "dedicated"
+        and cfg["dedicated"].get("critical_escalate_safe_caches", True)
+    )
+
+
+def _build_cache_passes(cfg: dict, critical: bool) -> list[dict]:
+    """The prune passes in order. Later ones run only if targets are unmet."""
+    if cfg.get("host_mode") != "dedicated":
+        return [
+            {
+                "until_hours": cfg["retention_hours"]["build_cache"],
+                "budget_mib": cfg["build_cache_keep_mib"],
+                "escalate": False,
+            }
+        ]
+    escalates = _escalates_build_cache(cfg, critical)
+    budget = cfg["dedicated"]["buildkit_budget_mib"]
+    passes = [
+        {
+            "until_hours": lifecycle.retention_minutes(
+                cfg, "build_cache", critical=escalates
+            )
+            / 60.0,
+            "budget_mib": budget,
+            "escalate": False,
+        }
+    ]
+    if escalates:
+        for budget_mib in dict.fromkeys(
+            int(budget * share) for share in BUILD_CACHE_ESCALATION
+        ):
+            passes.append(
+                {"until_hours": 0, "budget_mib": budget_mib, "escalate": True}
+            )
+    return passes
+
+
+def _prune_build_cache_passes(
+    ctx: Context, cfg: dict, action: dict, critical: bool, measure, before: dict
+) -> tuple[bool, str, str]:
+    """Run passes until the recovery targets are met. Judge by df, not Docker."""
+    ran = action["passes"] = []
+    commands = []
+    current = before
+    for step in _build_cache_passes(cfg, critical):
+        if step["escalate"]:
+            gate, reasons, _details = _buildkit_gate(
+                ctx, docker_inventory(ctx.session, ctx.registry, cfg)
+            )
+            if not gate:
+                return False, "; ".join(reasons), "; ".join(commands)
+        ok, error, command = prune_build_cache(ctx.session, cfg, **step)
+        commands.append(" ".join(command))
+        after = measure()
+        ran.append(
+            {
+                "command": commands[-1],
+                "budget_mib": step["budget_mib"],
+                "ok": ok,
+                "docker_reported": ctx.session.last_prune_reported,
+                "recovered_kib": storage.reclaimed_kib(current, after),
+            }
+        )
+        if not ok:
+            return False, error, "; ".join(commands)
+        current = after
+        if not after.get("complete") or storage.target_status(after, cfg)["reached"]:
+            break
+    return True, "", "; ".join(commands)
+
+
 def _reassess_stopped_container(
     ctx: Context,
     cfg: dict,
@@ -1524,6 +1912,16 @@ def _record_action_outcome(store, action: dict, result: str, reason: str = "") -
     )
 
 
+def _note_cache_result(action: dict, details: dict) -> None:
+    after = details.get("size_after_kib")
+    if type(after) is not int:
+        return
+    action["size_after_bytes"] = after * 1024
+    action["budget_met"] = after <= (action.get("budget_mib") or 0) * 1024
+    if not action["budget_met"] and action.get("method") == "prune":
+        action["note"] = host.ADVISORY_CACHE_REASONS[action["key"]]
+
+
 def _mark_record_absent(store, action: dict) -> None:
     if store is None or store.load_failed:
         return
@@ -1545,11 +1943,9 @@ def _mark_record_absent(store, action: dict) -> None:
 def status_report(cfg: dict, runner=None) -> dict:
     ctx = Context.build(cfg, runner)
     disk = ctx.measure()
-    store = inventory_mod.ResourceInventory.load()
-    scan = _scan_host_state(
-        ctx, cfg, previous_records=store.resources if not store.load_failed else {}
+    store, scan = _scan_and_observe(
+        ctx, cfg, critical=storage.pressure_status(disk, cfg)["critical"]
     )
-    store = _inventory_for_scan(cfg, scan, persist=False)
     inv = scan["docker_inv"]
     cache_data = scan["cache_data"]
     cache_map = {entry["resource"]: entry for entry in cache_data["entries"]}
@@ -1611,6 +2007,7 @@ def status_report(cfg: dict, runner=None) -> dict:
         },
         "inventory": _inventory_payload(store, scan),
         "lifecycle": _lifecycle_summary(store, scan),
+        **_recovery_sections(cfg, store, scan),
         "reclaimable_by_category": _reclaimable_by_category(store),
         "active_task_protections": _active_task_protections(store, ctx.snapshot),
         "budgets": _budgets(cfg),
@@ -1630,11 +2027,9 @@ def status_report(cfg: dict, runner=None) -> dict:
 def audit_report(cfg: dict, runner=None) -> dict:
     ctx = Context.build(cfg, runner)
     disk = ctx.measure()
-    store = inventory_mod.ResourceInventory.load()
-    scan = _scan_host_state(
-        ctx, cfg, previous_records=store.resources if not store.load_failed else {}
+    store, scan = _scan_and_observe(
+        ctx, cfg, critical=storage.pressure_status(disk, cfg)["critical"]
     )
-    store = _inventory_for_scan(cfg, scan, persist=False)
     inv = scan["docker_inv"]
     cache_data = (
         scan["cache_data"]
@@ -1688,6 +2083,7 @@ def audit_report(cfg: dict, runner=None) -> dict:
         "scratch": scratch,
         "inventory": _inventory_payload(store, scan),
         "lifecycle": _lifecycle_summary(store, scan),
+        **_recovery_sections(cfg, store, scan),
         "reclaimable_by_category": _reclaimable_by_category(store),
         "active_task_protections": _active_task_protections(store, ctx.snapshot),
         "planned_actions": _planned_inventory_actions(store),
@@ -1713,11 +2109,10 @@ def resources_report(cfg: dict, runner=None, use_lock: bool = False) -> dict:
         registry = ctx.registry
         registry_data = registry.to_dict()
         stale = []
-        store = inventory_mod.ResourceInventory.load()
-        scan = _scan_host_state(
-            ctx, cfg, previous_records=store.resources if not store.load_failed else {}
+        disk = ctx.measure()
+        store, scan = _scan_and_observe(
+            ctx, cfg, critical=storage.pressure_status(disk, cfg)["critical"]
         )
-        store = _inventory_for_scan(cfg, scan, persist=False)
         available = ctx.session.readable
         if available:
             inv = scan["docker_inv"]
@@ -1765,6 +2160,7 @@ def resources_report(cfg: dict, runner=None, use_lock: bool = False) -> dict:
             "t3": _snapshot_summary(ctx.snapshot),
             "inventory": _inventory_payload(store, scan),
             "lifecycle": _lifecycle_summary(store, scan),
+            **_recovery_sections(cfg, store, scan),
             "reclaimable_by_category": _reclaimable_by_category(store),
             "active_task_protections": _active_task_protections(store, ctx.snapshot),
             "budgets": _budgets(cfg),
@@ -1871,7 +2267,41 @@ def _finish(
         # delta. Never report invented recovery from an incomplete measurement.
         report["reclaimed_kib"] = 0
         report["reclaimed_human"] = "not measured (incomplete disk measurement)"
+    deficit = storage.recovery_deficit(after, cfg)
+    still = storage.pressure_status(after, cfg)
+    report["recovery"] = {
+        "recovered_kib": report["reclaimed_kib"],
+        "recovered_human": report["reclaimed_human"],
+        "measurement": report["reclaimed_measurement"],
+        "complete": measurement_complete,
+        "needed_before_kib": storage.recovery_deficit(before, cfg)["needed_kib"],
+        "still_needed_kib": deficit["needed_kib"],
+        "still_needed_human": deficit["needed_human"],
+        "filesystems": deficit["filesystems"],
+        "percent_target_met": target["percent_ok"],
+        "min_free_target_met": target["min_free_ok"],
+        "targets_met": target["reached"],
+    }
     maintenance_only = bool(report.get("maintenance_only"))
+    if (
+        not dry_run
+        and not maintenance_only
+        and not target["reached"]
+        and (still["critical"] or still["min_free_pressure"])
+    ):
+        kept = [
+            f"{row['category']} ({row['size_human']})"
+            for row in report.get("remaining_protected") or []
+            if row["size_bytes"]
+        ][:3]
+        report["unresolved_pressure"] = (
+            f"CRITICAL: cleanup could not resolve disk pressure; {after.get('path')} "
+            f"is at {after.get('percent')}% with {after.get('available_human')} free "
+            f"and {deficit['needed_human']} more must be freed to reach "
+            f"{cfg['target_threshold']}% and {cfg['min_free_gib']} GiB free"
+            + (f"; largest kept: {', '.join(kept)}" if kept else "")
+        )
+        report["warnings"].append(report["unresolved_pressure"])
     if dry_run:
         report["command_result"] = "dry-run"
         report["recovery_result"] = "not-attempted"
@@ -2104,6 +2534,14 @@ def cleanup(
     use_lock: bool = True,
     ctx: Context | None = None,
 ) -> dict:
+    if automatic:
+        cfg = {
+            **cfg,
+            "dedicated": {
+                **cfg["dedicated"],
+                "allow_unsynchronized_container_stop": False,
+            },
+        }
     handle = None
     if use_lock:
         handle = reporting.acquire_lock()
@@ -2216,8 +2654,7 @@ def cleanup(
 
         critical = bool(pressure["critical"])
         store = inventory_mod.ResourceInventory.load()
-        previous = store.resources if not store.load_failed else {}
-        scan = _scan_host_state(ctx, cfg, critical=critical, previous_records=previous)
+        scan = _scan_host_state(ctx, cfg, critical=critical, store=store)
         _observe_scan(store, scan, persist=False)
         if store.load_failed:
             for warning in store.warnings:
@@ -2312,34 +2749,23 @@ def cleanup(
                         },
                     )
                     continue
-                if dedicated_mode:
-                    build_retention = lifecycle.retention_minutes(
-                        cfg,
-                        "build_cache",
-                        critical=bool(
-                            critical
-                            and cfg.get("dedicated", {}).get(
-                                "critical_escalate_safe_caches", True
-                            )
-                        ),
+                first, *escalation = [
+                    " ".join(
+                        build_prune_command(
+                            step["until_hours"],
+                            step["budget_mib"],
+                            escalate=step["escalate"],
+                        )
                     )
-                    command = (
-                        f"docker buildx prune --force --filter until="
-                        f"{build_retention / 60:g}h "
-                        f"--max-used-space {cfg['dedicated']['buildkit_budget_mib']}MiB"
-                    )
-                else:
-                    command = (
-                        f"docker buildx prune --force --filter until="
-                        f"{cfg['retention_hours']['build_cache']}h "
-                        f"--max-used-space {cfg['build_cache_keep_mib']}MiB"
-                    )
+                    for step in _build_cache_passes(cfg, critical)
+                ]
                 _append_action(
                     report,
                     {
                         "stage": stage,
                         "status": "planned",
-                        "command": command,
+                        "command": first,
+                        "if_targets_still_unmet": escalation,
                         "host_wide": True,
                         "ownership_scoped": False,
                         "builder": details,
@@ -2349,19 +2775,21 @@ def cleanup(
                 )
             elif stage == "uv-cache":
                 uv = caches.uv_cache_inventory(ctx.runner, cfg)
-                if not uv.get("ok"):
+                if not uv.get("ok") or not uv.get("tool"):
                     _append_action(
                         report,
                         {
                             "stage": stage,
                             "status": "skipped",
-                            "reasons": [uv.get("error", "uv cache unavailable")],
+                            "reasons": [uv.get("error") or "uv is not installed"],
                         },
                     )
                     continue
                 path = Path(uv["path"])
                 try:
-                    uv_command = host.native_cache_command("uv", path, cfg)
+                    uv_command = host.native_cache_command(
+                        "uv", path, cfg, tool=uv["tool"]
+                    )
                     if not path.is_dir():
                         raise MaintenanceError("uv cache directory does not exist")
                     token = _lstat_token("path", path)
@@ -2378,6 +2806,10 @@ def cleanup(
                         "status": "planned",
                         "kind": "cache",
                         "key": "uv",
+                        "tool": uv_command[0],
+                        "tool_identity": caches.executable_identity(
+                            Path(uv_command[0])
+                        ),
                         "action": "command",
                         "path": str(path),
                         "instance_token": token,
@@ -2389,6 +2821,7 @@ def cleanup(
         # Execute only after the complete plan exists. This keeps dry-run
         # strictly non-mutating and gives the report a stable plan.
         docker_blocked = False
+        scan_started = parse_timestamp(scan["started_at"])
         for action in list(report["planned"]):
             if action.get("status") != "planned":
                 continue
@@ -2429,6 +2862,52 @@ def cleanup(
                 _record_action_outcome(
                     store, action, "skipped", "earlier Docker revalidation failure"
                 )
+                continue
+
+            if stage == ANONYMOUS_STAGE:
+                current, stop = _measure_or_stop(ctx, report, measure)
+                if stop:
+                    recovery_blocked = True
+                    status, detail = "failed", "disk recheck failed before operation"
+                else:
+                    target = storage.target_status(current, cfg)
+                    if pressure_mode and target["reached"]:
+                        status, detail = (
+                            "skipped",
+                            "recovery target met before operation",
+                        )
+                    else:
+                        status, detail, docker_blocked = _remove_anonymous_volume(
+                            ctx, cfg, action, store, critical, scan_started
+                        )
+                action["status"] = status
+                report["planned"].remove(action)
+                _record_action_outcome(store, action, status, detail)
+                if status == "executed":
+                    report["executed"].append(action)
+                    _mark_record_absent(store, action)
+                elif status == "failed":
+                    action["error"] = detail
+                    report["failed"].append(action)
+                    report["failures"].append(f"{stage}: {detail}")
+                else:
+                    action["reasons"] = [detail]
+                    report["skipped"].append(action)
+                if recovery_blocked:
+                    break
+                before_action = current
+                if not recheck_after_nonmutation():
+                    break
+                if status == "executed":
+                    action["recovered_kib"] = storage.reclaimed_kib(
+                        before_action, current
+                    )
+                if not current.get("complete", False):
+                    report["failures"].append(
+                        f"disk recheck after {stage} is incomplete"
+                    )
+                    recovery_blocked = True
+                    break
                 continue
 
             fresh = None
@@ -2857,6 +3336,7 @@ def cleanup(
                     continue
 
             ok = False
+            busy = False
             error = ""
             command = action.get("command")
             try:
@@ -2875,9 +3355,11 @@ def cleanup(
                 elif stage in DEDICATED_HOST_STAGES:
                     kind = action.get("kind")
                     if kind == "cache" and action.get("action") == "command":
-                        ok, error, _details = host.execute_cache_action(
+                        ok, error, details = host.execute_cache_action(
                             action, cfg, ctx.runner
                         )
+                        _note_cache_result(action, details)
+                        busy = bool(details.get("busy"))
                     else:
                         error = host.HOST_REPORT_ONLY
                 elif stage == "owned-containers":
@@ -2887,31 +3369,16 @@ def cleanup(
                 elif stage == "owned-images":
                     ok, error = remove_image(ctx.session, fresh.id)
                 elif stage == "docker-build-cache":
-                    if dedicated_mode:
-                        build_retention = lifecycle.retention_minutes(
-                            cfg,
-                            "build_cache",
-                            critical=bool(
-                                critical
-                                and cfg.get("dedicated", {}).get(
-                                    "critical_escalate_safe_caches", True
-                                )
-                            ),
-                        )
-                        ok, error, command_args = prune_build_cache(
-                            ctx.session,
-                            cfg,
-                            until_hours=build_retention / 60.0,
-                            budget_mib=cfg["dedicated"]["buildkit_budget_mib"],
-                        )
-                    else:
-                        ok, error, command_args = prune_build_cache(ctx.session, cfg)
-                    command = " ".join(command_args) if command_args else command
+                    ok, error, command = _prune_build_cache_passes(
+                        ctx, cfg, action, critical, measure, current
+                    )
+                    action["command"] = command or action["command"]
                 elif stage == "uv-cache":
                     ok, error, details = host.execute_cache_action(
                         action, cfg, ctx.runner
                     )
                     command = details.get("command", command)
+                    busy = bool(details.get("busy"))
                 else:
                     error = f"unknown stage {stage}"
             except MaintenanceError as exc:
@@ -2958,6 +3425,11 @@ def cleanup(
                     "runtime",
                 }:
                     _mark_record_absent(store, action)
+            elif busy:
+                # Someone is using the cache. That is expected; try next sweep.
+                action["status"] = "protected"
+                action["reasons"] = [error or "cache is in use"]
+                _record_action_outcome(store, action, "protected", error)
             else:
                 action["status"] = "failed"
                 action["error"] = error
@@ -2966,7 +3438,13 @@ def cleanup(
                     store, action, "failed", error or "operation failed"
                 )
             report["planned"].remove(action)
-            (report["executed"] if ok else report["failed"]).append(action)
+            (
+                report["executed"]
+                if ok
+                else report["skipped"]
+                if busy
+                else report["failed"]
+            ).append(action)
             try:
                 after = measure()
             except (MaintenanceError, OSError, ValueError) as exc:
@@ -2981,6 +3459,7 @@ def cleanup(
                 "percent": after.get("percent"),
                 "available": after.get("available_human"),
             }
+            action["recovered_kib"] = storage.reclaimed_kib(current, after)
             current = after
             target = storage.target_status(current, cfg)
             if pressure_mode and target["reached"]:
@@ -3019,6 +3498,7 @@ def cleanup(
                     report["warnings"].append(
                         f"could not persist inventory state: {exc}"
                     )
+            _record_provenance_events(cfg, scan, report["warnings"])
             _decorate_inventory_report(report, ctx, cfg, store, scan)
         # Always attempt a final measurement; if it fails keep the last known
         # state but never claim recovery.
@@ -3114,7 +3594,11 @@ def _monitor(cfg: dict, runner=None) -> int:
                 "failures": result.get("failures", []),
                 "report": result.get("report_path"),
                 "blockers": result.get("blockers", {}),
+                "recovery": result.get("recovery"),
+                "unresolved_pressure": result.get("unresolved_pressure"),
             }
+            for key in ("anonymous_volumes", "cache_budgets", "remaining_protected"):
+                output[key] = result.get(key)
             output["inventory"] = result.get("inventory")
             output["reclaimable_by_category"] = result.get(
                 "reclaimable_by_category", {}

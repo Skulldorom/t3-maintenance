@@ -15,7 +15,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .registry import OwnershipRecord, Registry, validate_identity
-from .util import MaintenanceError, age_hours, failure, run, utcnow
+from .util import (
+    MaintenanceError,
+    age_hours,
+    canonical_path,
+    failure,
+    paths_overlap,
+    run,
+    utcnow,
+)
 
 BUILTIN_NETWORKS = {"bridge", "host", "none"}
 PROTECTED_ROLES = {
@@ -32,6 +40,13 @@ PROTECTED_ROLES = {
 }
 DOCKERD_BINARY = Path("/usr/bin/dockerd")
 SAFE_DAEMON_ID = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
+# Docker sets this label itself when it creates a volume without a name.
+ANONYMOUS_VOLUME_LABEL = "com.docker.volume.anonymous"
+GENERATED_VOLUME_NAME = re.compile(r"^[0-9a-f]{64}$")
+# The daemon keeps only this many events in memory; a full window may have
+# dropped older ones.
+DOCKER_EVENT_BUFFER = 256
+INVENTORY_ATTEMPTS = 3
 
 
 class DockerError(MaintenanceError):
@@ -268,6 +283,7 @@ class DockerSession:
     peer_reason: str = ""
     peer_checker: object = None
     errors: list[str] = field(default_factory=list)
+    last_prune_reported: str | None = None
 
     def __post_init__(self):
         self.runner = self.runner or run
@@ -315,6 +331,24 @@ class DockerSession:
             return self.status()
         self.verified = True
         return self.status()
+
+    def event_generation(self, *, peer_reason=None) -> str | None:
+        """Docker's info ID survives restarts; its verified process does not."""
+        match = re.fullmatch(
+            r"verified native local dockerd process (\d+)",
+            peer_reason or self.peer_reason,
+        )
+        if not self.verified or not match:
+            return None
+        pid = match[1]
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            if not boot or fields[0] in {"Z", "X"}:
+                return None
+            return f"{self.endpoint}|{self.daemon_id}|{boot}|{pid}|{int(fields[19])}"
+        except (OSError, IndexError, ValueError):
+            return None
 
     def _allowed_endpoints(self) -> set[str]:
         result = set()
@@ -412,6 +446,11 @@ class DockerSession:
                 "Docker socket locality could not be re-verified before mutation: "
                 f"{reason}"
             )
+        if (
+            reason != self.peer_reason
+            and self.event_generation(peer_reason=reason) != self.event_generation()
+        ):
+            raise DockerError("Docker daemon process changed since verification")
         return info
 
     def _endpoint(self) -> str:
@@ -820,6 +859,22 @@ class Container:
     auto_remove: bool = False
     named_volume_mounts: set[str] = field(default_factory=set)
 
+    def mounts_complete(self) -> bool:
+        """False when any mount cannot be mapped to a volume name or path."""
+        for mount in self.mounts:
+            if not isinstance(mount, dict):
+                return False
+            kind = mount.get("Type")
+            if kind == "volume":
+                if not isinstance(mount.get("Name"), str) or not mount["Name"]:
+                    return False
+            elif kind == "bind":
+                if not str(mount.get("Source") or "").startswith("/"):
+                    return False
+            elif not isinstance(kind, str) or not kind:
+                return False
+        return True
+
     def to_dict(self) -> dict:
         return {
             "id": self.id,
@@ -904,10 +959,13 @@ class Volume:
     anonymous: bool
     ownership: Ownership | None = None
     age_hours: float | None = None
-    size_bytes: None = None
-    size_reason: str = "not measured: mountpoint probing is intentionally disabled"
+    size_bytes: int | None = None
+    size_reason: str = "not measured: Docker disk usage was not available"
     instance_token: str | None = None
     driver_options: dict | None = None
+    scope: str | None = None
+    mountpoint: str | None = None
+    uncertain_bind_references: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -921,8 +979,7 @@ class Volume:
             "unused": not self.attached,
             "ownership": self.ownership.to_dict() if self.ownership else None,
             "size_bytes": self.size_bytes,
-            "size_reason": self.size_reason,
-            "report_only": True,
+            "size_reason": None if self.size_bytes is not None else self.size_reason,
             "instance_token": self.instance_token,
         }
 
@@ -1112,18 +1169,51 @@ def inspect_images(
     return result
 
 
-def inspect_volumes(
-    session: DockerSession, registry: Registry, cfg: dict, containers: list[Container]
-) -> list[Volume]:
-    names = _ids(session, ["docker", "volume", "ls", "-q"])
-    attached_by_volume: dict[str, list[str]] = {}
+def attach_references(volumes: list[Volume], containers: list[Container]) -> None:
+    """Record every container, running or not, that references each volume."""
+    by_name: dict[str, set[str]] = {}
+    bind_sources: list[tuple[Path | None, str]] = []
     for container in containers:
+        for name in container.named_volume_mounts:
+            by_name.setdefault(name, set()).add(container.id)
         for mount in container.mounts:
             if not isinstance(mount, dict):
                 continue
             name = mount.get("Name") or mount.get("Source")
             if isinstance(name, str):
-                attached_by_volume.setdefault(name, []).append(container.id)
+                by_name.setdefault(name, set()).add(container.id)
+            source = mount.get("Source")
+            if mount.get("Type") == "bind":
+                try:
+                    resolved = canonical_path(source)
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    resolved = None
+                bind_sources.append((resolved, container.id))
+    for volume in volumes:
+        attached = set(by_name.get(volume.name, set()))
+        volume.uncertain_bind_references = False
+        if bind_sources:
+            try:
+                root = canonical_path(volume.mountpoint)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                root = None
+            for source, container_id in bind_sources:
+                try:
+                    if source is None or root is None:
+                        raise ValueError("bind path could not be resolved")
+                    overlaps = paths_overlap(root, source)
+                except (OSError, ValueError):
+                    volume.uncertain_bind_references = True
+                    overlaps = True
+                if overlaps:
+                    attached.add(container_id)
+        volume.attached = sorted(attached)
+
+
+def inspect_volumes(
+    session: DockerSession, registry: Registry, cfg: dict, containers: list[Container]
+) -> list[Volume]:
+    names = _ids(session, ["docker", "volume", "ls", "-q"])
     result = []
     for raw in _json_inspect(session, "volume", names) if names else []:
         name = raw.get("Name")
@@ -1135,9 +1225,15 @@ def inspect_volumes(
             driver=str(raw.get("Driver") or ""),
             created=raw.get("CreatedAt"),
             labels=labels,
-            attached=sorted(set(attached_by_volume.get(name, []))),
-            anonymous=labels.get("com.docker.volume.anonymous") is not None,
+            attached=[],
+            anonymous=labels.get(ANONYMOUS_VOLUME_LABEL) is not None,
             driver_options=raw.get("Options"),
+            scope=raw.get("Scope") if isinstance(raw.get("Scope"), str) else None,
+            mountpoint=(
+                raw.get("Mountpoint")
+                if isinstance(raw.get("Mountpoint"), str)
+                else None
+            ),
         )
         item.age_hours = age_hours(item.created)
         item.instance_token = instance_token("volume", raw)
@@ -1151,10 +1247,172 @@ def inspect_volumes(
             live_instance_token=item.instance_token,
         )
         result.append(item)
+    attach_references(result, containers)
     return result
 
 
+def anonymous_volume_problems(volume: Volume) -> list[str]:
+    """Why Docker's own metadata does not prove a plain anonymous volume.
+
+    The generated-looking name alone proves nothing: the daemon's label, the
+    name, the driver, the options, the scope and the mountpoint must all agree.
+    """
+    if not volume.anonymous:
+        if GENERATED_VOLUME_NAME.match(volume.name):
+            return [
+                "volume has a generated-looking name but lacks Docker's "
+                "anonymous-volume label"
+            ]
+        return ["named volume; anonymous volume cleanup never applies"]
+    problems = []
+    if not GENERATED_VOLUME_NAME.match(volume.name):
+        problems.append(
+            "volume carries Docker's anonymous label but has an explicit name"
+        )
+    if volume.driver != "local":
+        problems.append(f"volume uses non-local or unknown driver {volume.driver!r}")
+    if volume.driver_options not in (None, {}):
+        problems.append(
+            "volume uses custom driver options; backing storage is unverified"
+        )
+    if volume.scope != "local":
+        problems.append(f"volume scope {volume.scope!r} is not local")
+    if not volume.mountpoint or not volume.mountpoint.endswith(
+        f"/volumes/{volume.name}/_data"
+    ):
+        problems.append("volume mountpoint is missing or unexpected")
+    if volume.instance_token is None:
+        problems.append("volume instance identity is unavailable")
+    return problems
+
+
+def parse_docker_size(value) -> int | None:
+    """Parse Docker's decimal human sizes such as ``164.3MB``."""
+    match = re.fullmatch(
+        r"\s*([0-9]+(?:\.[0-9]+)?)\s*([kKMGTP]?)(i?)B\s*", str(value or "")
+    )
+    if not match:
+        return None
+    number, unit, binary = match.groups()
+    power = " KMGTP".index(unit.upper()) if unit else 0
+    return int(float(number) * (1024 if binary else 1000) ** power)
+
+
+def disk_usage(session: DockerSession) -> dict:
+    """Informational sizes as Docker reports them; never deletion evidence."""
+    result = {"ok": False, "error": None, "volumes": {}, "build_cache_bytes": None}
+    if not session.readable:
+        result["error"] = "Docker endpoint is not readable"
+        return result
+    proc = session.call(
+        ["docker", "system", "df", "-v", "--format", "{{json .}}"], timeout=300
+    )
+    if proc.returncode != 0:
+        result["error"] = f"docker system df failed: {failure(proc)}"
+        return result
+    try:
+        raw = json.loads(proc.stdout)
+        volumes = raw.get("Volumes") or []
+        cache = raw.get("BuildCache") or []
+        for item in volumes:
+            size = parse_docker_size(item.get("Size"))
+            if size is not None and isinstance(item.get("Name"), str):
+                result["volumes"][item["Name"]] = size
+        result["build_cache_bytes"] = sum(
+            parse_docker_size(item.get("Size")) or 0
+            for item in cache
+            if str(item.get("Shared")).lower() != "true"
+        )
+    except (ValueError, AttributeError, TypeError) as exc:
+        result["error"] = f"docker system df returned malformed data: {exc}"
+        return result
+    result["ok"] = True
+    return result
+
+
+def recent_events(session: DockerSession, since, *, until=None) -> dict:
+    """Read the daemon's buffered events since ``since`` without following.
+
+    ``volume_activity`` maps volume names to their latest use. It exposes a
+    volume that was mounted and released between two maintenance sweeps.
+    """
+    result = {
+        "ok": True,
+        "error": None,
+        "lines": [],
+        "volume_activity": {},
+        "possibly_truncated": False,
+    }
+    if since is None:
+        return result
+    # One second of overlap: the CLI filter has whole-second granularity.
+    start = int(since.timestamp()) - 1
+    # Keep fractional seconds so Docker includes events from the current second.
+    end = (until or utcnow()).isoformat()
+    proc = session.call(
+        [
+            "docker",
+            "events",
+            "--since",
+            str(start),
+            "--until",
+            end,
+            "--format",
+            "{{json .}}",
+        ],
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        result.update(ok=False, error=f"docker events failed: {failure(proc)}")
+        return result
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result["lines"] = lines
+    result["possibly_truncated"] = len(lines) >= DOCKER_EVENT_BUFFER
+    for line in lines:
+        try:
+            event = json.loads(line)
+            kind = event.get("Type")
+            if (
+                not isinstance(kind, str)
+                or type(event.get("timeNano")) is not int
+                or not 0 < event["timeNano"] <= 2**63 - 1
+            ):
+                raise ValueError("event lacks type or time")
+            action = event.get("Action")
+            name = (event.get("Actor") or {}).get("ID")
+            nanos = event.get("timeNano")
+            if kind != "volume" or action not in {"create", "mount", "unmount"}:
+                continue
+            if not isinstance(name, str) or type(nanos) is not int:
+                raise ValueError("volume event lacks identity or time")
+        except (ValueError, AttributeError) as exc:
+            result.update(ok=False, error=f"docker events are malformed: {exc}")
+            return result
+        seconds = nanos / 1e9
+        previous = result["volume_activity"].get(name, 0.0)
+        result["volume_activity"][name] = max(previous, seconds)
+    return result
+
+
+def _vanished(exc: Exception) -> bool:
+    return "no such" in str(exc).lower()
+
+
 def inventory(session: DockerSession, registry: Registry, cfg: dict) -> Inventory:
+    """Read a complete inventory, retrying when a resource vanishes mid-read.
+
+    Test containers come and go between ``ls`` and ``inspect``. A retry starts
+    from scratch; a partial result is never returned.
+    """
+    result = Inventory(ok=False, error="Docker inventory was not attempted")
+    for _attempt in range(INVENTORY_ATTEMPTS):
+        result = _inventory_once(session, registry, cfg)
+        if result.ok or not _vanished(result.error or ""):
+            break
+    return result
+
+
+def _inventory_once(session: DockerSession, registry: Registry, cfg: dict) -> Inventory:
     if not session.readable:
         return Inventory(
             ok=False,
@@ -1216,6 +1474,41 @@ def recheck_volume(
         if item.name == name:
             return item
     raise DockerError(f"volume {name} disappeared after inventory")
+
+
+def recheck_unreferenced_volume(
+    session: DockerSession,
+    registry: Registry,
+    cfg: dict,
+    name: str,
+    before_references=None,
+) -> tuple[Volume | None, list[Container]]:
+    """Freshly read one volume and then, last of all, every container.
+
+    Containers are read last so that the reference check is the final evidence
+    before removal. ``before_references`` runs slower checks ahead of it.
+    """
+    for attempt in range(INVENTORY_ATTEMPTS):
+        try:
+            volume = next(
+                (
+                    item
+                    for item in inspect_volumes(session, registry, cfg, [])
+                    if item.name == name
+                ),
+                None,
+            )
+            if volume is None:
+                return None, []
+            if before_references is not None:
+                before_references(volume)
+            containers = inspect_containers(session, registry, cfg)
+            attach_references([volume], containers)
+            return volume, containers
+        except DockerError as exc:
+            if not _vanished(exc) or attempt == INVENTORY_ATTEMPTS - 1:
+                raise
+    raise DockerError(f"volume {name} could not be re-inspected")
 
 
 def protected_reasons(
@@ -1501,7 +1794,15 @@ def prune_build_cache(
     *,
     until_hours: float | None = None,
     budget_mib: int | None = None,
+    escalate: bool = False,
 ) -> tuple[bool, str, list]:
+    """Prune unused build cache down to a budget.
+
+    BuildKit skips records that a running build holds, whatever the flags.
+    ``escalate`` is for critical pressure on dedicated hosts: it ignores the
+    age filter, and a budget of zero also includes internal/frontend records.
+    """
+    session.last_prune_reported = None
     error = _require_verified(session)
     if error:
         return False, error, []
@@ -1510,6 +1811,8 @@ def prune_build_cache(
         return False, "host-wide BuildKit pruning is not explicitly enabled", []
     if dedicated and not cfg.get("capabilities", {}).get("buildkit", True):
         return False, "capability 'buildkit' is disabled in configuration", []
+    if escalate and not dedicated:
+        return False, "build cache escalation requires dedicated host mode", []
     ok, reason, _details = verify_buildx_builder(session)
     if not ok:
         return False, reason, []
@@ -1533,21 +1836,24 @@ def prune_build_cache(
             if dedicated
             else cfg["build_cache_keep_mib"]
         )
-    retention_text = (
-        f"{int(retention)}h" if float(retention).is_integer() else f"{retention}h"
-    )
-    command = [
-        "docker",
-        "buildx",
-        "prune",
-        "--force",
-        "--filter",
-        f"until={retention_text}",
-        "--max-used-space",
-        f"{keep}MiB",
-        "--builder",
-        "default",
-    ]
+    command = build_prune_command(retention, keep, escalate=escalate)
     session.assert_daemon_identity()
     proc = _buildx_call(session, command, timeout=1800)
+    reported = re.findall(r"^Total:\s*(\S+)", proc.stdout or "", re.MULTILINE)
+    session.last_prune_reported = reported[-1] if reported else None
     return proc.returncode == 0, failure(proc) if proc.returncode else "", command
+
+
+def build_prune_command(
+    until_hours: float, budget_mib: int, *, escalate: bool = False
+) -> list[str]:
+    command = ["docker", "buildx", "prune", "--force"]
+    if not escalate:
+        hours = float(until_hours)
+        text = f"{int(hours)}h" if hours.is_integer() else f"{hours}h"
+        command += ["--filter", f"until={text}"]
+    elif budget_mib <= 0:
+        command.append("--all")
+    if budget_mib > 0 or not escalate:
+        command += ["--max-used-space", f"{budget_mib}MiB"]
+    return command + ["--builder", "default"]

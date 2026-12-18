@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import config
-from .docker import BUILTIN_NETWORKS, PROTECTED_ROLES
+from .docker import (
+    ANONYMOUS_VOLUME_LABEL,
+    BUILTIN_NETWORKS,
+    PROTECTED_ROLES,
+    anonymous_volume_problems,
+)
 from .inventory import exclusion_match
 from .provenance import PROVENANCE_LABEL, VALID_PROVENANCE
-from .util import age_hours, is_within, parse_timestamp, utcnow
+from .util import (
+    age_hours,
+    canonical_path,
+    is_within,
+    iso,
+    parse_timestamp,
+    paths_overlap,
+    utcnow,
+)
 
 DISPOSABLE_ROLES = {
     "ci",
@@ -52,6 +66,8 @@ def _dedupe(values):
 
 
 _REASON_CATEGORY_PATTERNS = (
+    ("stage_disabled", ("cleanup is disabled; enable",)),
+    ("retention", ("volume observed unused for",)),
     (
         "task_activity",
         ("task protection", "task completed too recently", "task is still live"),
@@ -853,6 +869,8 @@ def _volume_explicit(volume, cfg: dict, snapshot, *, critical: bool = False) -> 
     exclusion = exclusion_match("volume", volume.name, volume.name, cfg)
     if exclusion:
         reasons.append(exclusion)
+    if volume.mountpoint:
+        reasons.extend(volume_path_protections(volume.mountpoint, cfg))
     if volume.driver != "local":
         reasons.append(f"volume uses non-local or unknown driver {volume.driver!r}")
     if volume.driver_options not in (None, {}):
@@ -1108,7 +1126,8 @@ def assess_volume(
             "anonymous": bool(volume.anonymous),
             "role": role,
             "size_bytes": volume.size_bytes,
-            "reclaimable_estimate_bytes": None,
+            "reclaimable_estimate_bytes": volume.size_bytes,
+            "cleanup_stage": "disposable-volumes",
             "last_activity_at": created,
             "last_activity_source": "docker_volume_created",
             "references": references,
@@ -1133,6 +1152,251 @@ def assess_volume(
         },
         reasons,
     )
+
+
+ANONYMOUS_STAGE = "anonymous-volumes"
+# Labels that describe where an anonymous volume came from, not who keeps it.
+NEUTRAL_VOLUME_LABEL_PREFIXES = ("org.testcontainers",)
+
+
+def _same_tracked_instance(volume, previous, daemon_id) -> bool:
+    """The stored record describes this exact volume on this exact daemon."""
+    details = previous.get("details") if isinstance(previous, dict) else None
+    return bool(
+        isinstance(details, dict)
+        and previous.get("present") is True
+        and daemon_id
+        and details.get("daemon_id") == daemon_id
+        and volume.instance_token
+        and previous.get("instance_token") == volume.instance_token
+    )
+
+
+def track_unreferenced(
+    volume, previous, *, daemon_id=None, last_activity: float | None = None, now=None
+):
+    """When this volume was first reliably observed without any reference.
+
+    Creation time is never used. The clock restarts whenever the volume is
+    attached, recreated, seen on another daemon, missing from a scan, or was
+    mounted and released between two scans.
+    """
+    now = now or utcnow()
+    if volume.attached or not daemon_id or not volume.instance_token:
+        return None
+    if not _same_tracked_instance(volume, previous, daemon_id):
+        return now
+    since = parse_timestamp(previous["details"].get("unreferenced_since"))
+    first = parse_timestamp(previous.get("first_seen_at"))
+    last = parse_timestamp(previous.get("last_seen_at"))
+    if not (first and since and last and first <= since <= last <= now):
+        return now
+    if last_activity is not None and last_activity > since.timestamp():
+        return now
+    return since
+
+
+def volume_path_protections(mountpoint, cfg, *, require_existing=False):
+    reasons = []
+    try:
+        target = canonical_path(mountpoint, missing_ok=not require_existing)
+        if require_existing and not target.is_dir():
+            raise ValueError("volume mountpoint is not a directory")
+        for raw in cfg.get("protected_paths", []):
+            if paths_overlap(target, canonical_path(raw, missing_ok=True)):
+                reasons.append(f"volume overlaps configured protected path {raw!r}")
+        for raw in cfg.get("exclusions", {}).get("paths", []):
+            # A wildcard can match a descendant. Its literal directory prefix
+            # bounds the part of the tree where a match could occur.
+            literal = re.split(r"[?*\[]", raw, maxsplit=1)[0]
+            candidate = Path(literal)
+            if literal != raw and not literal.endswith("/"):
+                candidate = candidate.parent
+            if paths_overlap(target, canonical_path(candidate, missing_ok=True)):
+                reasons.append(f"volume overlaps configured excluded path rule {raw!r}")
+    except (OSError, RuntimeError, ValueError):
+        reasons.append(
+            "volume mountpoint or configured path identity could not be verified"
+        )
+    return reasons
+
+
+def assess_anonymous_volume(
+    volume,
+    cfg: dict,
+    snapshot,
+    *,
+    containers=(),
+    previous: dict | None = None,
+    daemon_id: str | None = None,
+    activity: dict | None = None,
+    critical: bool = False,
+    now=None,
+) -> dict:
+    """Decide the dedicated-host policy for an unreferenced anonymous volume.
+
+    Task attribution is not required and other live tasks are irrelevant. An
+    explicit task or ownership mark on the volume itself is still honoured.
+    ``activity`` is ``docker.recent_events`` output for the time since the
+    previous scan.
+    """
+    now = now or utcnow()
+    activity = activity or {"ok": True, "volume_activity": {}}
+    truncated = activity.get("possibly_truncated", False)
+    since = track_unreferenced(
+        volume,
+        None
+        if truncated or activity.get("continuity_reset") or not activity["ok"]
+        else previous,
+        daemon_id=daemon_id,
+        last_activity=activity["volume_activity"].get(volume.name),
+        now=now,
+    )
+    mounts_incomplete = any(not container.mounts_complete() for container in containers)
+    if mounts_incomplete or not activity["ok"]:
+        since = None
+    reasons = []
+    if cfg.get("host_mode") != "dedicated":
+        reasons.append("anonymous volume cleanup requires host_mode='dedicated'")
+    elif not cfg["automatic_stages"].get(ANONYMOUS_STAGE):
+        reasons.append(
+            f"anonymous volume cleanup is disabled; enable the {ANONYMOUS_STAGE} stage"
+        )
+    if not cfg.get("capabilities", {}).get("docker", True):
+        reasons.append("capability 'docker' is disabled in configuration")
+    if not daemon_id:
+        reasons.append("Docker daemon locality is unverified")
+    reasons.extend(anonymous_volume_problems(volume))
+    prefix = cfg["ownership"]["label_prefix"]
+    custom = sorted(
+        key
+        for key in volume.labels or {}
+        if key != ANONYMOUS_VOLUME_LABEL
+        and not key.startswith((f"{prefix}.", *NEUTRAL_VOLUME_LABEL_PREFIXES))
+    )
+    if custom:
+        reasons.append("volume carries custom labels; it was created deliberately")
+    marks = _association_from_labels(volume, cfg, snapshot, kind="volume")
+    reasons.extend(marks["reasons"])
+    if marks["task_id"] and not marks["reasons"]:
+        ok, proof, _grace = task_proof(
+            snapshot, cfg, marks["task_id"], critical=critical
+        )
+        if not ok:
+            reasons.append(proof)
+    exclusion = exclusion_match("volume", volume.name, volume.name, cfg)
+    if exclusion:
+        reasons.append(exclusion)
+    if volume.mountpoint:
+        reasons.extend(
+            volume_path_protections(volume.mountpoint, cfg, require_existing=True)
+        )
+    if volume.uncertain_bind_references:
+        reasons.append("bind mount path identity could not be verified")
+    if volume.attached:
+        reasons.append("volume is still referenced by a container")
+    if mounts_incomplete:
+        reasons.append(
+            "a container has unreadable mount metadata; volume references "
+            "are incomplete"
+        )
+    if truncated:
+        reasons.append(
+            "Docker event history may be truncated; unused retention restarted"
+        )
+    if not activity["ok"]:
+        reasons.append(
+            "recent Docker volume activity could not be verified: "
+            + str(activity.get("error") or "events unavailable")
+        )
+    retention = retention_minutes(cfg, "anonymous_volumes", critical=critical)
+    unused = None
+    if since is not None:
+        unused = max(0.0, (now - since).total_seconds() / 60.0)
+        if unused < retention:
+            reasons.append(
+                f"volume observed unused for {unused:.1f}m, below "
+                f"{retention}m anonymous retention"
+            )
+    elif not volume.attached:
+        reasons.append("the time the volume became unused is unknown")
+    reasons = _dedupe(reasons)
+    return {
+        "eligible": not reasons,
+        "reasons": reasons,
+        "task_id": marks["task_id"],
+        "unreferenced_since": iso(since) if since else None,
+        "unused_minutes": unused,
+        "retention_minutes": retention,
+        # Only the retention clock stands between this volume and removal.
+        "waiting": bool(reasons)
+        and all(item.startswith("volume observed unused for") for item in reasons),
+    }
+
+
+def _last_user(volume, previous, containers: dict, daemon_id) -> dict:
+    """Which container last used a volume. Evidence for people, never for deletion.
+
+    Docker does not copy container labels to volumes that an image's VOLUME
+    declaration creates, so this is lost once the container is gone unless it
+    is carried over here.
+    """
+    for container_id in volume.attached:
+        item = containers.get(container_id)
+        if item:
+            return {
+                "container": item.get("name"),
+                "task_id": item.get("task_id"),
+            }
+    if _same_tracked_instance(volume, previous, daemon_id):
+        last = previous["details"].get("last_user")
+        if isinstance(last, dict):
+            return last
+    return {}
+
+
+def _apply_anonymous_policy(result: dict, policy: dict, volume) -> None:
+    """Merge the anonymous policy into the general volume assessment."""
+    result["unreferenced_since"] = policy["unreferenced_since"]
+    if not volume.anonymous:
+        return
+    if volume.attached:
+        if not result["cleanup_eligible"]:
+            reasons = _dedupe([*result["protected_reasons"], *policy["reasons"]])
+            result["protected_reasons"] = reasons
+            result["cleanup_reason"] = "; ".join(reasons)
+            _with_categories(result, reasons)
+        return
+    result["anonymous_policy"] = policy
+    if policy["eligible"]:
+        result.update(
+            cleanup_eligible=True,
+            cleanup_stage=ANONYMOUS_STAGE,
+            task_id=policy["task_id"],
+            association_source="anonymous_policy",
+            association_evidence=(
+                "Docker-anonymous volume with no container reference"
+            ),
+            protection_status="managed",
+            cleanup_reason=(
+                f"unreferenced anonymous volume observed unused for "
+                f"{policy['unused_minutes']:.0f}m "
+                f"(retention {policy['retention_minutes']}m)"
+            ),
+        )
+        reasons = []
+    elif result["cleanup_eligible"]:
+        return
+    elif any("cleanup is disabled" in item for item in policy["reasons"]):
+        reasons = _dedupe([*result["protected_reasons"], policy["reasons"][0]])
+    elif any("requires host_mode" in item for item in policy["reasons"]):
+        return
+    else:
+        reasons = policy["reasons"]
+    result["protected_reasons"] = reasons
+    if reasons:
+        result["cleanup_reason"] = "; ".join(reasons)
+    _with_categories(result, reasons)
 
 
 def assess_network(
@@ -1359,6 +1623,7 @@ def assess_all_docker(
     previous_records=None,
     daemon_id=None,
     now=None,
+    activity=None,
 ) -> dict:
     now = now or utcnow()
     previous_records = previous_records or {}
@@ -1387,6 +1652,25 @@ def assess_all_docker(
             daemon_id=daemon_id,
             critical=critical,
             now=now,
+        )
+        previous = previous_records.get(key)
+        _apply_anonymous_policy(
+            volumes[item.name],
+            assess_anonymous_volume(
+                item,
+                cfg,
+                snapshot,
+                containers=inv.containers,
+                previous=previous,
+                daemon_id=daemon_id,
+                activity=activity,
+                critical=critical,
+                now=now,
+            ),
+            item,
+        )
+        volumes[item.name]["last_user"] = _last_user(
+            item, previous, containers, daemon_id
         )
     networks = {
         item.id: assess_network(item, cfg, snapshot, critical=critical, now=now)
@@ -1434,6 +1718,8 @@ def docker_observations(assessments: dict, inv, *, daemon_id=None) -> list[dict]
                 "role": item.get("role"),
                 "anonymous": item.get("anonymous", False),
                 "running": item.get("running"),
+                "unreferenced_since": item.get("unreferenced_since"),
+                "last_user": item.get("last_user") or {},
                 "tags": getattr(live, "tags", None) if kind == "image" else None,
             }
             observations.append(

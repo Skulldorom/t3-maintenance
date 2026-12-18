@@ -25,7 +25,7 @@ class MaintenanceError(RuntimeError):
     """An operation cannot safely continue."""
 
 
-def run(args, timeout: int = 60, env=None):
+def run(args, timeout: int = 60, env=None, cwd=None):
     """Run a command without a shell, converting failures into results."""
     try:
         return subprocess.run(
@@ -35,6 +35,7 @@ def run(args, timeout: int = 60, env=None):
             timeout=timeout,
             check=False,
             env=env,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", "command timed out")
@@ -228,6 +229,39 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
+
+
+def canonical_path(path, *, missing_ok=False) -> Path:
+    """Resolve existing components and distinguish absent paths from read errors."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"unverified absolute path: {path}")
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        if not missing_ok or path.is_symlink() or path == path.parent:
+            raise
+        return canonical_path(path.parent, missing_ok=True) / path.name
+
+
+def paths_overlap(left: Path, right: Path) -> bool:
+    if left == right or left in right.parents or right in left.parents:
+        return True
+
+    def identity(candidate):
+        try:
+            info = candidate.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
+
+    # resolve() handles symlinks. Existing directory aliases through a Linux
+    # bind mount can also share an inode without sharing a lexical ancestor.
+    for endpoint, other in ((left, right), (right, left)):
+        token = identity(endpoint)
+        if token and any(identity(path) == token for path in (other, *other.parents)):
+            return True
+    return False
 
 
 def is_within(path: Path, root: Path) -> bool:
