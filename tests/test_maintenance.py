@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from t3maintenance import (  # noqa: E402
     caches,
     config,
+    docker,
     engine,
     host,
     lifecycle,
@@ -150,6 +151,7 @@ class FakeRunner:
         self.server_version = "29.0.0"
         self.buildx_driver = "docker"
         self.buildx_endpoint = "default"
+        self.generation = 1
         self.events = []
         self.volume_sizes = {}
         self.build_cache = []
@@ -243,6 +245,8 @@ class FakeRunner:
         )
 
     def add_volume(self, name, *, labels=None, driver="local", age_days=20):
+        data = self.docker_root / "volumes" / name / "_data"
+        data.mkdir(parents=True, exist_ok=True)
         self.volumes.append(
             {
                 "Name": name,
@@ -264,7 +268,7 @@ class FakeRunner:
     def _ids_arg(self, args, index):
         return args[index:]
 
-    def __call__(self, args, timeout=60, env=None):
+    def __call__(self, args, timeout=60, env=None, cwd=None):
         args = list(args)
         self.calls.append(args)
         self.envs.append(env)
@@ -277,7 +281,11 @@ class FakeRunner:
                 return proc(args, 127, "", "not found")
         if args[:2] == ["docker", "events"]:
             since = int(args[args.index("--since") + 1])
-            rows = [row for row in self.events if row["time"] >= since]
+            rows = [
+                row
+                for row in self.events[-docker.DOCKER_EVENT_BUFFER :]
+                if row["time"] >= since
+            ]
             return proc(args, 0, "".join(json.dumps(row) + "\n" for row in rows))
         if args[:3] == ["docker", "system", "df"]:
             payload = {
@@ -564,6 +572,35 @@ class BaseCase(unittest.TestCase):
             clear=False,
         )
         self.env.start()
+        fake_tools = {"npm", "pip", "pip3", "pnpm", "uv", "apt-get"}
+        real_resolve = caches.resolve_tool
+        tool_patch = mock.patch.object(
+            caches,
+            "resolve_tool",
+            side_effect=lambda name: name if name in fake_tools else real_resolve(name),
+        )
+        tool_patch.start()
+        self.addCleanup(tool_patch.stop)
+        real_identity = caches.executable_identity
+        identity_patch = mock.patch.object(
+            caches,
+            "executable_identity",
+            side_effect=lambda path: (str(path), 0, 0, 0)
+            if str(path) in fake_tools
+            else real_identity(path),
+        )
+        identity_patch.start()
+        self.addCleanup(identity_patch.stop)
+        generation_patch = mock.patch.object(
+            DockerSession,
+            "event_generation",
+            lambda session,
+            **_kwargs: f"test:{session.daemon_id}:{self.runner.generation}"
+            if session.verified
+            else None,
+        )
+        generation_patch.start()
+        self.addCleanup(generation_patch.stop)
         self.peer_patch = mock.patch(
             "t3maintenance.docker.verify_local_daemon",
             return_value=(True, "test local daemon peer"),
@@ -4535,6 +4572,31 @@ class InstallationTests(BaseCase):
         self.assertFalse((self.bin / "t3-maintenance").exists())
         self.assertFalse((self.systemd / "t3-maintenance.timer").exists())
         self.assertFalse((self.systemd / "t3-maintenance.service").exists())
+
+    def test_dedicated_upgrade_preserves_configuration_and_inventory(self):
+        source = self.source()
+        cfg = self.write_config(
+            host_mode="dedicated",
+            min_free_gib=4.0,
+            automatic_cleanup=True,
+            lifecycle_dry_run=False,
+        )
+        cfg["dedicated"]["buildkit_budget_mib"] = 1024
+        cfg["automatic_stages"]["docker-build-cache"] = True
+        config.config_path().write_text(json.dumps(cfg))
+        self.state.mkdir(exist_ok=True)
+        state = inventory_mod.ResourceInventory.load()
+        state.save()
+        before = inventory_mod.inventory_path().read_bytes()
+        result = self.run_script(source, "install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config.load_config(), cfg)
+        self.assertEqual(inventory_mod.inventory_path().read_bytes(), before)
+        timer = (self.systemd / "t3-maintenance.timer").read_text()
+        self.assertIn("Wants=t3-maintenance-events.service", timer)
+        self.assertIn("OnUnitActiveSec=5min", timer)
+        collector = (self.systemd / "t3-maintenance-events.service").read_text()
+        self.assertIn("PartOf=t3-maintenance.timer", collector)
 
     def test_upgrade_migrates_v1_config_and_preserves_live_config(self):
         source = self.source()

@@ -15,7 +15,6 @@ from .docker import (
     disk_usage,
     protected_reasons,
     prune_build_cache,
-    recent_events,
     recheck_container,
     recheck_image,
     recheck_network,
@@ -31,6 +30,7 @@ from .docker import (
 from .docker import (
     inventory as docker_inventory,
 )
+from .event_history import read_events
 from .registry import Registry
 from .t3state import T3Snapshot, load_t3_snapshot
 from .util import (
@@ -429,13 +429,21 @@ def _scan_host_state(
     started_at = utcnow()
     usable = store is not None and not store.load_failed
     previous_records = store.resources if usable else {}
+    generation = ctx.session.event_generation() if ctx.session.verified else None
+    since = parse_timestamp(store.scan_started_at) if usable else None
+    continuous = bool(
+        generation
+        and usable
+        and generation == store.event_generation
+        and since is not None
+        and since <= started_at
+    )
     events = (
-        recent_events(
-            ctx.session, parse_timestamp(store.scan_started_at) if usable else None
-        )
+        read_events(ctx.session, since if continuous else None)
         if ctx.session.verified
         else {"ok": False, "error": "Docker is unverified", "volume_activity": {}}
     )
+    events["continuity_reset"] = not continuous
     usage = {"ok": False, "error": "not measured", "volumes": {}}
     docker_inv = (
         docker_inventory(ctx.session, ctx.registry, cfg)
@@ -529,6 +537,7 @@ def _scan_host_state(
         complete.add("scratch")
     return {
         "started_at": iso(started_at),
+        "event_generation": generation,
         "critical": critical,
         "events": events,
         "docker_usage": usage,
@@ -584,12 +593,16 @@ def _observe_scan(store, scan: dict, *, persist: bool = False) -> None:
     if store.load_failed:
         return
     if scan["assessments"] is not None and scan["events"]["ok"]:
-        # Otherwise the next scan must read this window's events again, or a
-        # volume used in it would keep its old retention clock.
+        # Advance the cursor only after both sources were read successfully.
         store.scan_started_at = scan["started_at"]
+        store.event_generation = scan["event_generation"]
+    else:
+        # The next complete scan starts a fresh unused observation.
+        store.event_generation = None
     store.observe(
         scan["observations"],
         complete_categories=scan["complete_categories"],
+        started_at=scan["started_at"],
     )
     if persist:
         try:
@@ -992,6 +1005,8 @@ def _recovery_sections(cfg: dict, store, scan: dict) -> dict:
             "error": events.get("error"),
             "count": len(events.get("lines") or []),
             "possibly_truncated": bool(events.get("possibly_truncated")),
+            "collector_coverage": bool(events.get("collector_coverage")),
+            "continuity_reset": bool(events.get("continuity_reset")),
         },
         "remaining_protected": _remaining_protected(store),
     }
@@ -1658,8 +1673,13 @@ def _remove_anonymous_volume(
 
     def slow_checks(volume):
         fresh_events.clear()
-        fresh_events.update(recent_events(ctx.session, since))
+        fresh_events.update(read_events(ctx.session, since))
+        if ctx.session.event_generation() != store.event_generation:
+            fresh_events.update(
+                ok=False, error="Docker daemon generation changed since observation"
+            )
         in_use[:] = host.target_activity(volume.mountpoint or "/")[1]
+        ctx.revalidate_docker()
 
     try:
         volume, containers = recheck_unreferenced_volume(
@@ -1686,6 +1706,8 @@ def _remove_anonymous_volume(
     reasons = policy["reasons"] + in_use
     if reasons:
         return "protected", "; ".join(reasons), False
+    if ctx.session.event_generation() != store.event_generation:
+        return "failed", "Docker daemon generation changed before removal", True
     ok, error = remove_volume(ctx.session, name)
     if ok:
         return "executed", "", False
@@ -2784,7 +2806,10 @@ def cleanup(
                         "status": "planned",
                         "kind": "cache",
                         "key": "uv",
-                        "tool": uv["tool"],
+                        "tool": uv_command[0],
+                        "tool_identity": caches.executable_identity(
+                            Path(uv_command[0])
+                        ),
                         "action": "command",
                         "path": str(path),
                         "instance_token": token,

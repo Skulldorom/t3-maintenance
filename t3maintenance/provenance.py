@@ -349,12 +349,13 @@ def _verified_connection(argv: list[str], env: dict, real_docker: str):
         session = docker.DockerSession(cfg, runner=runner)
         if endpoint not in session._allowed_endpoints():
             return None
-        local, _reason = docker.verify_local_daemon(endpoint)
+        local, reason = docker.verify_local_daemon(endpoint)
         if not local:
             return None
         session.endpoint = endpoint
         if not session._info():
             return None
+        session.peer_reason = reason
         session.verified = True
         return ["--host", endpoint, *argv[index:]], pinned_env, session
     except (

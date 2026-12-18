@@ -15,7 +15,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .registry import OwnershipRecord, Registry, validate_identity
-from .util import MaintenanceError, age_hours, failure, run, utcnow
+from .util import (
+    MaintenanceError,
+    age_hours,
+    canonical_path,
+    failure,
+    paths_overlap,
+    run,
+    utcnow,
+)
 
 BUILTIN_NETWORKS = {"bridge", "host", "none"}
 PROTECTED_ROLES = {
@@ -324,6 +332,24 @@ class DockerSession:
         self.verified = True
         return self.status()
 
+    def event_generation(self, *, peer_reason=None) -> str | None:
+        """Docker's info ID survives restarts; its verified process does not."""
+        match = re.fullmatch(
+            r"verified native local dockerd process (\d+)",
+            peer_reason or self.peer_reason,
+        )
+        if not self.verified or not match:
+            return None
+        pid = match[1]
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            if not boot or fields[0] in {"Z", "X"}:
+                return None
+            return f"{self.endpoint}|{self.daemon_id}|{boot}|{pid}|{int(fields[19])}"
+        except (OSError, IndexError, ValueError):
+            return None
+
     def _allowed_endpoints(self) -> set[str]:
         result = set()
         for item in self.cfg["docker"]["allowed_endpoints"]:
@@ -420,6 +446,11 @@ class DockerSession:
                 "Docker socket locality could not be re-verified before mutation: "
                 f"{reason}"
             )
+        if (
+            reason != self.peer_reason
+            and self.event_generation(peer_reason=reason) != self.event_generation()
+        ):
+            raise DockerError("Docker daemon process changed since verification")
         return info
 
     def _endpoint(self) -> str:
@@ -934,6 +965,7 @@ class Volume:
     driver_options: dict | None = None
     scope: str | None = None
     mountpoint: str | None = None
+    uncertain_bind_references: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -1140,7 +1172,7 @@ def inspect_images(
 def attach_references(volumes: list[Volume], containers: list[Container]) -> None:
     """Record every container, running or not, that references each volume."""
     by_name: dict[str, set[str]] = {}
-    bind_sources: list[tuple[str, str]] = []
+    bind_sources: list[tuple[Path | None, str]] = []
     for container in containers:
         for name in container.named_volume_mounts:
             by_name.setdefault(name, set()).add(container.id)
@@ -1151,20 +1183,30 @@ def attach_references(volumes: list[Volume], containers: list[Container]) -> Non
             if isinstance(name, str):
                 by_name.setdefault(name, set()).add(container.id)
             source = mount.get("Source")
-            if mount.get("Type") == "bind" and isinstance(source, str):
-                bind_sources.append((source, container.id))
+            if mount.get("Type") == "bind":
+                try:
+                    resolved = canonical_path(source)
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    resolved = None
+                bind_sources.append((resolved, container.id))
     for volume in volumes:
         attached = set(by_name.get(volume.name, set()))
-        if volume.mountpoint:
-            # A bind mount of the volume's own directory is invisible to the
-            # daemon's reference count, so count it here.
-            root = volume.mountpoint.rstrip("/")
-            volume_dir = root.rsplit("/", 1)[0] if root.endswith("/_data") else root
-            attached.update(
-                container_id
-                for source, container_id in bind_sources
-                if source == volume_dir or (source + "/").startswith(root + "/")
-            )
+        volume.uncertain_bind_references = False
+        if bind_sources:
+            try:
+                root = canonical_path(volume.mountpoint)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                root = None
+            for source, container_id in bind_sources:
+                try:
+                    if source is None or root is None:
+                        raise ValueError("bind path could not be resolved")
+                    overlaps = paths_overlap(root, source)
+                except (OSError, ValueError):
+                    volume.uncertain_bind_references = True
+                    overlaps = True
+                if overlaps:
+                    attached.add(container_id)
         volume.attached = sorted(attached)
 
 
@@ -1288,7 +1330,7 @@ def disk_usage(session: DockerSession) -> dict:
     return result
 
 
-def recent_events(session: DockerSession, since) -> dict:
+def recent_events(session: DockerSession, since, *, until=None) -> dict:
     """Read the daemon's buffered events since ``since`` without following.
 
     ``volume_activity`` maps volume names to their latest use. It exposes a
@@ -1306,7 +1348,7 @@ def recent_events(session: DockerSession, since) -> dict:
     # One second of overlap: the CLI filter has whole-second granularity.
     start = int(since.timestamp()) - 1
     # Keep fractional seconds so Docker includes events from the current second.
-    end = utcnow().isoformat()
+    end = (until or utcnow()).isoformat()
     proc = session.call(
         [
             "docker",
@@ -1330,6 +1372,12 @@ def recent_events(session: DockerSession, since) -> dict:
         try:
             event = json.loads(line)
             kind = event.get("Type")
+            if (
+                not isinstance(kind, str)
+                or type(event.get("timeNano")) is not int
+                or not 0 < event["timeNano"] <= 2**63 - 1
+            ):
+                raise ValueError("event lacks type or time")
             action = event.get("Action")
             name = (event.get("Actor") or {}).get("ID")
             nanos = event.get("timeNano")

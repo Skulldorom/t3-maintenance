@@ -826,12 +826,16 @@ python3 scripts/scan_secrets.py
 
 CI runs the suite on Python 3.9 through 3.13. Unit tests use temporary
 directories, fake Docker/git/cache commands and isolated SQLite fixtures. The
-`tests/test_docker_integration.py` suite additionally starts a private
-`dockerd` on a temporary Unix socket/data/exec root, loads locally available
-Redis/PostgreSQL images exported read-only from the host image store, and runs
-real workload/reclamation/race scenarios against only that disposable daemon.
-It skips cleanly when Linux/root/dockerd/images are unavailable and never
-mutates the host Docker daemon's resources.
+`tests/test_docker_integration.py` suite runs workloads against private Docker
+and containerd daemons with temporary sockets and storage, in a private network
+namespace. It exports locally available Redis/PostgreSQL fixture images from
+the host image store read-only. CI also runs the suite in a private mount
+namespace. Use the same isolation for local integration runs:
+
+```sh
+sudo unshare --mount --propagation private -- env T3_MAINT_REQUIRE_REAL_DOCKER=1 \
+  python3 -m unittest discover -s tests -p test_docker_integration.py -v
+```
 
 See [`docs/architecture.md`](docs/architecture.md),
 [`docs/safety.md`](docs/safety.md) and [`docs/operations.md`](docs/operations.md)

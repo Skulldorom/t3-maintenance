@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import stat
 from pathlib import Path
 
@@ -54,43 +55,132 @@ def _tool_fallback_dirs() -> list[Path]:
     ]
 
 
-def trusted_executable(path: Path) -> bool:
-    """A regular executable that only root or this user could have written."""
+SYSTEM_TOOL_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _trusted_path(path: Path):
+    """Verify the entire executable path, including each symlink hop."""
     try:
-        info = Path(path).resolve().stat()
-    except (OSError, RuntimeError):
-        return False
-    return bool(
-        stat.S_ISREG(info.st_mode)
-        and info.st_uid in {0, os.geteuid()}
-        and not info.st_mode & 0o022
-        and os.access(path, os.X_OK)
-    )
+        if not path.is_absolute():
+            return None
+        remaining = list(path.parts[1:])
+        resolved = Path("/")
+        links = 0
+        while remaining:
+            part = remaining.pop(0)
+            if part == "..":
+                resolved = resolved.parent
+                continue
+            candidate = resolved / part
+            info = candidate.lstat()
+            if info.st_uid not in {0, os.geteuid()}:
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    return None
+                target = Path(os.readlink(candidate))
+                if target.is_absolute():
+                    resolved = Path("/")
+                    remaining = [*target.parts[1:], *remaining]
+                else:
+                    remaining = [*target.parts, *remaining]
+                continue
+            if info.st_mode & 0o022 or (remaining and not stat.S_ISDIR(info.st_mode)):
+                return None
+            resolved = candidate
+        info = resolved.stat()
+        return resolved, info
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def executable_identity(path: Path) -> tuple | None:
+    verified = _trusted_path(path)
+    if verified:
+        resolved, info = verified
+        if stat.S_ISREG(info.st_mode) and os.access(resolved, os.X_OK):
+            return (str(resolved), info.st_dev, info.st_ino, info.st_ctime_ns)
+    return None
+
+
+def trusted_executable(path: Path) -> bool:
+    return executable_identity(path) is not None
+
+
+def resolve_tool(name: str) -> str | None:
+    requested = Path(name)
+
+    def allowed(candidate):
+        identity = executable_identity(candidate)
+        return identity and not any(
+            is_within(Path(identity[0]), root) or is_within(candidate, root)
+            for root in (config.project_root(), config.scratch_root())
+        )
+
+    if requested.is_absolute():
+        return name if allowed(requested) else None
+    if requested.name != name:
+        return None
+    for directory in [*os.get_exec_path(), *_tool_fallback_dirs()]:
+        candidate = Path(directory) / name
+        if allowed(candidate):
+            return str(candidate)
+    return None
+
+
+def package_command(runner, args, *, timeout, env=None):
+    tool = args[0]
+    if resolve_tool(tool) != tool:
+        raise MaintenanceError(
+            f"package-manager executable is no longer trusted: {tool}"
+        )
+    clean = {
+        "PATH": os.pathsep.join(
+            entry
+            for entry in SYSTEM_TOOL_PATH.split(os.pathsep)
+            if (verified := _trusted_path(Path(entry)))
+            and stat.S_ISDIR(verified[1].st_mode)
+        ),
+        "HOME": pwd.getpwuid(os.geteuid()).pw_dir,
+        "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1",
+    }
+    for key in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "NPM_CONFIG_CACHE"):
+        value = os.environ.get(key)
+        if value and Path(value).is_absolute():
+            clean[key] = value
+    clean.update(env or {})
+    return runner(args, timeout=timeout, env=clean, cwd="/")
 
 
 def locate_cache(runner, names, args) -> tuple[str | None, Path | None, str | None]:
-    """Ask a package manager for its cache path.
-
-    Returns ``(tool, path, error)``. ``tool`` is the exact command that
-    answered, and is ``None`` only when the tool is not installed.
-    """
+    """Ask a verified package manager for its cache path."""
     for name in names:
-        candidates = [name] + [
-            str(directory / name)
-            for directory in _tool_fallback_dirs()
-            if trusted_executable(directory / name)
-        ]
-        for tool in candidates:
-            proc = runner([tool, *args], timeout=30)
-            if proc.returncode == 127:
-                continue
-            path, error = _parse_path(proc, [tool, *args])
-            return tool, path, error
-    return None, None, None
+        tool = resolve_tool(name)
+        if tool is None:
+            continue
+        try:
+            proc = package_command(runner, [tool, *args], timeout=30)
+        except MaintenanceError as exc:
+            return tool, None, str(exc)
+        if proc.returncode == 127:
+            continue
+        path, error = _parse_path(proc, [tool, *args])
+        return tool, path, error
+    return None, None, "no trusted package-manager executable was found"
 
 
 def _command_path(runner, args) -> tuple[Path | None, str | None]:
-    return _parse_path(runner(args, timeout=30), args)
+    try:
+        tool = resolve_tool(args[0])
+        if tool is None:
+            return None, f"no trusted {args[0]} executable was found"
+        command = [tool, *args[1:]]
+        return _parse_path(package_command(runner, command, timeout=30), command)
+    except MaintenanceError as exc:
+        return None, str(exc)
 
 
 def _parse_path(proc, args) -> tuple[Path | None, str | None]:

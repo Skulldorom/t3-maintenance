@@ -24,6 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("status")
     sub.add_parser("audit")
     sub.add_parser("monitor")
+    sub.add_parser("collect-docker-events")
     sub.add_parser("version")
     sub.add_parser("resources")
     sub.add_parser("attribution")
@@ -168,6 +169,10 @@ def main(argv=None) -> int:
                     }
                 )
             return 0
+        if args.command == "collect-docker-events":
+            from .event_history import collect_forever
+
+            collect_forever()
         if args.command == "monitor":
             return engine.monitor(cfg)
         if args.command == "resources":

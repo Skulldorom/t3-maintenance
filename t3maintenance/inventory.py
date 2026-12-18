@@ -164,6 +164,7 @@ class ResourceInventory:
         # When the scan behind the saved records began. Events from this
         # moment on have not been considered yet.
         self.scan_started_at: str | None = None
+        self.event_generation: str | None = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> "ResourceInventory":
@@ -223,6 +224,7 @@ class ResourceInventory:
         inv.updated_at = raw.get("updated_at")
         inv.last_scan_complete = raw.get("last_scan_complete")
         inv.scan_started_at = raw.get("scan_started_at")
+        inv.event_generation = raw.get("event_generation")
         return inv
 
     def save(self) -> None:
@@ -251,6 +253,7 @@ class ResourceInventory:
             "updated_at": self.updated_at,
             "last_scan_complete": self.last_scan_complete,
             "scan_started_at": self.scan_started_at,
+            "event_generation": self.event_generation,
             "resources": {key: self.resources[key] for key in sorted(self.resources)},
         }
         atomic_write_json(self.path, payload, mode=0o600)
@@ -260,6 +263,7 @@ class ResourceInventory:
         observations: list[dict],
         *,
         complete_categories: set[str] | None = None,
+        started_at: str | None = None,
     ) -> None:
         """Merge live observations without losing tracking metadata.
 
@@ -290,7 +294,7 @@ class ResourceInventory:
                 if existing.get("present") is False:
                     same_instance = False
             if existing is None or not same_instance:
-                clean["first_seen_at"] = now
+                clean["first_seen_at"] = started_at or now
                 clean["last_seen_at"] = now
                 clean["previous_outcomes"] = []
                 if clean.get("created_at") is None and existing is not None:

@@ -1378,7 +1378,10 @@ def _cache_busy_reasons(key: str, path: Path) -> list[str]:
 
 
 def _npx_rm_supported(tool: str, runner) -> bool:
-    proc = runner([tool, "cache", "--help"], timeout=30)
+    try:
+        proc = caches.package_command(runner, [tool, "cache", "--help"], timeout=30)
+    except MaintenanceError:
+        return False
     return "npx rm" in (proc.stdout or "")
 
 
@@ -1601,7 +1604,8 @@ def plan_cache_actions(
                     "action": "command",
                     "command": command,
                     "command_text": " ".join(command),
-                    "tool": entry.get("tool"),
+                    "tool": command[0],
+                    "tool_identity": caches.executable_identity(Path(command[0])),
                     "npx_keys": entry.get("npx_keys"),
                     "budget_mib": entry.get("budget_mib"),
                     "method": CACHE_METHODS[key],
@@ -1645,15 +1649,18 @@ def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[
     if key == "apt":
         if path != caches.APT_CACHE_PATH:
             raise MaintenanceError("APT cache is not at the system location")
-        return ["apt-get", "clean"]
+        tool = tool or "apt-get"
+        executable = caches.resolve_tool(tool)
+        if not executable or Path(tool).name != "apt-get":
+            raise MaintenanceError("untrusted apt-get executable")
+        return [executable, "clean"]
     executable = {"npx": "npm"}.get(key, key)
     tool = tool or executable
     names = {executable, "pip3"} if key == "pip" else {executable}
-    if Path(tool).name not in names or (
-        tool not in names
-        and not (Path(tool).is_absolute() and caches.trusted_executable(Path(tool)))
-    ):
+    executable_path = caches.resolve_tool(tool)
+    if Path(tool).name not in names or not executable_path:
         raise MaintenanceError(f"untrusted {key} executable: {tool}")
+    tool = executable_path
     if key == "uv":
         return [tool, "cache", "prune", "--cache-dir", str(path)]
     if key == "pip":
@@ -1777,10 +1784,14 @@ def execute_cache_action(action: dict, cfg: dict, runner) -> tuple[bool, str, di
         if blocked:
             details["busy"] = True
             return False, "; ".join(blocked), details
-        env = None
-        if key == "uv":
-            env = {**os.environ, "UV_LOCK_TIMEOUT": str(UV_LOCK_TIMEOUT_SECONDS)}
-        proc = runner(command, timeout=600, env=env)
+        identity = caches.executable_identity(Path(command[0]))
+        if not identity or identity != action.get("tool_identity"):
+            return False, "package-manager executable changed since planning", details
+        env = {"UV_LOCK_TIMEOUT": str(UV_LOCK_TIMEOUT_SECONDS)} if key == "uv" else None
+        try:
+            proc = caches.package_command(runner, command, timeout=600, env=env)
+        except MaintenanceError as exc:
+            return False, str(exc), details
         ok = proc.returncode == 0
         error = "" if ok else failure(proc)
         if not ok and (

@@ -2,8 +2,8 @@
 
 These tests require Linux, root, a native local ``dockerd``, the Docker CLI,
 and locally available ``redis:7-alpine`` / ``postgres:16-alpine`` images. They
-start a private daemon on a temporary Unix socket and temporary data/exec
-roots. They never read or mutate the host daemon's resources after exporting
+start private Docker and containerd daemons in a separate network namespace
+with temporary Unix sockets and data/exec roots. They never read or mutate the host daemon's resources after exporting
 the base image tarballs in ``setUpClass``.
 
 When any prerequisite is unavailable (for example a hosted CI runner without
@@ -39,6 +39,7 @@ from t3maintenance import (  # noqa: E402
     adoption,
     config,
     engine,
+    event_history,
     provenance,
 )
 from t3maintenance import (  # noqa: E402
@@ -52,6 +53,8 @@ from t3maintenance.util import iso, run, utcnow  # noqa: E402
 DOCKER = "/usr/bin/docker"
 DOCKERD = "/usr/bin/dockerd"
 CONTAINERD = "/usr/bin/containerd"
+UNSHARE = "/usr/bin/unshare"
+NSENTER = "/usr/bin/nsenter"
 REDIS = "redis:7-alpine"
 POSTGRES = "postgres:16-alpine"
 BASE_IMAGES = (REDIS, POSTGRES)
@@ -70,8 +73,13 @@ class _DockerIntegrationBase(unittest.TestCase):
             cls.unavailable("real isolated Docker tests require Linux")
         if os.geteuid() != 0:
             cls.unavailable("real isolated Docker tests require root")
-        if not all(Path(binary).is_file() for binary in (DOCKER, DOCKERD, CONTAINERD)):
-            cls.unavailable("Docker CLI, dockerd or containerd is not installed")
+        if not all(
+            Path(binary).is_file()
+            for binary in (DOCKER, DOCKERD, CONTAINERD, UNSHARE, NSENTER)
+        ):
+            cls.unavailable(
+                "Docker, containerd or network namespace tools are unavailable"
+            )
         cls._image_dir = Path(tempfile.mkdtemp(prefix="t3m-docker-images-"))
         cls.addClassCleanup(shutil.rmtree, cls._image_dir, True)
         cls._image_tars = {}
@@ -196,6 +204,9 @@ class _DockerIntegrationBase(unittest.TestCase):
         with (self.tmp / "containerd.log").open("wb") as log:
             self._containerd = subprocess.Popen(
                 [
+                    UNSHARE,
+                    "--net",
+                    "--",
                     CONTAINERD,
                     "--config",
                     str(containerd_config),
@@ -212,7 +223,23 @@ class _DockerIntegrationBase(unittest.TestCase):
                 start_new_session=True,
                 env=self._old_environ,
             )
+        # A private dockerd alone still allocates bridges in our network
+        # namespace. Use containerd's new namespace for both test daemons.
+        host_net = Path("/proc/self/ns/net").stat()
+        private_net = Path(f"/proc/{self._containerd.pid}/ns/net")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self._containerd.poll() is None:
+            if not os.path.samestat(host_net, private_net.stat()):
+                break
+            time.sleep(0.05)
+        else:
+            self.unavailable(
+                "containerd could not start in a private network namespace"
+            )
         command = [
+            NSENTER,
+            f"--net={private_net}",
+            "--",
             DOCKERD,
             "--containerd",
             str(containerd_socket),
@@ -1529,7 +1556,7 @@ class DockerProtectionIntegrationTests(_DockerIntegrationBase):
         cfg = self._write_config(retention=self._zero_retention(), allow_stop=True)
         calls = []
 
-        def failing_docker(args, timeout=60, env=None):
+        def failing_docker(args, timeout=60, env=None, cwd=None):
             calls.append(list(args))
             if len(args) >= 2 and args[0] == "docker" and args[1] == "ps":
                 return proc(args, 1, "", "injected discovery failure")
@@ -1973,6 +2000,51 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         # The fixed fake disk never improves, so the report must say so.
         self.assertIn("CRITICAL", report["unresolved_pressure"])
 
+    def test_event_collector_bridges_a_busy_docker_ring(self):
+        volume = self._leave_volume()
+        cfg = self._config(minutes=60)
+        backend = self._docker(
+            "run", "-d", "--network", "none", REDIS, "sleep", "300"
+        ).stdout.strip()
+        frontend = self._docker(
+            "run", "-d", "--network", "none", REDIS, "sleep", "300"
+        ).stdout.strip()
+        session = DockerSession(cfg)
+        session.verify()
+        covered = event_history.poll(session)
+        self._cleanup(cfg)
+        start = utcnow()
+        for _ in range(6):
+            for container in (backend, frontend) * 8:
+                self._docker("exec", container, "true")
+            covered = event_history.poll(session, covered)
+        self.assertTrue(
+            docker_module.recent_events(session, start)["possibly_truncated"]
+        )
+        event_history.atomic_write_json(event_history.history_path(), covered)
+        cfg = self._config()
+        report = self._cleanup(cfg)
+        self.assertTrue(
+            report["docker_events"]["collector_coverage"], report["docker_events"]
+        )
+        self.assertFalse(self._volume_exists(volume), report["anonymous_volumes"])
+        self.assertTrue(self._container_running(backend))
+        self.assertTrue(self._container_running(frontend))
+
+    def test_ancestor_bind_keeps_volume_on_real_daemon(self):
+        volume = self._leave_volume()
+        ancestor = self.tmp / "docker-data"
+        alias = self.tmp / "alias"
+        alias.symlink_to(ancestor)
+        stopped = self._docker(
+            "create", "--network", "none", "-v", f"{alias}:/host:ro", REDIS
+        ).stdout.strip()
+        cfg = self._config()
+        self._cleanup(cfg)
+        report = self._cleanup(cfg)
+        self.assertTrue(self._volume_exists(volume), report)
+        self.assertTrue(self._container_exists(stopped))
+
     def test_container_created_during_cleanup_keeps_its_volume(self):
         volume = self._leave_volume()
         other = self._leave_volume()
@@ -2011,6 +2083,7 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         data = json.loads(path.read_text())
         old = iso(utcnow() - timedelta(minutes=59))
         data["resources"][f"volume:{volume}"]["details"]["unreferenced_since"] = old
+        data["resources"][f"volume:{volume}"]["first_seen_at"] = old
         path.write_text(json.dumps(data))
         self._cleanup(cfg)
         self.assertEqual(since(), old)

@@ -9,9 +9,13 @@ from __future__ import annotations
 import copy
 import json
 import os
+import pwd
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -34,6 +38,7 @@ from t3maintenance import (  # noqa: E402
     config,
     docker,
     engine,
+    event_history,
     host,
     provenance,
     storage,
@@ -67,6 +72,7 @@ class _RecoveryCase(_DedicatedHelpers, BaseCase):
         record["details"]["unreferenced_since"] = iso(
             utcnow() - timedelta(minutes=minutes)
         )
+        record["first_seen_at"] = record["details"]["unreferenced_since"]
         path.write_text(json.dumps(data))
 
     def record(self, name):
@@ -129,6 +135,15 @@ class AnonymousVolumeTests(_RecoveryCase):
         ):
             self.cleanup_with(cfg, ctx=ctx)
         self.assertEqual(self.names(), set())
+
+    def test_repeated_reliable_sweeps_preserve_the_first_unused_observation(self):
+        self.runner.add_anonymous_volume(A)
+        cfg = self.dcfg([STAGE])
+        self.observe(cfg)
+        old = self.record(A)["details"]["unreferenced_since"]
+        self.assertIsNotNone(old)
+        self.observe(cfg)
+        self.assertEqual(self.record(A)["details"]["unreferenced_since"], old)
 
     def test_old_creation_time_never_establishes_retention(self):
         self.runner.add_anonymous_volume(A, age_days=400)
@@ -244,6 +259,52 @@ class AnonymousVolumeTests(_RecoveryCase):
         self.assertEqual(self.names(), {A, B, C})
         self.assertEqual(len(self.runner.containers), 3)
 
+    def test_ancestor_and_symlink_binds_preserve_all_protection_reasons(self):
+        data = self.runner.docker_root / "volumes" / A / "_data"
+        data.mkdir(parents=True, exist_ok=True)
+        alias = self.tmp / "docker-data-alias"
+        alias.symlink_to(self.runner.docker_root)
+        self.runner.add_anonymous_volume(A, labels={"io.t3code.pinned": "true"})
+        for source in (self.runner.docker_root, alias, Path("/"), alias / "volumes"):
+            for running in (False, True):
+                with self.subTest(source=source, running=running):
+                    self.runner.containers.clear()
+                    self.runner.add_container(
+                        "1" * 64,
+                        "test",
+                        running=running,
+                        mounts=[
+                            {
+                                "Type": "bind",
+                                "Source": str(source),
+                                "Destination": "/host",
+                            }
+                        ],
+                    )
+                    cfg = self.dcfg([STAGE], protected_paths=[str(data / "keep")])
+                    report = self.observe(cfg)
+                    reasons = self.reasons(report, A)
+                    self.assertIn("referenced by a container", reasons)
+                    self.assertIn("pinned", reasons)
+                    self.assertIn("overlaps configured protected path", reasons)
+
+    def test_excluded_descendant_and_unknown_bind_path_are_protected(self):
+        self.runner.add_anonymous_volume(A)
+        data = self.runner.docker_root / "volumes" / A / "_data"
+        data.mkdir(parents=True, exist_ok=True)
+        cfg = self.dcfg([STAGE], exclusions={"paths": [str(data / "keep" / "*.db")]})
+        report = self.sweep_after(61, cfg)
+        self.assertIn("overlaps configured excluded path", self.reasons(report, A))
+        broken = self.tmp / "unknown"
+        broken.symlink_to(broken)
+        self.runner.add_container(
+            "1" * 64,
+            "test",
+            mounts=[{"Type": "bind", "Source": str(broken), "Destination": "/host"}],
+        )
+        self.sweep_after(61, self.dcfg([STAGE]))
+        self.assertEqual(self.names(), {A})
+
     def test_recently_detached_volume_starts_a_new_clock(self):
         self.runner.add_anonymous_volume(A)
         self.runner.add_container("1" * 64, "db", mounts=[volume_mount(A)])
@@ -315,6 +376,44 @@ class AnonymousVolumeTests(_RecoveryCase):
         self.assertTrue(report["maintenance_only"])
         self.assertEqual(self.names(), set())
 
+    def test_monitor_uses_new_stage_without_enabling_other_docker_actions(self):
+        self.runner.add_anonymous_volume(A)
+        self.runner.add_volume("named")
+        self.runner.add_container(
+            "1" * 64,
+            "running",
+            running=True,
+            labels=self.discard_labels("settled"),
+        )
+        self.dcfg(
+            ["abandoned-containers"],
+            automatic_cleanup=True,
+            dedicated={
+                "allow_unsynchronized_volume_removal": False,
+                "allow_unsynchronized_container_stop": True,
+            },
+        )
+        config.set_automatic_stages([STAGE], [], apply=True)
+        cfg = config.load_config()
+        self.assertFalse(cfg["automatic_stages"]["disposable-volumes"])
+        self.assertFalse(cfg["dedicated"]["allow_unsynchronized_volume_removal"])
+        self.observe(cfg)
+        self.age(A, 61)
+        ctx = self.ctx(
+            cfg, snapshot=self.make_snapshot(self.completed_thread("settled"))
+        )
+        with (
+            mock.patch.object(engine.Context, "build", return_value=ctx),
+            mock.patch.object(ctx, "measure", return_value=make_disk(96)),
+            mock.patch("builtins.print"),
+        ):
+            engine.monitor(cfg, use_lock=False)
+        self.assertEqual(self.names(), {"named"})
+        self.assertTrue(self.runner.containers[0]["State"]["Running"])
+        self.assertFalse(
+            any(call[:2] == ["docker", "stop"] for call in self.runner.calls)
+        )
+
     def test_missing_t3_state_only_protects_volumes_that_name_a_task(self):
         self.runner.add_anonymous_volume(A)
         self.runner.add_anonymous_volume(B, labels={"io.t3code.task-id": "task-1"})
@@ -330,6 +429,81 @@ class AnonymousVolumeTests(_RecoveryCase):
         self.runner.add_anonymous_volume(A)
         self.sweep_after(61, self.dcfg([STAGE], lifecycle_dry_run=True))
         self.assertEqual(self.names(), {A})
+
+    def test_incomplete_mounts_do_not_start_retention(self):
+        self.runner.add_anonymous_volume(A)
+        self.runner.add_container(
+            "1" * 64,
+            "unknown",
+            mounts=[{"Type": "volume", "Destination": "/unknown"}],
+        )
+        cfg = self.dcfg([STAGE])
+        self.observe(cfg)
+        self.assertIsNone(self.record(A)["details"]["unreferenced_since"])
+        self.runner.containers.clear()
+        self.observe(cfg)
+        self.assertEqual(self.names(), {A})
+
+    def test_daemon_process_restart_with_same_info_id_resets_retention(self):
+        self.runner.add_anonymous_volume(A)
+        cfg = self.dcfg([STAGE])
+        self.observe(cfg)
+        self.age(A, 61)
+        self.runner.generation += 1
+        self.observe(cfg)
+        self.assertEqual(self.names(), {A})
+
+    def test_missing_or_future_cursor_resets_retention(self):
+        self.runner.add_anonymous_volume(A)
+        cfg = self.dcfg([STAGE])
+        for cursor in (None, "bad", iso(utcnow() + timedelta(hours=1))):
+            self.observe(cfg)
+            self.age(A, 61)
+            path = inventory_mod.inventory_path()
+            saved = json.loads(path.read_text())
+            saved["scan_started_at"] = cursor
+            path.write_text(json.dumps(saved))
+            self.observe(cfg)
+            self.assertEqual(self.names(), {A})
+
+    def test_busy_test_workloads_preserve_only_proven_volume_history(self):
+        for remounted in (False, True):
+            with self.subTest(remounted=remounted):
+                self.runner.volumes.clear()
+                self.runner.events.clear()
+                self.runner.add_anonymous_volume(A)
+                cfg = self.dcfg([STAGE])
+                self.observe(cfg)
+                self.age(A, 61)
+                path = inventory_mod.inventory_path()
+                saved = json.loads(path.read_text())
+                start = utcnow() - timedelta(minutes=5)
+                saved["scan_started_at"] = iso(start)
+                path.write_text(json.dumps(saved))
+                session = self.session(cfg)
+                state = event_history.poll(session, now=start)
+                if remounted:
+                    self.runner.add_event(
+                        "volume", "mount", A, at=start + timedelta(seconds=1)
+                    )
+                # Backend and frontend exec/start/die churn exceeds the global
+                # ring across a timer interval, but fits in each collector poll.
+                for tick in range(1, 30):
+                    stamp = start + timedelta(seconds=tick * 5 - 1)
+                    for index in range(20):
+                        self.runner.add_event(
+                            "container",
+                            "exec_start" if index % 2 else "exec_die",
+                            str(index),
+                            at=stamp,
+                        )
+                    state = event_history.poll(
+                        session, state, now=stamp + timedelta(seconds=1)
+                    )
+                event_history.atomic_write_json(event_history.history_path(), state)
+                report = self.observe(cfg)
+                self.assertTrue(report["docker_events"]["collector_coverage"])
+                self.assertEqual(self.names(), {A} if remounted else set())
 
     def test_recreated_volume_and_changed_daemon_reset_the_clock(self):
         self.runner.add_anonymous_volume(A)
@@ -443,7 +617,7 @@ class AnonymousVolumeTests(_RecoveryCase):
     def test_open_file_on_the_host_protects_the_volume(self):
         self.runner.add_anonymous_volume(A)
         data = Path(self.runner.volumes[0]["Mountpoint"])
-        data.mkdir(parents=True)
+        data.mkdir(parents=True, exist_ok=True)
         (data / "db").write_text("x")
         cfg = self.dcfg([STAGE])
         self.observe(cfg)
@@ -856,7 +1030,7 @@ class PackageCacheTests(_RecoveryCase):
         self.oversize(self.runner.uv_cache)
         real = self.runner.__class__.__call__
 
-        def locked(runner, args, timeout=60, env=None):
+        def locked(runner, args, timeout=60, env=None, cwd=None):
             if list(args)[:3] == ["uv", "cache", "prune"]:
                 return proc(args, 2, "", "Timeout (20s) when waiting for lock")
             return real(runner, args, timeout=timeout, env=env)
@@ -876,6 +1050,129 @@ class PackageCacheTests(_RecoveryCase):
         with mock.patch.object(host, "PROC_ROOT", self.tmp / "missing-proc"):
             self.observe(self.dcfg(["package-caches"]))
         self.assertFalse(self.commands("npm", "cache", "clean"))
+
+    def test_path_tools_require_trusted_parents_and_recheck_identity(self):
+        real_resolve = caches.resolve_tool.side_effect
+        real_identity = caches.executable_identity.side_effect
+        # Use a trusted ancestor to exercise both secure and insecure paths.
+        with tempfile.TemporaryDirectory(
+            dir=pwd.getpwuid(os.geteuid()).pw_dir
+        ) as directory:
+            trusted = Path(directory)
+            writable = trusted / "writable"
+            writable.mkdir(mode=0o777)
+            writable.chmod(0o777)
+            stored = writable / "npm"
+            stored.write_text("#!/bin/sh\nexit 0\n")
+            stored.chmod(0o755)
+            alias = trusted / "npm"
+            alias.symlink_to(stored)
+            safe = trusted / "safe"
+            safe.mkdir()
+            safe_tool = safe / "npm"
+            safe_tool.write_text("#!/bin/sh\nexit 0\n")
+            safe_tool.chmod(0o755)
+            self.assertIsNotNone(real_identity(safe_tool))
+            with mock.patch.dict(os.environ, {"PATH": f"{writable}:{safe}"}):
+                self.assertEqual(real_resolve("npm"), str(safe_tool))
+            with mock.patch.object(config, "project_root", return_value=safe):
+                self.assertIsNone(real_resolve(str(safe_tool)))
+            self.assertIsNone(real_identity(alias))
+            self.assertIsNone(real_resolve(str(stored)))
+            project_tool = self.project / "npm"
+            project_tool.parent.mkdir(parents=True, exist_ok=True)
+            project_tool.write_text("#!/bin/sh\nexit 0\n")
+            project_tool.chmod(0o755)
+            self.assertIsNone(real_resolve(str(project_tool)))
+        self.oversize(self.npm_root / "_cacache")
+        cfg = self.dcfg(["package-caches"])
+        original = host.cache_action_blockers
+
+        def changed(action, runner):
+            reasons = original(action, runner)
+            if action["key"] == "npm":
+                caches.executable_identity.side_effect = lambda _path: (
+                    "replacement",
+                    1,
+                    1,
+                    1,
+                )
+            return reasons
+
+        with mock.patch.object(host, "cache_action_blockers", side_effect=changed):
+            report = self.observe(cfg)
+        self.assertFalse(self.commands("npm", "cache", "clean"))
+        self.assertTrue(
+            any("executable changed" in failure for failure in report["failures"])
+        )
+
+    def test_real_npm_purges_a_disposable_download_cache(self):
+        npm = shutil.which("npm")
+        if not npm or not caches.executable_identity.side_effect(Path(npm)):
+            self.skipTest("trusted npm is required")
+        npm_root = self.home / ".npm"
+        package = self.tmp / "package"
+        package.mkdir()
+        (package / "package.json").write_text('{"name":"audit-test","version":"1.0.0"}')
+        (package / "payload").write_bytes(os.urandom(2 * 1024 * 1024))
+        clean_env = {"PATH": caches.SYSTEM_TOOL_PATH, "HOME": str(self.home)}
+        subprocess.run(
+            [
+                npm,
+                "pack",
+                str(package),
+                "--pack-destination",
+                str(self.tmp),
+                "--cache",
+                str(npm_root),
+            ],
+            env=clean_env,
+            cwd="/",
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                npm,
+                "cache",
+                "add",
+                str(self.tmp / "audit-test-1.0.0.tgz"),
+                "--cache",
+                str(npm_root),
+            ],
+            env=clean_env,
+            cwd="/",
+            check=True,
+            capture_output=True,
+        )
+        target = npm_root / "_cacache"
+        self.assertTrue(target.is_dir())
+        fake_run = self.runner
+
+        def runner(args, **kwargs):
+            if args[0] == npm or args[:2] == ["du", "-sk"]:
+                return engine.run(args, **kwargs)
+            return fake_run(args, **kwargs)
+
+        fake_resolve = caches.resolve_tool.side_effect
+        with (
+            mock.patch.dict(os.environ, {"NPM_CONFIG_CACHE": str(npm_root)}),
+            mock.patch.object(
+                caches,
+                "resolve_tool",
+                side_effect=lambda name: npm if name == "npm" else fake_resolve(name),
+            ),
+        ):
+            cfg = self.dcfg(
+                ["package-caches"], dedicated={"cache_budgets_mib": {"npm": 1}}
+            )
+            ctx = engine.Context.build(cfg, runner)
+            report = engine.cleanup(
+                cfg, ctx=ctx, disk_fn=lambda: make_disk(92), use_lock=False
+            )
+        self.assertFalse(target.exists(), report["cache_budgets"])
+        self.assertTrue(any(row.get("key") == "npm" for row in report["executed"]))
+        self.assertTrue((package / "payload").is_file())
 
     def test_excluded_cache_and_untrusted_commands_are_refused(self):
         cache = self.npm_root / "_cacache"

@@ -206,16 +206,31 @@ These remain after every check. They are the price of the opt-in stages.
 - *Same name, new volume.* Docker has no compare-and-delete for volumes. A
   generated name is random, so only deliberate recreation within that instant
   could collide.
-- *Missed use.* A mount that begins and ends between two sweeps is seen through
-  Docker's event buffer. It holds the last 256 events and is lost when the daemon
-  restarts. A full buffer blocks deletion for the sweep and restarts retention.
-  An unobserved daemon restart can still hide a mount and shorten the interval
-  since last use. Reports set `docker_events.possibly_truncated` for full buffers.
+- *Missed use.* The timer starts a read-only event collector. Short, overlapping
+  queries extend a bounded checkpoint only while the unfiltered event history
+  remains available. A filtered count cannot prove continuity because unrelated
+  events also consume the daemon's 256 slots. The collector stores the latest
+  volume activity and checks an overlapping event when one is available. A full
+  or discontinuous window restarts retention unless a separate verified replay
+  covers it. Daemon process changes, failed inventory and invalid cursors also
+  restart retention.
+- *Bind aliases.* The inventory compares both directions of path containment,
+  resolves symlinks and checks existing directory identities. An unreadable
+  bind source is conservatively treated as a possible reference. Docker volume
+  events do not describe short-lived bind aliases. A bind that exists only
+  between scans, alias changes after inspection, and unrelated nested mounts
+  exposed through a recursive bind remain limitations. Docker itself only
+  interlocks removal against its native volume references.
 - *Host processes.* Open files are checked through `/proc`. A process that opens a
   volume's directory later is not excluded.
 
 **Package caches**
 
+- Cache probes and cleanup use absolute, verified package-manager commands.
+  Executable and symlink ownership and directory permissions are checked before
+  invoking a tool. Cleanup also compares the executable identity with the one
+  captured during planning. Commands run from the filesystem root with a
+  restricted environment and a trusted interpreter search path.
 - npm, npx, pip and pnpm have no lock shared with running installs. The process
   table is checked when planning, before the action and directly before the
   command. An install that starts after that can fail and needs a retry. Project

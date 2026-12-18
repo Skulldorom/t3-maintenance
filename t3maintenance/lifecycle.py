@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import config
@@ -11,9 +12,17 @@ from .docker import (
     PROTECTED_ROLES,
     anonymous_volume_problems,
 )
-from .inventory import exclusion_match, path_excluded
+from .inventory import exclusion_match
 from .provenance import PROVENANCE_LABEL, VALID_PROVENANCE
-from .util import age_hours, is_within, iso, parse_timestamp, utcnow
+from .util import (
+    age_hours,
+    canonical_path,
+    is_within,
+    iso,
+    parse_timestamp,
+    paths_overlap,
+    utcnow,
+)
 
 DISPOSABLE_ROLES = {
     "ci",
@@ -860,6 +869,8 @@ def _volume_explicit(volume, cfg: dict, snapshot, *, critical: bool = False) -> 
     exclusion = exclusion_match("volume", volume.name, volume.name, cfg)
     if exclusion:
         reasons.append(exclusion)
+    if volume.mountpoint:
+        reasons.extend(volume_path_protections(volume.mountpoint, cfg))
     if volume.driver != "local":
         reasons.append(f"volume uses non-local or unknown driver {volume.driver!r}")
     if volume.driver_options not in (None, {}):
@@ -1176,11 +1187,38 @@ def track_unreferenced(
     if not _same_tracked_instance(volume, previous, daemon_id):
         return now
     since = parse_timestamp(previous["details"].get("unreferenced_since"))
-    if since is None or since > now:
+    first = parse_timestamp(previous.get("first_seen_at"))
+    last = parse_timestamp(previous.get("last_seen_at"))
+    if not (first and since and last and first <= since <= last <= now):
         return now
     if last_activity is not None and last_activity > since.timestamp():
         return now
     return since
+
+
+def volume_path_protections(mountpoint, cfg, *, require_existing=False):
+    reasons = []
+    try:
+        target = canonical_path(mountpoint, missing_ok=not require_existing)
+        if require_existing and not target.is_dir():
+            raise ValueError("volume mountpoint is not a directory")
+        for raw in cfg.get("protected_paths", []):
+            if paths_overlap(target, canonical_path(raw, missing_ok=True)):
+                reasons.append(f"volume overlaps configured protected path {raw!r}")
+        for raw in cfg.get("exclusions", {}).get("paths", []):
+            # A wildcard can match a descendant. Its literal directory prefix
+            # bounds the part of the tree where a match could occur.
+            literal = re.split(r"[?*\[]", raw, maxsplit=1)[0]
+            candidate = Path(literal)
+            if literal != raw and not literal.endswith("/"):
+                candidate = candidate.parent
+            if paths_overlap(target, canonical_path(candidate, missing_ok=True)):
+                reasons.append(f"volume overlaps configured excluded path rule {raw!r}")
+    except (OSError, RuntimeError, ValueError):
+        reasons.append(
+            "volume mountpoint or configured path identity could not be verified"
+        )
+    return reasons
 
 
 def assess_anonymous_volume(
@@ -1207,11 +1245,16 @@ def assess_anonymous_volume(
     truncated = activity.get("possibly_truncated", False)
     since = track_unreferenced(
         volume,
-        None if truncated else previous,
+        None
+        if truncated or activity.get("continuity_reset") or not activity["ok"]
+        else previous,
         daemon_id=daemon_id,
         last_activity=activity["volume_activity"].get(volume.name),
         now=now,
     )
+    mounts_incomplete = any(not container.mounts_complete() for container in containers)
+    if mounts_incomplete or not activity["ok"]:
+        since = None
     reasons = []
     if cfg.get("host_mode") != "dedicated":
         reasons.append("anonymous volume cleanup requires host_mode='dedicated'")
@@ -1245,17 +1288,14 @@ def assess_anonymous_volume(
     if exclusion:
         reasons.append(exclusion)
     if volume.mountpoint:
-        excluded = path_excluded(volume.mountpoint, cfg)
-        if excluded:
-            reasons.append(excluded)
-        if any(
-            is_within(Path(volume.mountpoint), Path(item))
-            for item in cfg.get("protected_paths", [])
-        ):
-            reasons.append("volume is inside a configured protected path")
+        reasons.extend(
+            volume_path_protections(volume.mountpoint, cfg, require_existing=True)
+        )
+    if volume.uncertain_bind_references:
+        reasons.append("bind mount path identity could not be verified")
     if volume.attached:
         reasons.append("volume is still referenced by a container")
-    if any(not container.mounts_complete() for container in containers):
+    if mounts_incomplete:
         reasons.append(
             "a container has unreadable mount metadata; volume references "
             "are incomplete"
@@ -1321,19 +1361,10 @@ def _apply_anonymous_policy(result: dict, policy: dict, volume) -> None:
     if not volume.anonymous:
         return
     if volume.attached:
-        enabled = not any(
-            "cleanup is disabled" in item or "requires host_mode" in item
-            for item in policy["reasons"]
-        )
-        if (
-            enabled
-            and not result["cleanup_eligible"]
-            and not result.get("pending_after_container_removal")
-        ):
-            # No adoption or label is needed; only the reference keeps it.
-            reasons = ["volume is still referenced by a container"]
+        if not result["cleanup_eligible"]:
+            reasons = _dedupe([*result["protected_reasons"], *policy["reasons"]])
             result["protected_reasons"] = reasons
-            result["cleanup_reason"] = reasons[0]
+            result["cleanup_reason"] = "; ".join(reasons)
             _with_categories(result, reasons)
         return
     result["anonymous_policy"] = policy

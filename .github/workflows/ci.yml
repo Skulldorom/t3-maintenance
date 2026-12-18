@@ -78,13 +78,15 @@ jobs:
         run: |
           command -v dockerd
           command -v containerd
+          command -v unshare
+          command -v nsenter
           sudo docker compose version
           sudo docker buildx version
           sudo docker pull redis:7-alpine
           sudo docker pull postgres:16-alpine
 
       - name: Test with private Docker sockets
-        run: sudo env T3_MAINT_REQUIRE_REAL_DOCKER=1 python3 -m unittest discover -s tests -p test_docker_integration.py -v
+        run: sudo unshare --mount --propagation private -- env T3_MAINT_REQUIRE_REAL_DOCKER=1 python3 -m unittest discover -s tests -p test_docker_integration.py -v
 
   shellcheck:
     name: ShellCheck

@@ -114,6 +114,15 @@ The first sweep after the upgrade starts the clock for every unused anonymous
 volume, however old it is. Expect the first removals 60 minutes later, or 15
 minutes later if the disk stays critical.
 
+The upgrade installs `t3-maintenance-events.service` alongside the timer. The
+timer starts and stops the collector, which polls Docker every five seconds
+while the anonymous-volume stage is enabled on a dedicated host. Check
+`systemctl status t3-maintenance-events.service` and the `docker_events` section
+of the cleanup report if retention keeps restarting. The collector writes a
+bounded, private checkpoint under the maintenance state directory. It performs
+no Docker writes. A lost or unreadable checkpoint falls back to verified daemon
+history where available.
+
 Before enabling, check for anonymous volumes you want to keep:
 
 ```sh
