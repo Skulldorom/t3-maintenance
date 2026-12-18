@@ -1949,9 +1949,14 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         self.assertTrue(self._volume_exists(volume))
         return volume
 
-    def _df(self):
-        stat = os.statvfs(self.tmp)
-        return stat.f_bavail * stat.f_frsize
+    def _allocated_bytes(self, *directories):
+        # Read allocated filesystem blocks under the disposable daemons. A
+        # host-wide free-space delta also includes traffic from unrelated jobs.
+        paths = [
+            str(self.tmp / path) for path in directories if (self.tmp / path).is_dir()
+        ]
+        output = self._run(["/usr/bin/du", "-s", "-x", "-B1", *paths]).stdout
+        return sum(int(line.split()[0]) for line in output.splitlines())
 
     def test_storage_pressure_from_orphaned_volumes_is_recovered(self):
         self._create_thread("task-live")
@@ -1983,7 +1988,7 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         eligible = dry["anonymous_volumes"]["eligible"]
         self.assertGreater(eligible["size_bytes"], 60 * 10**6)
 
-        before = self._df()
+        before = self._allocated_bytes("docker-data/volumes")
         report = self._cleanup(cfg, disk_percent=96)
         self.assertEqual(report["failures"], [])
         self.assertEqual(
@@ -1993,8 +1998,8 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         removed = report["anonymous_volumes"]["removed"]
         self.assertEqual(removed["count"], len(orphans))
         self.assertEqual(removed["size_bytes"], eligible["size_bytes"])
-        # Other users of this filesystem can move free space a little.
-        self.assertGreater(self._df() - before, 30 * 10**6)
+        freed = before - self._allocated_bytes("docker-data/volumes")
+        self.assertGreater(freed, 50 * 10**6)
         self.assertTrue(self._container_running(running))
         self.assertTrue(self._container_exists(stopped))
         # The fixed fake disk never improves, so the report must say so.
@@ -2139,7 +2144,7 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         self.assertTrue(started.is_dir())
         time.sleep(4)
         self.assertIsNone(live.poll())
-        before = self._df()
+        before = self._allocated_bytes("docker-data", "containerd-data")
         report = self._cleanup(cfg, disk_percent=96)
         action = next(
             row for row in report["executed"] if row["stage"] == "docker-build-cache"
@@ -2147,7 +2152,7 @@ class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
         self.assertEqual(
             [row["budget_mib"] for row in action["passes"]], [2048, 1024, 512, 0]
         )
-        freed = self._df() - before
+        freed = before - self._allocated_bytes("docker-data", "containerd-data")
         output, _ = live.communicate(timeout=120)
         self.assertEqual(live.returncode, 0, output)
         self.assertTrue(self._image_exists("live"))
