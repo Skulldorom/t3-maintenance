@@ -221,7 +221,7 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         self.assertIn("Permission denied", scan["error"])
 
     def test_action_activity_reasons_and_integrity_protection(self):
-        cache = self.home / ".npm" / "_cacache"
+        cache = self.home / ".cache" / "opencode"
         entry = cache / "entry"
         entry.mkdir(parents=True)
         payload = entry / "blob"
@@ -229,7 +229,9 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         old = (utcnow() - timedelta(days=10)).timestamp()
         os.utime(entry, (old, old))
         os.utime(cache, (old, old))
-        cfg = self.dcfg(["package-caches"], dedicated={"cache_budgets_mib": {"npm": 0}})
+        cfg = self.dcfg(
+            ["package-caches"], dedicated={"cache_budgets_mib": {"opencode": 0}}
+        )
         self.runner.du[str(entry)] = 4096
         data = host.cache_inventory(cfg, self.runner)
         actions = host.plan_cache_actions(data, cfg, self.runner)
@@ -432,9 +434,9 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
                 "runtime-versions",
                 "browser-caches",
             ],
-            dedicated={"cache_budgets_mib": {"npm": 0}},
+            dedicated={"cache_budgets_mib": {"opencode": 0}},
         )
-        cache = self.home / ".npm" / "_cacache"
+        cache = self.home / ".cache" / "opencode"
         entry = cache / "entry"
         entry.mkdir(parents=True)
         blob = entry / "blob"
@@ -592,10 +594,17 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         rotated = logs / "server.log.1"
         rotated.write_text("rotated-log", encoding="utf-8")
         os.utime(rotated, (old, old))
-        with mock.patch.object(
-            host,
-            "action_activity_reasons",
-            return_value=["path is in use by active process(es) 77 via fd"],
+        with (
+            mock.patch.object(
+                host,
+                "action_activity_reasons",
+                return_value=["path is in use by active process(es) 77 via fd"],
+            ),
+            mock.patch.object(
+                host,
+                "package_manager_activity",
+                return_value=["npm is active (pid 77)"],
+            ),
         ):
             report = self.cleanup_with(cfg, snapshot=self.make_snapshot())
         self.assertTrue(entry.exists())
@@ -606,7 +615,13 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
                 for action in report["executed"]
             )
         )
-        for stage in ("package-caches", "logs", "runtime-versions", "browser-caches"):
+        self.assertIn(
+            "npm is active (pid 77)", " ".join(report["blockers"]["package-caches"])
+        )
+        self.assertFalse(
+            any(call[:3] == ["npm", "cache", "clean"] for call in self.runner.calls)
+        )
+        for stage in ("logs", "runtime-versions", "browser-caches"):
             self.assertIn(host.HOST_REPORT_ONLY, report["blockers"][stage])
 
     def test_native_uv_command_is_only_whitelisted_and_ignores_activity_gate(self):

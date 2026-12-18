@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config, docker
@@ -62,6 +63,15 @@ RAW_CREATE_POSITIONS = {
 }
 
 
+# Session ids that providers export to the commands they run, for environments
+# where T3's own variable is missing. T3 stores the same ids.
+PROVIDER_SESSION_VARIABLES = (
+    "OPENCODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+)
+
+
 def _safe_task_id(value) -> str | None:
     if not isinstance(value, str):
         return None
@@ -93,8 +103,12 @@ def resolve_task_id(env=None, state_db=None) -> tuple[str | None, str | None, st
     direct = _safe_task_id(env.get("T3CODE_THREAD_ID"))
     if direct:
         return direct, "environment:T3CODE_THREAD_ID", "T3 agent thread environment"
-    session_id = _safe_task_id(env.get("OPENCODE_SESSION_ID"))
-    if not session_id:
+    sessions = {
+        name: value
+        for name in PROVIDER_SESSION_VARIABLES
+        if (value := _safe_task_id(env.get(name)))
+    }
+    if not sessions:
         return (
             None,
             None,
@@ -112,14 +126,21 @@ def resolve_task_id(env=None, state_db=None) -> tuple[str | None, str | None, st
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         conn.execute("BEGIN")
-        matches = {
-            row["thread_id"]
-            for row in conn.execute(
-                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads "
-                "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? LIMIT 3",
-                (session_id,),
-            )
-        }
+        matches = set()
+        sources = []
+        for name, session_id in sessions.items():
+            rows = {
+                row["thread_id"]
+                for row in conn.execute(
+                    "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads "
+                    "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? LIMIT 3",
+                    (session_id,),
+                )
+            }
+            if rows:
+                sources.append(name)
+            # One provider started inside another must agree on the task.
+            matches |= rows
         if any(
             not _safe_task_id(task) or _safe_task_id(task) != task for task in matches
         ):
@@ -139,7 +160,7 @@ def resolve_task_id(env=None, state_db=None) -> tuple[str | None, str | None, st
             return None, None, "mapped T3 task is absent from the thread projection"
         return (
             task,
-            "environment:OPENCODE_SESSION_ID->T3 provider thread",
+            f"environment:{sources[0]}->T3 provider thread",
             "unique read-only T3 provider-session mapping",
         )
     except sqlite3.Error as exc:
@@ -479,6 +500,9 @@ def _sanitize_event_record(event: dict, prefix: str = DEFAULT_PREFIX) -> dict | 
         return None
     if not isinstance(status, str) or not status or len(status) > 128:
         return None
+    if status.startswith(("exec_", "health_status")):
+        # Frequent, useless as evidence, and exec events quote full commands.
+        return None
     actor = event.get("Actor") or event.get("actor") or {}
     if not isinstance(actor, dict):
         return None
@@ -505,12 +529,8 @@ def _sanitize_event_record(event: dict, prefix: str = DEFAULT_PREFIX) -> dict | 
         name = actor_id
     time_value = event.get("time") or event.get("Time")
     if isinstance(time_value, (int, float)) and not isinstance(time_value, bool):
-        from datetime import datetime, timezone
-
         timestamp = iso(datetime.fromtimestamp(time_value, timezone.utc))
     elif isinstance(event.get("timeNano"), int):
-        from datetime import datetime, timezone
-
         timestamp = iso(datetime.fromtimestamp(event["timeNano"] / 1e9, timezone.utc))
     else:
         timestamp = iso()
@@ -536,6 +556,22 @@ def parse_docker_event_line(line: str, prefix: str = DEFAULT_PREFIX) -> dict | N
     return _sanitize_event_record(value, prefix)
 
 
+def _volume_use(line: str) -> tuple[str, str, str] | None:
+    """Return ``(volume, container id, time)`` for a volume mount event."""
+    try:
+        event = json.loads(line)
+        if event["Type"] != "volume" or event["Action"] != "mount":
+            return None
+        volume = event["Actor"]["ID"]
+        container = event["Actor"]["Attributes"]["container"]
+        moment = datetime.fromtimestamp(event["timeNano"] / 1e9, timezone.utc)
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
+        return None
+    if not isinstance(volume, str) or not isinstance(container, str):
+        return None
+    return volume[:256], container[:256], iso(moment)
+
+
 def ingest_docker_events(
     lines, path: Path | None = None, *, prefix: str = DEFAULT_PREFIX
 ) -> dict:
@@ -543,7 +579,10 @@ def ingest_docker_events(
 
     This is an optional audit/attachment ledger; direct Docker labels remain
     the authoritative attribution and survival mechanism across restarts.
-    Unlabelled events cannot be reliably attributed and are reported skipped.
+    Unlabelled events cannot be reliably attributed and are reported skipped,
+    except that a volume mounted by an already recorded container inherits that
+    container's task. The ledger is evidence for people; it never authorizes or
+    blocks cleanup.
     """
     target = Path(path) if path else events_path()
     ensure_private_dir(target.parent)
@@ -572,6 +611,23 @@ def ingest_docker_events(
                 if isinstance(line, str)
                 else None
             )
+            if event is None and isinstance(line, str) and (use := _volume_use(line)):
+                # Docker never copies a container's labels to the volumes its
+                # image declares. The mount event is the only link.
+                volume, container_id, moment = use
+                owner = data["records"].get(f"container:{container_id}")
+                if isinstance(owner, dict) and _safe_task_id(owner.get("task_id")):
+                    event = {
+                        "kind": "volume",
+                        "id": volume,
+                        "name": volume,
+                        "action": "mount",
+                        "task_id": owner["task_id"],
+                        "provenance": "event-monitor",
+                        "container": owner.get("name"),
+                        "labels": {},
+                        "updated_at": moment,
+                    }
             if event is None:
                 skipped += 1
                 continue
@@ -780,7 +836,7 @@ def provenance_summary(prefix: str = DEFAULT_PREFIX) -> dict:
         "primary_mechanism": "Attribution labels on supported local Docker create commands; Compose and builds pass through",
         "task_environment": [
             "T3CODE_THREAD_ID",
-            "OPENCODE_SESSION_ID->T3 provider thread",
+            *(f"{name}->T3 provider thread" for name in PROVIDER_SESSION_VARIABLES),
         ],
         "labels": [f"{prefix}.task-id", f"{prefix}.{PROVENANCE_LABEL}"],
         "provenance_sources": sorted(VALID_PROVENANCE),

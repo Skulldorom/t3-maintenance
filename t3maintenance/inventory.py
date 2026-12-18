@@ -161,6 +161,9 @@ class ResourceInventory:
         self.load_failed = False
         self.warnings: list[str] = []
         self.last_scan_complete: bool | None = None
+        # When the scan behind the saved records began. Events from this
+        # moment on have not been considered yet.
+        self.scan_started_at: str | None = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> "ResourceInventory":
@@ -219,6 +222,7 @@ class ResourceInventory:
             return inv
         inv.updated_at = raw.get("updated_at")
         inv.last_scan_complete = raw.get("last_scan_complete")
+        inv.scan_started_at = raw.get("scan_started_at")
         return inv
 
     def save(self) -> None:
@@ -246,6 +250,7 @@ class ResourceInventory:
             "schema": SCHEMA,
             "updated_at": self.updated_at,
             "last_scan_complete": self.last_scan_complete,
+            "scan_started_at": self.scan_started_at,
             "resources": {key: self.resources[key] for key in sorted(self.resources)},
         }
         atomic_write_json(self.path, payload, mode=0o600)

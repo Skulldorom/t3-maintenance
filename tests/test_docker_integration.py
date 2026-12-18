@@ -41,6 +41,9 @@ from t3maintenance import (  # noqa: E402
     engine,
     provenance,
 )
+from t3maintenance import (  # noqa: E402
+    docker as docker_module,
+)
 from t3maintenance.docker import DockerSession  # noqa: E402
 from t3maintenance.registry import Registry  # noqa: E402
 from t3maintenance.t3state import load_t3_snapshot  # noqa: E402
@@ -48,6 +51,7 @@ from t3maintenance.util import iso, run, utcnow  # noqa: E402
 
 DOCKER = "/usr/bin/docker"
 DOCKERD = "/usr/bin/dockerd"
+CONTAINERD = "/usr/bin/containerd"
 REDIS = "redis:7-alpine"
 POSTGRES = "postgres:16-alpine"
 BASE_IMAGES = (REDIS, POSTGRES)
@@ -66,8 +70,8 @@ class _DockerIntegrationBase(unittest.TestCase):
             cls.unavailable("real isolated Docker tests require Linux")
         if os.geteuid() != 0:
             cls.unavailable("real isolated Docker tests require root")
-        if not Path(DOCKER).is_file() or not Path(DOCKERD).is_file():
-            cls.unavailable("docker CLI or dockerd is not installed")
+        if not all(Path(binary).is_file() for binary in (DOCKER, DOCKERD, CONTAINERD)):
+            cls.unavailable("Docker CLI, dockerd or containerd is not installed")
         cls._image_dir = Path(tempfile.mkdtemp(prefix="t3m-docker-images-"))
         cls.addClassCleanup(shutil.rmtree, cls._image_dir, True)
         cls._image_tars = {}
@@ -130,6 +134,7 @@ class _DockerIntegrationBase(unittest.TestCase):
         self._write_wrappers()
         self.socket = self.tmp / "run" / "docker.sock"
         self._daemon = None
+        self._containerd = None
         self._daemon_log = self.tmp / "dockerd.log"
         self._loaded_images = set()
         try:
@@ -143,7 +148,8 @@ class _DockerIntegrationBase(unittest.TestCase):
         test_env = dict(self._old_environ)
         test_env.pop("DOCKER_CONTEXT", None)
         test_env.pop("T3CODE_THREAD_ID", None)
-        test_env.pop("OPENCODE_SESSION_ID", None)
+        for name in provenance.PROVIDER_SESSION_VARIABLES:
+            test_env.pop(name, None)
         test_env.update(
             {
                 "HOME": str(self.home),
@@ -184,8 +190,32 @@ class _DockerIntegrationBase(unittest.TestCase):
         exec_root.mkdir()
         daemon_config = self.tmp / "daemon.json"
         daemon_config.write_text("{}\n", encoding="utf-8")
+        containerd_socket = self.tmp / "run" / "containerd.sock"
+        containerd_config = self.tmp / "containerd.toml"
+        containerd_config.write_text("version = 2\n", encoding="utf-8")
+        with (self.tmp / "containerd.log").open("wb") as log:
+            self._containerd = subprocess.Popen(
+                [
+                    CONTAINERD,
+                    "--config",
+                    str(containerd_config),
+                    "--address",
+                    str(containerd_socket),
+                    "--root",
+                    str(self.tmp / "containerd-data"),
+                    "--state",
+                    str(self.tmp / "containerd-state"),
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=self._old_environ,
+            )
         command = [
             DOCKERD,
+            "--containerd",
+            str(containerd_socket),
             "--config-file",
             str(daemon_config),
             "--data-root",
@@ -244,10 +274,15 @@ class _DockerIntegrationBase(unittest.TestCase):
             self.unavailable("isolated dockerd could not start: " + log_text[-800:])
 
     def _stop_daemon(self):
-        proc_handle = getattr(self, "_daemon", None)
+        self._stop_process(self._daemon)
+        self._stop_process(self._containerd)
+        self._daemon = None
+        self._containerd = None
+
+    @staticmethod
+    def _stop_process(proc_handle):
         if proc_handle is None:
             return
-        self._daemon = None
         try:
             if proc_handle.poll() is None:
                 try:
@@ -309,7 +344,8 @@ class _DockerIntegrationBase(unittest.TestCase):
     def _wrapper_env(self, task_id=None, opencode_session=None):
         env = dict(os.environ)
         env.pop("T3CODE_THREAD_ID", None)
-        env.pop("OPENCODE_SESSION_ID", None)
+        for name in provenance.PROVIDER_SESSION_VARIABLES:
+            env.pop(name, None)
         if task_id:
             env["T3CODE_THREAD_ID"] = task_id
         if opencode_session:
@@ -1849,6 +1885,201 @@ volumes:
             report["executed"],
         )
         self.assertEqual(report["executed"], [])
+
+
+class DockerRecoveryIntegrationTests(_DockerIntegrationBase):
+    """Unattributed anonymous volumes and BuildKit on a real private daemon."""
+
+    STAGE = "anonymous-volumes"
+
+    def setUp(self):
+        super().setUp()
+        self._require_image(REDIS)
+
+    def _config(self, *, stages=("anonymous-volumes",), minutes=0, **kwargs):
+        return self._write_config(
+            stages=stages,
+            retention={"anonymous_volumes": minutes},
+            critical_retention={"anonymous_volumes": minutes},
+            **kwargs,
+        )
+
+    def _leave_volume(self, mib=1):
+        """Run a container whose image declares VOLUME, then drop it."""
+        container = self._docker(
+            "run",
+            "-d",
+            "--network",
+            "none",
+            REDIS,
+            "sh",
+            "-c",
+            f"head -c {mib * 1024 * 1024} /dev/urandom > /data/blob",
+        ).stdout.strip()
+        self._docker("wait", container)
+        (volume,) = self._container_volume_names(container)
+        self._docker("rm", container)
+        self.assertTrue(self._volume_exists(volume))
+        return volume
+
+    def _df(self):
+        stat = os.statvfs(self.tmp)
+        return stat.f_bavail * stat.f_frsize
+
+    def test_storage_pressure_from_orphaned_volumes_is_recovered(self):
+        self._create_thread("task-live")
+        self._set_thread_active("task-live")
+        orphans = [self._leave_volume(8) for _index in range(8)]
+        self._docker("volume", "create", "pgdata")
+        self._docker("volume", "create", "--label", "keep=yes")
+        kept = set(self._docker("volume", "ls", "-q").stdout.split()) - set(orphans)
+        stopped = self._docker("create", "--network", "none", REDIS).stdout.strip()
+        (stopped_volume,) = self._container_volume_names(stopped)
+        running = self._docker(
+            "run", "-d", "--network", "none", REDIS, "sleep", "300"
+        ).stdout.strip()
+        (running_volume,) = self._container_volume_names(running)
+
+        cfg = self._config(minutes=60)
+        report = self._cleanup(cfg, disk_percent=96)
+        self.assertEqual(report["anonymous_volumes"]["removed"]["count"], 0)
+        waiting = report["anonymous_volumes"]["waiting_for_retention"]
+        self.assertEqual(waiting["count"], len(orphans))
+
+        cfg = self._config()
+        dry = self._cleanup(cfg, disk_percent=96, dry_run=True)
+        self.assertEqual(
+            {row["resource"] for row in dry["planned"] if row["stage"] == self.STAGE},
+            set(orphans),
+        )
+        self.assertTrue(all(self._volume_exists(name) for name in orphans))
+        eligible = dry["anonymous_volumes"]["eligible"]
+        self.assertGreater(eligible["size_bytes"], 60 * 10**6)
+
+        before = self._df()
+        report = self._cleanup(cfg, disk_percent=96)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(
+            set(self._docker("volume", "ls", "-q").stdout.split()),
+            kept | {stopped_volume, running_volume},
+        )
+        removed = report["anonymous_volumes"]["removed"]
+        self.assertEqual(removed["count"], len(orphans))
+        self.assertEqual(removed["size_bytes"], eligible["size_bytes"])
+        # Other users of this filesystem can move free space a little.
+        self.assertGreater(self._df() - before, 30 * 10**6)
+        self.assertTrue(self._container_running(running))
+        self.assertTrue(self._container_exists(stopped))
+        # The fixed fake disk never improves, so the report must say so.
+        self.assertIn("CRITICAL", report["unresolved_pressure"])
+
+    def test_container_created_during_cleanup_keeps_its_volume(self):
+        volume = self._leave_volume()
+        other = self._leave_volume()
+        cfg = self._config()
+        self._cleanup(cfg, dry_run=True)
+        created = []
+
+        def racing(args, **kwargs):
+            # The latest possible moment: after every check, before Docker acts.
+            if list(args[:4]) == ["docker", "volume", "rm", volume] and not created:
+                created.append(
+                    self._docker(
+                        "create", "--network", "none", "-v", f"{volume}:/data", REDIS
+                    ).stdout.strip()
+                )
+            return run(args, **kwargs)
+
+        report = self._cleanup(cfg, runner=racing)
+        self.assertTrue(created, report)
+        self.assertTrue(self._volume_exists(volume))
+        self.assertFalse(self._volume_exists(other))
+        self.assertEqual(report["failures"], [])
+
+    def test_short_reuse_between_sweeps_restarts_retention(self):
+        volume = self._leave_volume()
+        cfg = self._config(minutes=60)
+        # The event query overlaps the previous sweep by up to two seconds.
+        time.sleep(2.1)
+        self._cleanup(cfg)
+        path = self.state / "inventory.json"
+
+        def since():
+            record = json.loads(path.read_text())["resources"][f"volume:{volume}"]
+            return record["details"]["unreferenced_since"]
+
+        data = json.loads(path.read_text())
+        old = iso(utcnow() - timedelta(minutes=59))
+        data["resources"][f"volume:{volume}"]["details"]["unreferenced_since"] = old
+        path.write_text(json.dumps(data))
+        self._cleanup(cfg)
+        self.assertEqual(since(), old)
+        self._docker(
+            "run", "--rm", "--network", "none", "-v", f"{volume}:/x", REDIS, "true"
+        )
+        self._cleanup(cfg)
+        self.assertNotEqual(since(), old)
+        self.assertTrue(self._volume_exists(volume))
+
+    def test_shared_host_keeps_orphaned_volumes(self):
+        volume = self._leave_volume()
+        cfg = self._config(stages=(), host_mode="shared")
+        self._cleanup(cfg, disk_percent=96)
+        self._cleanup(cfg, disk_percent=96)
+        self.assertTrue(self._volume_exists(volume))
+
+    def _build(self, name, command, *, background=False):
+        context = self.tmp / f"context-{name}"
+        context.mkdir()
+        (context / "Dockerfile").write_text(
+            f"FROM {REDIS}\nRUN {command}\n", encoding="utf-8"
+        )
+        args = [DOCKER, "build", "--network", "none", "-t", name, str(context)]
+        if not background:
+            self._run(args)
+            return None
+        return subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+
+    def _build_cache_bytes(self):
+        session = DockerSession(config.load_config())
+        session.verify()
+        return docker_module.disk_usage(session)["build_cache_bytes"]
+
+    def test_critical_pressure_empties_build_cache_but_not_an_active_build(self):
+        # 40 MiB is far below the budget: the case that recovered nothing.
+        self._build("big", "head -c 41943040 /dev/urandom > /blob")
+        self._docker("image", "rm", "big")
+        cfg = self._config(stages=(), capabilities={"buildkit": True})
+        self.assertGreater(self._build_cache_bytes(), 35 * 10**6)
+        self._cleanup(cfg, disk_percent=80)
+        self.assertGreater(self._build_cache_bytes(), 35 * 10**6)
+
+        started = self.tmp / "context-live"
+        live = self._build(
+            "live",
+            "head -c 1048576 /dev/urandom > /a && sleep 12 && sha256sum /a",
+            background=True,
+        )
+        self.addCleanup(live.kill)
+        self.assertTrue(started.is_dir())
+        time.sleep(4)
+        self.assertIsNone(live.poll())
+        before = self._df()
+        report = self._cleanup(cfg, disk_percent=96)
+        action = next(
+            row for row in report["executed"] if row["stage"] == "docker-build-cache"
+        )
+        self.assertEqual(
+            [row["budget_mib"] for row in action["passes"]], [2048, 1024, 512, 0]
+        )
+        freed = self._df() - before
+        output, _ = live.communicate(timeout=120)
+        self.assertEqual(live.returncode, 0, output)
+        self.assertTrue(self._image_exists("live"))
+        self.assertLess(self._build_cache_bytes(), 35 * 10**6)
+        self.assertGreater(freed, 30 * 10**6)
 
 
 if __name__ == "__main__":

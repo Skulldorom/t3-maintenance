@@ -6,7 +6,7 @@ import copy
 import os
 from pathlib import Path
 
-from .util import MaintenanceError, load_json
+from .util import MaintenanceError, atomic_write_json, load_json, utcnow
 
 CONFIG_VERSION = 3
 
@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
         "unused-networks": False,
         "unused-images": False,
         "disposable-volumes": False,
+        # Unattributed Docker-anonymous volumes with no container reference.
+        "anonymous-volumes": False,
         "package-caches": False,
         "logs": False,
         "runtime-versions": False,
@@ -53,6 +55,7 @@ DEFAULT_CONFIG = {
             "completed_task_grace": 30,
             "stopped_containers": 60,
             "volumes": 60,
+            "anonymous_volumes": 60,
             "networks": 60,
             "images": 1440,
             "build_cache": 1440,
@@ -64,6 +67,7 @@ DEFAULT_CONFIG = {
             "completed_task_grace": 5,
             "stopped_containers": 15,
             "volumes": 15,
+            "anonymous_volumes": 15,
             "networks": 15,
             "images": 360,
             "build_cache": 360,
@@ -410,6 +414,7 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         "unused-networks",
         "unused-images",
         "disposable-volumes",
+        "anonymous-volumes",
         "package-caches",
         "logs",
         "runtime-versions",
@@ -538,6 +543,59 @@ def validate_config(raw) -> tuple[dict, list[str]]:
             raise MaintenanceError("protected_paths entries must be absolute paths")
     cfg["protected_paths"] = protected
     return cfg, notes
+
+
+def set_automatic_stages(
+    enable, disable=(), *, apply: bool = False, path: Path | None = None
+) -> dict:
+    """Turn automatic stages on or off in the live config file.
+
+    Only the named stage flags change. The result is validated before anything
+    is written, and the previous file is kept beside it.
+    """
+    target = Path(path) if path else config_path()
+    raw = load_json(target)
+    if not isinstance(raw, dict) or raw.get("config_version") != CONFIG_VERSION:
+        raise MaintenanceError(
+            f"config must be version {CONFIG_VERSION}; run the installer to migrate it"
+        )
+    enable, disable = list(enable), list(disable)
+    unknown = (set(enable) | set(disable)) - set(AUTOMATIC_STAGE_KEYS)
+    if unknown:
+        raise MaintenanceError("unknown stages: " + ", ".join(sorted(unknown)))
+    both = set(enable) & set(disable)
+    if both:
+        raise MaintenanceError(
+            "stages both enabled and disabled: " + ", ".join(sorted(both))
+        )
+    before, _notes = validate_config(raw)
+    updated = copy.deepcopy(raw)
+    stages = dict(updated.get("automatic_stages") or {})
+    stages.update({key: True for key in enable})
+    stages.update({key: False for key in disable})
+    updated["automatic_stages"] = stages
+    after, _notes = validate_config(updated)
+    changes = {
+        key: {"from": before["automatic_stages"][key], "to": value}
+        for key, value in after["automatic_stages"].items()
+        if before["automatic_stages"][key] != value
+    }
+    result = {
+        "result": "unchanged" if not changes else ("updated" if apply else "planned"),
+        "applied": False,
+        "config": str(target),
+        "changes": changes,
+        "automatic_cleanup": after["automatic_cleanup"],
+        "lifecycle_dry_run": after["lifecycle_dry_run"],
+        "host_mode": after["host_mode"],
+    }
+    if apply and changes:
+        stamp = utcnow().strftime("%Y%m%d-%H%M%S-%f")
+        backup = target.with_name(f"{target.name}.bak-{stamp}")
+        atomic_write_json(backup, raw, mode=0o600)
+        atomic_write_json(target, updated, mode=0o600)
+        result.update(applied=True, backup=str(backup))
+    return result
 
 
 def load_config(path: Path | None = None) -> dict:

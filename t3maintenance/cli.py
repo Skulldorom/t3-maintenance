@@ -27,6 +27,16 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("version")
     sub.add_parser("resources")
     sub.add_parser("attribution")
+    stages_parser = sub.add_parser(
+        "stages", help="show or change which stages run automatically"
+    )
+    stages_parser.add_argument("--enable", action="append", default=[], metavar="STAGE")
+    stages_parser.add_argument(
+        "--disable", action="append", default=[], metavar="STAGE"
+    )
+    stages_parser.add_argument(
+        "--apply", action="store_true", help="write the change; default is a preview"
+    )
     cleanup_parser = sub.add_parser("cleanup")
     cleanup_parser.add_argument("--dry-run", action="store_true")
     cleanup_parser.add_argument(
@@ -137,6 +147,27 @@ def main(argv=None) -> int:
             _print(report)
             inventory = report["docker"].get("inventory") or {}
             return 0 if inventory.get("ok", False) else 1
+        if args.command == "stages":
+            if args.enable or args.disable:
+                with reporting.maintenance_lock():
+                    _print(
+                        config.set_automatic_stages(
+                            args.enable, args.disable, apply=args.apply
+                        )
+                    )
+            else:
+                _print(
+                    {
+                        key: cfg[key]
+                        for key in (
+                            "host_mode",
+                            "automatic_cleanup",
+                            "lifecycle_dry_run",
+                            "automatic_stages",
+                        )
+                    }
+                )
+            return 0
         if args.command == "monitor":
             return engine.monitor(cfg)
         if args.command == "resources":

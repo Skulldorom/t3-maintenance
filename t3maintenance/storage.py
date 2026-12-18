@@ -117,6 +117,39 @@ def target_status(disk: dict, cfg: dict) -> dict:
     }
 
 
+def recovery_deficit(disk: dict, cfg: dict) -> dict:
+    """KiB that must still be freed, per filesystem, to meet both targets.
+
+    Matches ``df``: capacity is used / (used + available), rounded up, so space
+    reserved for root never counts as reclaimable.
+    """
+    required = min_free_kib(cfg)
+    rows = []
+    for item in disk.get("filesystems") or []:
+        used = item.get("used_kib")
+        available = item.get("available_kib")
+        if type(used) is not int or type(available) is not int:
+            continue
+        allowed = (used + available) * cfg["target_threshold"] // 100
+        for_percent = max(0, used - allowed)
+        for_free = max(0, required - available)
+        rows.append(
+            {
+                "path": item.get("path"),
+                "filesystem": item.get("filesystem"),
+                "for_percent_kib": for_percent,
+                "for_min_free_kib": for_free,
+                "needed_kib": max(for_percent, for_free),
+            }
+        )
+    needed = max((row["needed_kib"] for row in rows), default=0)
+    return {
+        "filesystems": rows,
+        "needed_kib": needed,
+        "needed_human": human_kib(needed),
+    }
+
+
 def pressure_status(disk: dict, cfg: dict) -> dict:
     items = disk.get("filesystems") or []
     required = min_free_kib(cfg)

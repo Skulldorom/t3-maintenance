@@ -13,7 +13,7 @@ APT_CACHE_PATH = Path("/var/cache/apt/archives")
 
 MANUAL_CACHE_COMMANDS = {
     "npm download cache": "npm cache clean --force",
-    "npx cache": 'rm -rf "$HOME/.npm/_npx"',
+    "npx cache": "npm cache npx rm --force",
     "pip cache": "pip cache purge",
     "pnpm store": "pnpm store prune",
     "APT download cache": "apt-get clean",
@@ -43,8 +43,57 @@ def is_protected(path, cfg: dict | None = None) -> bool:
     return False
 
 
+def _tool_fallback_dirs() -> list[Path]:
+    """Common per-user install locations that systemd leaves off PATH."""
+    home = Path.home()
+    return [
+        Path("/usr/local/bin"),
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+        home / ".local" / "share" / "pnpm",
+    ]
+
+
+def trusted_executable(path: Path) -> bool:
+    """A regular executable that only root or this user could have written."""
+    try:
+        info = Path(path).resolve().stat()
+    except (OSError, RuntimeError):
+        return False
+    return bool(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid in {0, os.geteuid()}
+        and not info.st_mode & 0o022
+        and os.access(path, os.X_OK)
+    )
+
+
+def locate_cache(runner, names, args) -> tuple[str | None, Path | None, str | None]:
+    """Ask a package manager for its cache path.
+
+    Returns ``(tool, path, error)``. ``tool`` is the exact command that
+    answered, and is ``None`` only when the tool is not installed.
+    """
+    for name in names:
+        candidates = [name] + [
+            str(directory / name)
+            for directory in _tool_fallback_dirs()
+            if trusted_executable(directory / name)
+        ]
+        for tool in candidates:
+            proc = runner([tool, *args], timeout=30)
+            if proc.returncode == 127:
+                continue
+            path, error = _parse_path(proc, [tool, *args])
+            return tool, path, error
+    return None, None, None
+
+
 def _command_path(runner, args) -> tuple[Path | None, str | None]:
-    proc = runner(args, timeout=30)
+    return _parse_path(runner(args, timeout=30), args)
+
+
+def _parse_path(proc, args) -> tuple[Path | None, str | None]:
     if proc.returncode != 0:
         return None, failure(proc)
     value = (proc.stdout.strip().splitlines() or [""])[-1].strip()
@@ -84,9 +133,16 @@ def _directory_entries(path: Path) -> list[Path]:
         raise MaintenanceError(f"could not list {path}: {exc}")
 
 
-def _cache_entry(label: str, path: Path | None, runner, cfg) -> dict:
+def _cache_entry(
+    label: str, path: Path | None, runner, cfg, tool=None, error=None
+) -> dict:
     if path is None:
-        return {"ok": False, "resource": label, "error": "path unavailable"}
+        return {
+            "ok": False,
+            "resource": label,
+            "tool": tool,
+            "error": error or "path unavailable",
+        }
     if is_protected(path, cfg):
         return {
             "ok": False,
@@ -101,6 +157,7 @@ def _cache_entry(label: str, path: Path | None, runner, cfg) -> dict:
     return {
         "ok": True,
         "resource": label,
+        "tool": tool,
         "path": str(path),
         "size_kib": kib,
         "size_human": human_kib(kib),
@@ -112,42 +169,59 @@ def _cache_entry(label: str, path: Path | None, runner, cfg) -> dict:
 def cache_inventory(runner=None, cfg: dict | None = None) -> dict:
     runner = runner or run
     cfg = cfg or {}
-    npm_path, npm_error = _command_path(runner, ["npm", "config", "get", "cache"])
-    uv_path, uv_error = _command_path(runner, ["uv", "cache", "dir"])
-    pip_path, pip_error = _command_path(runner, ["pip", "cache", "dir"])
-    pnpm_path, pnpm_error = _command_path(runner, ["pnpm", "store", "path"])
+    home = Path.home()
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
+    located = {
+        "npm": locate_cache(runner, ["npm"], ["config", "get", "cache"]),
+        "uv": locate_cache(runner, ["uv"], ["cache", "dir"]),
+        "pip": locate_cache(runner, ["pip", "pip3"], ["cache", "dir"]),
+        "pnpm": locate_cache(runner, ["pnpm"], ["store", "path"]),
+    }
+    # A tool that is not installed is not an inventory failure. Leftovers at
+    # its default location are still measured and reported.
+    defaults = {
+        "npm": home / ".npm",
+        "uv": xdg_cache / "uv",
+        "pip": xdg_cache / "pip",
+        "pnpm": xdg_data / "pnpm" / "store",
+    }
+    for key, (tool, path, error) in located.items():
+        if tool is None:
+            located[key] = (None, defaults[key], None)
+
+    def entry(label, key, child=None):
+        tool, path, error = located[key]
+        target = path / child if path is not None and child else path
+        return _cache_entry(label, target, runner, cfg, tool=tool, error=error)
+
     corepack_path = Path(
-        os.environ.get(
-            "COREPACK_HOME", str(Path.home() / ".cache" / "node" / "corepack")
-        )
+        os.environ.get("COREPACK_HOME", str(home / ".cache" / "node" / "corepack"))
     )
-    apt_path = APT_CACHE_PATH
     entries = [
-        _cache_entry(
-            "npm download cache",
-            (npm_path / "_cacache") if npm_path else None,
-            runner,
-            cfg,
-        ),
-        _cache_entry(
-            "npx cache", (npm_path / "_npx") if npm_path else None, runner, cfg
-        ),
-        _cache_entry("uv cache", uv_path, runner, cfg),
-        _cache_entry("pip cache", pip_path, runner, cfg),
-        _cache_entry("pnpm store", pnpm_path, runner, cfg),
+        entry("npm download cache", "npm", "_cacache"),
+        entry("npx cache", "npm", "_npx"),
+        entry("uv cache", "uv"),
+        entry("pip cache", "pip"),
+        entry("pnpm store", "pnpm"),
         _cache_entry("Corepack cache", corepack_path, runner, cfg),
-        _cache_entry("APT download cache", apt_path, runner, cfg),
+        _cache_entry("APT download cache", APT_CACHE_PATH, runner, cfg),
     ]
+    labels = {
+        "npm": "npm download cache",
+        "uv": "uv cache",
+        "pip": "pip cache",
+        "pnpm": "pnpm store",
+    }
     errors = [
-        {"resource": "npm download cache", "error": npm_error} if npm_error else None,
-        {"resource": "uv cache", "error": uv_error} if uv_error else None,
-        {"resource": "pip cache", "error": pip_error} if pip_error else None,
-        {"resource": "pnpm store", "error": pnpm_error} if pnpm_error else None,
+        {"resource": labels[key], "error": error}
+        for key, (_tool, _path, error) in located.items()
+        if error
     ]
     return {
         "ok": all(entry["ok"] for entry in entries),
         "entries": entries,
-        "command_errors": [error for error in errors if error],
+        "command_errors": errors,
         "destructive_policy": {
             "npm": "manual only",
             "npx": "manual only",

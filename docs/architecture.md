@@ -29,7 +29,7 @@ measurement or daemon locality.
 | `t3maintenance/inventory.py` | Private persistent resource inventory, instance-token tracking, observation merge, incomplete-scan handling, outcomes and exclusions. |
 | `t3maintenance/docker.py` | Endpoint/daemon-peer verification, inventory metadata, ownership decisions, exact-ID mutations, graceful stop and builder checks. |
 | `t3maintenance/lifecycle.py` | Dedicated task-aware container/volume/network/image classification, protection reasons, volume history and task-proof evaluation. |
-| `t3maintenance/host.py` | Cache/log/runtime/browser inventory, native uv prune and offline quarantine recovery. |
+| `t3maintenance/host.py` | Cache/log/runtime/browser inventory, native cache commands and package-manager activity checks, and offline quarantine recovery. |
 | `t3maintenance/caches.py` | Shared-mode cache, Playwright and global-package reporting. |
 | `t3maintenance/worktrees.py` | Worktree, scratch and build-output reporting. |
 | `t3maintenance/adoption.py` | Explicit adoption, audited release and revocation. |
@@ -106,11 +106,16 @@ task-aware classifier alongside them:
   provenance alone do not. Running-container stops require separate opt-in.
 - A verified terminal run, no live execution and applicable grace are required.
   Attachments, protected roles, unknown metadata and conflicts prevent deletion.
-- Volumes are classified separately and never removed merely because they are
-  unreferenced. Persistent/unclassified named volumes, non-local drivers,
+- The `anonymous-volumes` stage decides on Docker's own metadata and an observed
+  unreferenced period, without task evidence. `docker_observations` stores
+  `unreferenced_since` and `last_user` in the record's `details`, which 0.3.0
+  ignores. `docker events` since the previous scan restarts the clock for volumes
+  that were used in between.
+- Other volumes are classified separately and never removed merely because they
+  are unreferenced. Persistent/unclassified named volumes, non-local drivers,
   restart-policy workloads, protected roles/labels and shared/survive/pinned
-  resources protect both container and volume. Anonymous volumes qualify only
-  through a verified disposable test container; unreferenced volumes require
+  resources protect both container and volume. In this stage anonymous volumes qualify
+  only through a verified disposable test container; unreferenced volumes require
   explicit disposable proof or same-instance previously verified inventory
   history. Volumes pending removal of referencing containers are verified again
   after container removal before `docker volume rm`.
@@ -159,7 +164,7 @@ logs, runtime versions and Playwright/Chromium are inventory only. A process
 scan, inode fingerprint, or non-blocking file lock cannot coordinate
 noncooperating writers, bind mounts, late opens, downloads, or upgrades. Use
 owner-native tools according to their locking contracts. Automated maintenance
-uses only native `uv cache prune`. Neither worktrees nor scratch nor general
+uses only each package manager's native command. Neither worktrees nor scratch nor general
 system temp directories are deletion targets.
 
 The offline quarantine helper accepts only single-link regular files, pins the
@@ -173,16 +178,17 @@ stages never call the helper.
 
 Dedicated stage order prioritizes safe reclamation:
 
-1. abandoned containers
-2. unused networks
-3. disposable volumes (including pending-after-container candidates)
-4. unused images
-5. BuildKit cache
-6. package caches
-7. logs
-8. browser caches
-9. runtime versions
-10. legacy shared-only stages, if enabled, reported as skipped in dedicated mode
+1. unreferenced anonymous volumes, which need no task evidence
+2. abandoned containers
+3. unused networks
+4. disposable volumes (including pending-after-container candidates)
+5. unused images
+6. BuildKit cache, stepping below its budget only under critical pressure
+7. package caches
+8. logs
+9. browser caches
+10. runtime versions
+11. legacy shared-only stages, if enabled, reported as skipped in dedicated mode
 
 Under pressure, cleanup measures `df`, plans all eligible actions, re-measures
 before each mutation, stops once percent and minimum-free targets are met, and
@@ -370,8 +376,9 @@ Every destructive action performs just-in-time revalidation:
   running descendants first if required, re-assess the stopped container, then
   re-prove daemon identity/locality before exact-ID removal. A failure blocks
   all remaining Docker actions in the sweep.
-- Native uv prune: pin the inspected absolute cache path and verify the
-  directory instance and protection rules immediately before invoking uv.
+- Native cache commands: rebuild the only allowed command from verified parts, pin
+  the inspected absolute cache path, and verify the directory instance, protection
+  rules and package-manager activity immediately before invoking the tool.
   Other host filesystem stages are report-only.
 - Shared owned Docker actions: preserve the ordered recheck of exact resource,
   T3 state, registry/ownership, protection, daemon locality and disk target.
