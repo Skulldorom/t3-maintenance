@@ -27,6 +27,7 @@ from t3maintenance import (  # noqa: E402
     provenance,
     reporting,
     storage,
+    telemetry,
 )
 from t3maintenance import (  # noqa: E402
     inventory as inventory_mod,
@@ -2359,6 +2360,14 @@ class CleanupTests(BaseCase):
 
 
 class ReportingTests(BaseCase):
+    def setUp(self):
+        super().setUp()
+        roots = mock.patch.object(
+            telemetry, "roots", return_value={"fixture": (self.tmp / "allocation",)}
+        )
+        roots.start()
+        self.addCleanup(roots.stop)
+
     def test_audit_persists_private_report(self):
         cfg = self.write_config()
         report = engine.audit_report(cfg, self.runner)
