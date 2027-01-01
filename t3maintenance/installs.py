@@ -19,9 +19,8 @@ from pathlib import Path
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json")
 # Files of one package are written together. Later writes are local changes.
 EDIT_SLACK_SECONDS = 120
-# npm writes its marker last, and uv creates its scripts at once. Anything after
-# that is a patch, such as "npm ci && cp fix.js node_modules/x".
-FINISHED_SLACK_SECONDS = 2
+# uv creates its activation scripts at once.
+SCAFFOLD_SLACK_SECONDS = 2
 # npm records no file hashes. A tree written by one run is the only proof that
 # no package was replaced by hand and then covered up by a later install.
 NPM_RUN_SECONDS = 900
@@ -92,7 +91,9 @@ def npm_problem(artifact: Path, lock: Path) -> str | None:
                 return f"{changed} in {key} was changed after installation"
             for _modified, written, _name in times:
                 oldest = min(oldest, written)
-                if written > finished + FINISHED_SLACK_SECONDS:
+                # npm writes its marker last. Anything later is a patch, such as
+                # "npm ci && cp fix.js node_modules/x".
+                if written > finished:
                     return f"{key} was changed after installation"
         if finished - oldest > NPM_RUN_SECONDS:
             return "packages were installed at different times"
@@ -206,7 +207,7 @@ def uv_problem(environment: Path, lock: Path) -> str | None:
                     return f"{relative} has no recorded hash"
                 if not _matches(path, digest):
                     return f"{relative} was changed after installation"
-        changed = _changed(scaffold, FINISHED_SLACK_SECONDS)
+        changed = _changed(scaffold, SCAFFOLD_SLACK_SECONDS)
         if changed:
             return f"{changed} was changed after the environment was created"
     except (OSError, ValueError, KeyError, AttributeError) as exc:

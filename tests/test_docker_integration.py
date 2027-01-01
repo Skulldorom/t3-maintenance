@@ -324,7 +324,7 @@ class _DockerIntegrationBase(unittest.TestCase):
         for line in Path("/proc/self/mounts").read_text().splitlines():
             target = line.split()[1]
             if target.startswith(f"{self.tmp}/"):
-                subprocess.run(["umount", "-l", target], capture_output=True)
+                subprocess.run(["/usr/bin/umount", "-l", target], capture_output=True)
 
     @staticmethod
     def _stop_process(proc_handle):

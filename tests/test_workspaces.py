@@ -139,7 +139,8 @@ class WorkspaceCase(BaseCase):
 
     def age(self, path, hours):
         stamp = time.time() - hours * 3600
-        for base, dirs, files in os.walk(path):
+        # Bottom up, so npm's marker stays newer than the packages.
+        for base, dirs, files in os.walk(path, topdown=False):
             for name in dirs + files:
                 os.utime(Path(base) / name, (stamp, stamp), follow_symlinks=False)
 
@@ -418,26 +419,22 @@ class ReproducibilityTests(WorkspaceCase):
 
         # A patched copy of a whole package, with or without a later install.
         (self.modules / ".package-lock.json").write_text(INSTALLED)
-        with mock.patch.object(installs, "FINISHED_SLACK_SECONDS", 0.05):
+        time.sleep(0.1)
+        shutil.rmtree(self.modules / "dep")
+        (self.modules / "dep").mkdir()
+        (self.modules / "dep" / "package.json").write_text("{}")
+        self.assertKept(self.modules, "changed after installation")
+        with mock.patch.object(installs, "NPM_RUN_SECONDS", 0.05):
             time.sleep(0.1)
-            shutil.rmtree(self.modules / "dep")
-            (self.modules / "dep").mkdir()
-            (self.modules / "dep" / "package.json").write_text("{}")
-            self.assertKept(self.modules, "changed after installation")
-            with mock.patch.object(installs, "NPM_RUN_SECONDS", 0.05):
-                time.sleep(0.1)
-                (self.modules / ".package-lock.json").write_text(INSTALLED)
-                self.assertKept(self.modules, "installed at different times")
+            (self.modules / ".package-lock.json").write_text(INSTALLED)
+            self.assertKept(self.modules, "installed at different times")
 
     def test_patch_made_right_after_the_install(self):
         self.install_again()
-        marker = (self.modules / ".package-lock.json").stat().st_ctime
-        with mock.patch.object(installs, "FINISHED_SLACK_SECONDS", 0.05):
-            self.assertEqual(len(self.sweep(apply=False)["eligible"]), 1)
-            time.sleep(0.1)
-            (self.modules / "dep" / "index.js").write_text("fix")
-            self.assertLess(time.time() - marker, installs.EDIT_SLACK_SECONDS)
-            self.assertKept(self.modules, "changed after installation")
+        self.assertEqual(len(self.sweep(apply=False)["eligible"]), 1)
+        time.sleep(0.02)
+        (self.modules / "dep" / "index.js").write_text("fix")
+        self.assertKept(self.modules, "changed after installation")
 
     def install_again(self):
         shutil.rmtree(self.modules)
@@ -513,6 +510,8 @@ class ReproducibilityTests(WorkspaceCase):
     def test_hard_links_to_a_package_store_are_not_counted_as_freed(self):
         store = self.tmp / "store"
         os.link(self.modules / "dep" / "index.js", store)
+        time.sleep(0.02)
+        (self.modules / ".package-lock.json").write_text(INSTALLED)
         _reason, freed = workspaces.inspect_tree(self.modules)
         self.assertLess(freed, 20000)
         self.assertEqual(len(self.sweep()["removed"]), 1)
@@ -553,7 +552,7 @@ class ReproducibilityTests(WorkspaceCase):
         self.assertKept(environment, "was installed from file:///root/fork")
         (info / "direct_url.json").unlink()
         (environment / "bin").mkdir()
-        with mock.patch.object(installs, "FINISHED_SLACK_SECONDS", 0.05):
+        with mock.patch.object(installs, "SCAFFOLD_SLACK_SECONDS", 0.05):
             time.sleep(0.1)
             (environment / "bin" / "activate").write_text("export TOKEN=x")
             self.assertKept(environment, "changed after the environment was created")
