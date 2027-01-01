@@ -303,8 +303,28 @@ class _DockerIntegrationBase(unittest.TestCase):
     def _stop_daemon(self):
         self._stop_process(self._daemon)
         self._stop_process(self._containerd)
+        self._stop_shims()
         self._daemon = None
         self._containerd = None
+
+    def _stop_shims(self):
+        """A shim outlives its daemon by design. Stop only this test's own."""
+        address = os.fsencode(str(self.tmp / "run" / "containerd.sock"))
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                arguments = (entry / "cmdline").read_bytes().split(b"\0")
+                if b"containerd-shim" in arguments[0] and address in arguments:
+                    children = (entry / f"task/{entry.name}/children").read_text()
+                    for pid in (*children.split(), entry.name):
+                        os.kill(int(pid), signal.SIGKILL)
+            except (OSError, ValueError):
+                continue
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            target = line.split()[1]
+            if target.startswith(f"{self.tmp}/"):
+                subprocess.run(["umount", "-l", target], capture_output=True)
 
     @staticmethod
     def _stop_process(proc_handle):

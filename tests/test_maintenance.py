@@ -5863,7 +5863,7 @@ class DedicatedHostTests(BaseCase):
         self.assertTrue(
             all((versions / name).exists() for name in ("1.0.0", "1.1.0", "2.0.0"))
         )
-        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["runtime-versions"])
+        self.assertIn(engine.LIFECYCLE_NOTE, report["blockers"]["runtime-versions"])
         # Unknown current version fails closed and protects all versions.
         probe = self.tmp / "runtime-probe"
         for name in ("1.0.0", "2.0.0"):
@@ -5919,7 +5919,7 @@ class DedicatedHostTests(BaseCase):
             report = self.cleanup_with(cfg)
         self.assertTrue(old_browser.exists())
         self.assertTrue(referenced.exists())
-        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["browser-caches"])
+        self.assertIn(engine.LIFECYCLE_NOTE, report["blockers"]["browser-caches"])
         # A symlinked/unreadable .links entry fails closed for all browsers.
         unresolved_root = self.home / ".cache" / "ms-playwright-unresolved"
         browser = unresolved_root / "chromium-300"

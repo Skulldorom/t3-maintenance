@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import stat
+import time
 import zlib
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from .util import (
     iso,
     load_json,
     parse_timestamp,
+    process_exited,
     utcnow,
 )
 
@@ -154,11 +156,17 @@ class _ActivityScanner:
             int(pid) for pid in (exclude_pids or []) if isinstance(pid, int)
         }
         self.euid = os.geteuid()
-        self.processes = []
-        self.error = None
-        self.known = True
-        self.skipped_other_uid = 0
-        self._load()
+        # An exiting process is briefly unreadable. Scan again before treating
+        # the whole table as unknown; a lasting failure still fails closed.
+        for delay in (0.1, 0.3, None):
+            self.processes = []
+            self.error = None
+            self.known = True
+            self.skipped_other_uid = 0
+            self._load()
+            if self.known or delay is None:
+                break
+            time.sleep(delay)
 
     def _unknown(self, message: str) -> None:
         if self.known:
@@ -212,7 +220,7 @@ class _ActivityScanner:
             try:
                 descriptors = list((entry / "fd").iterdir())
             except OSError as exc:
-                if exc.errno not in PROC_IGNORED_ERRNOS:
+                if exc.errno not in PROC_IGNORED_ERRNOS and not process_exited(entry):
                     self._unknown(
                         f"process {pid} file descriptors could not be inspected: {exc}"
                     )
@@ -519,7 +527,7 @@ def _npx_keys_in_environment(
         try:
             raw = (entry / "environ").read_bytes()
         except OSError as exc:
-            if exc.errno in PROC_IGNORED_ERRNOS:
+            if exc.errno in PROC_IGNORED_ERRNOS or process_exited(entry):
                 continue
             if os.geteuid() != 0 and _other_user(entry):
                 continue
@@ -883,7 +891,14 @@ HOST_REPORT_ONLY = (
 )
 
 
-def _rename_noreplace(parent_fd: int, source: str, destination: str) -> None:
+def _rename_noreplace(
+    parent_fd: int,
+    source: str,
+    destination: str,
+    *,
+    destination_fd: int | None = None,
+) -> None:
+    target_fd = parent_fd if destination_fd is None else destination_fd
     # Linux renameat2 checks destination occupancy atomically, including
     # dangling symlinks and empty directories. No check-then-rename fallback.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -899,7 +914,7 @@ def _rename_noreplace(parent_fd: int, source: str, destination: str) -> None:
         ctypes.c_uint,
     )
     rename.restype = ctypes.c_int
-    if rename(parent_fd, os.fsencode(source), parent_fd, os.fsencode(destination), 1):
+    if rename(parent_fd, os.fsencode(source), target_fd, os.fsencode(destination), 1):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), destination)
 
@@ -2283,7 +2298,13 @@ def runtime_inventory(
             (
                 child
                 for child in root.iterdir()
-                if child.is_dir() and not child.is_symlink()
+                # Installers stage, lock and prune beside the versions. Counting
+                # one of those as a version could displace the real rollback.
+                if child.is_dir()
+                and not child.is_symlink()
+                and not child.name.startswith(".")
+                and ".staging-" not in child.name
+                and not child.name.endswith(".lock")
             ),
             key=lambda child: child.name,
         )
@@ -2321,6 +2342,12 @@ def runtime_inventory(
             break
     if len(names) <= keep:
         kept.update(names)
+    # A stray process can name an old version and fill the quota. The version
+    # just below each one in use stays regardless, as its rollback.
+    for name in current:
+        older = [n for n in names if _semver_key(n) < _semver_key(name)]
+        if older:
+            kept.add(max(older, key=_semver_key))
     if not current:
         # Fail closed: without evidence of the current runtime, retain every
         # version instead of guessing which one is safe to delete.

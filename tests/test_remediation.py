@@ -622,8 +622,9 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         self.assertFalse(
             any(call[:3] == ["npm", "cache", "clean"] for call in self.runner.calls)
         )
-        for stage in ("logs", "runtime-versions", "browser-caches"):
-            self.assertIn(host.HOST_REPORT_ONLY, report["blockers"][stage])
+        self.assertIn(host.HOST_REPORT_ONLY, report["blockers"]["logs"])
+        for stage in ("runtime-versions", "browser-caches"):
+            self.assertIn(engine.LIFECYCLE_NOTE, report["blockers"][stage])
 
     def test_native_uv_command_is_only_whitelisted_and_ignores_activity_gate(self):
         cfg = self.dcfg(["package-caches"], dedicated={"cache_budgets_mib": {"uv": 0}})

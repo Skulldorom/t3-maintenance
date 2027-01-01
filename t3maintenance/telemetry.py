@@ -18,6 +18,7 @@ from .util import (
     ensure_private_dir,
     load_json,
 )
+from .workspaces import ARTIFACT_NAMES
 
 MIB = 1024**2
 
@@ -41,7 +42,7 @@ def load_state() -> dict:
         if name in data and not isinstance(data[name], dict):
             raise MaintenanceError(f"storage monitor {name} state is malformed")
     for source, keys in (
-        (data, ("heartbeat_at", "last_inventory")),
+        (data, ("heartbeat_at", "last_inventory", "last_lifecycle")),
         (data.get("attempt", {}), ("at", "retry_at", "no_progress")),
         (data.get("alert", {}), ("at",)),
         (data.get("allocation", {}), ("at", "scan_errors", "workspace_artifact_bytes")),
@@ -77,7 +78,7 @@ def save_state(data: dict) -> None:
     atomic_write_json(path, data)
 
 
-def roots() -> dict[str, tuple[Path, ...]]:
+def roots(projects=()) -> dict[str, tuple[Path, ...]]:
     home = Path.home()
     base = config.t3_base_dir()
     return {
@@ -104,17 +105,20 @@ def roots() -> dict[str, tuple[Path, ...]]:
         "browser-cache": (home / ".cache/ms-playwright",),
         "docker": (Path("/var/lib/docker"), Path("/var/lib/containerd")),
         "journal": (Path("/var/log/journal"),),
+        "databases": (Path("/var/lib/postgresql"),),
+        "projects": tuple(Path(project) for project in projects),
+        "system": (Path("/usr"), Path("/var/lib/apt"), Path("/var/lib/dpkg")),
     }
 
 
 def allocation_sample(paths: dict[str, tuple[Path, ...]], device: int) -> dict:
     """Charge an inode once to its first category. Never cross a mount or symlink."""
     categories = dict.fromkeys(paths, 0)
-    workspace_artifacts = 0
+    artifact_bytes: dict[str, int] = {}
     visited = set()
     errors = 0
     for category, starts in paths.items():
-        pending = [(path, False, True) for path in reversed(starts)]
+        pending = [(path, None, True) for path in reversed(starts)]
         while pending:
             path, artifact, starting = pending.pop()
             try:
@@ -131,15 +135,15 @@ def allocation_sample(paths: dict[str, tuple[Path, ...]], device: int) -> dict:
                 visited.add(token)
                 size = info.st_blocks * 512
                 categories[category] += size
-                # A narrow attribution set. Generic 'build' or 'dist' may be
-                # checked-in source, so they never count as disposable here.
-                artifact = artifact or path.name in {
-                    "node_modules",
-                    ".venv",
-                    ".pytest_cache",
-                }
-                if artifact and category in {"worktrees", "scratch"}:
-                    workspace_artifacts += size
+                if (
+                    artifact is None
+                    and category in {"worktrees", "scratch"}
+                    and stat.S_ISDIR(info.st_mode)
+                    and path.name in ARTIFACT_NAMES
+                ):
+                    artifact = str(path)
+                if artifact is not None:
+                    artifact_bytes[artifact] = artifact_bytes.get(artifact, 0) + size
                 if stat.S_ISDIR(info.st_mode):
                     with os.scandir(path) as children:
                         pending.extend(
@@ -152,8 +156,33 @@ def allocation_sample(paths: dict[str, tuple[Path, ...]], device: int) -> dict:
     return {
         "category_bytes": categories,
         "total_bytes": sum(categories.values()),
-        "workspace_artifact_bytes": workspace_artifacts,
+        "workspace_artifact_bytes": sum(artifact_bytes.values()),
+        "artifact_bytes": artifact_bytes,
         "scan_errors": errors,
+    }
+
+
+def storage_classes(sample: dict, rows: list[dict], used_bytes: int) -> dict:
+    """Split used space by what may happen to it.
+
+    Blocks outside every category, such as unpackaged software, are reported
+    as unattributed. Growth there is what no policy explains.
+    """
+    sizes = sample["artifact_bytes"]
+    states = {row["path"]: row["state"] for row in rows}
+    split = {"active": 0, "eligible": 0, "protected": 0}
+    for path, size in sizes.items():
+        split[states.get(path, "protected")] += size
+    categories = sample["category_bytes"]
+    shared = categories.get("download-caches", 0) + categories.get("browser-cache", 0)
+    attributed = sum(categories.values())
+    return {
+        "essential_persistent": attributed - shared - sum(sizes.values()),
+        "active_workload": split["active"],
+        "reclaimable": split["eligible"],
+        "protected_inactive": split["protected"],
+        "shared_caches": shared,
+        "unattributed": used_bytes - attributed,
     }
 
 

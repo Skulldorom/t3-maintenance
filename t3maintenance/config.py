@@ -22,11 +22,25 @@ DEFAULT_CONFIG = {
     "monitoring": {
         "capacity_policy": True,
         "sample_interval_minutes": 180,
+        "lifecycle_interval_minutes": 15,
         "retry_initial_minutes": 30,
         "retry_max_minutes": 240,
         "workspace_artifacts_mib": 3072,
         "download_caches_mib": 1536,
         "growth_alert_mib": 1024,
+        # Used space, in GiB, that separates idle, normal, elevated and
+        # critical. Zero for every key keeps the percentage policy.
+        "idle_used_gib": 0,
+        "normal_used_gib": 0,
+        "critical_used_gib": 0,
+    },
+    # Reproducible files of finished work, reclaimed whatever the disk usage.
+    "workspaces": {
+        "settled_grace_minutes": 30,
+        "orphan_idle_hours": 24,
+        "project_checkouts": False,
+        "build_outputs": [],
+        "browser_unreferenced_hours": 72,
     },
     "automatic_cleanup": False,
     "lifecycle_dry_run": True,
@@ -45,6 +59,8 @@ DEFAULT_CONFIG = {
         # Unattributed Docker-anonymous volumes with no container reference.
         "anonymous-volumes": False,
         "package-caches": False,
+        # node_modules, virtual environments and build output of settled tasks.
+        "workspace-artifacts": False,
         "logs": False,
         "runtime-versions": False,
         "browser-caches": False,
@@ -401,14 +417,50 @@ def validate_config(raw) -> tuple[dict, list[str]]:
     _require_int(cfg["retired_task_grace_hours"], "retired_task_grace_hours", 0, 8760)
 
     monitor = _merge_nested(
-        DEFAULT_CONFIG["monitoring"], cfg["monitoring"], "monitoring"
+        DEFAULT_CONFIG["monitoring"],
+        _require_object(cfg["monitoring"], "monitoring"),
+        "monitoring",
     )
     _require_bool(monitor["capacity_policy"], "monitoring.capacity_policy")
-    for key in set(monitor) - {"capacity_policy"}:
+    used_keys = ("idle_used_gib", "normal_used_gib", "critical_used_gib")
+    for key in set(monitor) - {"capacity_policy", *used_keys}:
         _require_int(monitor[key], f"monitoring.{key}", 1, 1000000)
+    used = [
+        _require_int(monitor[key], f"monitoring.{key}", 0, 1000000) for key in used_keys
+    ]
+    if any(used) and not 0 < used[0] < used[1] < used[2]:
+        raise MaintenanceError(
+            "monitoring idle, normal and critical used GiB must be set together "
+            "and increase"
+        )
+    if any(used) and not monitor["capacity_policy"]:
+        raise MaintenanceError(
+            "monitoring used GiB levels require monitoring.capacity_policy"
+        )
     if monitor["retry_initial_minutes"] > monitor["retry_max_minutes"]:
         raise MaintenanceError("monitoring initial retry must not exceed the maximum")
     cfg["monitoring"] = monitor
+
+    workspaces = _merge_nested(
+        DEFAULT_CONFIG["workspaces"],
+        _require_object(cfg["workspaces"], "workspaces"),
+        "workspaces",
+    )
+    _require_bool(workspaces["project_checkouts"], "workspaces.project_checkouts")
+    for key in (
+        "settled_grace_minutes",
+        "orphan_idle_hours",
+        "browser_unreferenced_hours",
+    ):
+        _require_int(workspaces[key], f"workspaces.{key}", 1, 1000000)
+    outputs = workspaces["build_outputs"]
+    if not isinstance(outputs, list) or not set(map(str, outputs)) <= {
+        "dist",
+        "build",
+        "out",
+    }:
+        raise MaintenanceError("workspaces.build_outputs may list dist, build and out")
+    cfg["workspaces"] = workspaces
 
     stages = _require_object(cfg["automatic_stages"], "automatic_stages")
     unknown_stages = set(stages) - set(AUTOMATIC_STAGE_KEYS)
@@ -437,6 +489,7 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         "disposable-volumes",
         "anonymous-volumes",
         "package-caches",
+        "workspace-artifacts",
         "logs",
         "runtime-versions",
         "browser-caches",

@@ -35,6 +35,8 @@ measurement or daemon locality.
 | `t3maintenance/adoption.py` | Explicit adoption, audited release and revocation. |
 | `t3maintenance/provenance.py` | Transparent Docker/Compose attribution wrappers, label/Compose override generation, optional sanitized event ledger and status. |
 | `t3maintenance/reporting.py` | Private state, atomic reports, lock, alert cooldown, maintenance state and service health. |
+| `t3maintenance/workspaces.py` | Reclaims reproducible files of finished workspaces and restores them. |
+| `t3maintenance/retirement.py` | Retires unused T3 runtimes and Playwright browsers under their installers' locks. |
 | `t3maintenance/engine.py` | Status, audit, planning, validation, staged execution, concurrency rechecks, reporting and monitoring. |
 | `t3maintenance/cli.py` | Command-line surface, including `attribution`. |
 | `installer.py` | Transactional install, upgrade, rollback, uninstall, attribution wrapper install/restore and config-driven timer units. |
@@ -379,7 +381,10 @@ Every destructive action performs just-in-time revalidation:
 - Native cache commands: rebuild the only allowed command from verified parts, pin
   the inspected absolute cache path, and verify the directory instance, protection
   rules and package-manager activity immediately before invoking the tool.
-  Other host filesystem stages are report-only.
+  The `workspace-artifacts`, `runtime-versions` and `browser-caches` stages
+  follow the rename, recheck and delete protocol in
+  [storage management](storage-management.md). Other host filesystem stages
+  are report-only.
 - Shared owned Docker actions: preserve the ordered recheck of exact resource,
   T3 state, registry/ownership, protection, daemon locality and disk target.
 

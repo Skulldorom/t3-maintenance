@@ -103,6 +103,22 @@ def free_floor(item: dict, cfg: dict, *, recovery: bool = False) -> int:
     return trigger + min(GIB_KIB // 2, total // 50)
 
 
+def used_level(disk: dict, cfg: dict) -> str | None:
+    """Compare used space on the root filesystem with the configured levels."""
+    policy = cfg.get("monitoring", {})
+    if not policy.get("normal_used_gib"):
+        return None
+    for item in disk.get("filesystems") or []:
+        if item.get("path") == "/":
+            used = item["used_kib"] / GIB_KIB
+            if used > policy["critical_used_gib"]:
+                return "critical"
+            if used > policy["normal_used_gib"]:
+                return "elevated"
+            return "normal" if used > policy["idle_used_gib"] else "idle"
+    return None
+
+
 def target_status(disk: dict, cfg: dict) -> dict:
     """Percent and minimum-free requirements must both be met, and measured."""
     items = disk.get("filesystems") or []
@@ -120,6 +136,9 @@ def target_status(disk: dict, cfg: dict) -> dict:
         for item in items
         if item.get("available_kib", 0) < free_floor(item, cfg, recovery=True)
     ]
+    level = used_level(disk, cfg) if cfg.get("_capacity_policy") else None
+    if level in {"elevated", "critical"}:
+        percent_failures.append(f"used space is {level}")
     complete = bool(disk.get("complete", True)) and bool(items)
     return {
         "reached": complete and not percent_failures and not free_failures,
@@ -147,6 +166,13 @@ def recovery_deficit(disk: dict, cfg: dict) -> dict:
             continue
         allowed = (used + available) * cfg["target_threshold"] // 100
         for_percent = max(0, used - allowed)
+        if (
+            item.get("path") == "/"
+            and cfg.get("_capacity_policy")
+            and cfg.get("monitoring", {}).get("normal_used_gib")
+        ):
+            normal = cfg["monitoring"]["normal_used_gib"] * GIB_KIB
+            for_percent = max(for_percent, used - normal)
         for_free = max(0, free_floor(item, cfg, recovery=True) - available)
         rows.append(
             {
@@ -185,21 +211,28 @@ def pressure_status(disk: dict, cfg: dict) -> dict:
             f"{item.get('path')} has {item.get('available_human')}, below the "
             f"{human_kib(free_floor(item, cfg))} minimum free space"
         )
+    level = used_level(disk, cfg) if cfg.get("_capacity_policy") else None
+    if level in {"elevated", "critical"}:
+        reasons.append(f"used space is {level}")
     return {
         "active": complete and bool(reasons),
         "complete": complete,
         "reasons": reasons,
         "percent_pressure": bool(percent_pressure),
         "min_free_pressure": bool(free_pressure),
+        "level": level,
         "critical": complete
-        and any(
-            item.get("percent", 0) >= cfg["critical_threshold"]
-            or (
-                cfg.get("_capacity_policy")
-                and item.get("available_kib", 0)
-                < min(2 * GIB_KIB, free_floor(item, cfg) // 2)
+        and (
+            level == "critical"
+            or any(
+                item.get("percent", 0) >= cfg["critical_threshold"]
+                or (
+                    cfg.get("_capacity_policy")
+                    and item.get("available_kib", 0)
+                    < min(2 * GIB_KIB, free_floor(item, cfg) // 2)
+                )
+                for item in items
             )
-            for item in items
         ),
     }
 

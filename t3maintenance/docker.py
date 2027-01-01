@@ -1337,7 +1337,12 @@ def disk_usage(session: DockerSession) -> dict:
             if isinstance(identity, str) and unique is not None:
                 result["image_unique_bytes"][identity.removeprefix("sha256:")] = unique
         result["build_cache_reclaimable"] = bool(
-            any(str(item.get("InUse")).lower() != "true" for item in cache)
+            any(
+                str(item.get("InUse")).lower() == "false"
+                and str(item.get("Shared")).lower() == "false"
+                and (parse_docker_size(item.get("Size")) or 0) > 0
+                for item in cache
+            )
         )
         for item in volumes:
             size = parse_docker_size(item.get("Size"))

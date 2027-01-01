@@ -32,6 +32,28 @@ pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
 
+## What changed in 0.5.0
+
+Storage is managed through the whole task lifecycle, not only when the disk is
+nearly full. New stages are off until you enable them.
+
+- **Finished work gives its space back.** `workspace-artifacts` removes npm and
+  uv dependencies and tool output once every task using a workspace has settled,
+  whatever the disk usage. Source, uncommitted files, Git data and conversations
+  stay. `t3-maintenance restore WORKSPACE --apply` reinstalls.
+- **Old T3 runtimes and unused Playwright browsers can be retired** under their
+  installers' own locks. If `runtime-versions` or `browser-caches` is already
+  `true` in your configuration, it only reported before and now removes files.
+- **Targets in GiB used**, with idle, normal, elevated and critical levels, a
+  breakdown of used space by purpose, and alerts for unexplained growth.
+- **An unreaped zombie process no longer stops all cleanup.** Linux hides a
+  zombie's open files even from root, and every activity check failed closed.
+- **The monitor** backs off, reports measured space instead of claimed space, and
+  can alert an off-host collector.
+
+See [storage management](docs/storage-management.md) and
+[Upgrading to 0.5.0](docs/operations.md#upgrading-a-dedicated-host-to-050).
+
 ## What changed in 0.4.0
 
 Automatic recovery on dedicated hosts. Nothing new runs until you enable it.
@@ -690,10 +712,12 @@ cache lock.
 
 In dedicated mode, stages opt in individually to the task-aware lifecycle.
 Always report-only (never deleted) in dedicated mode: T3 worktrees and scratch
-folders, persistent OpenCode data, UV Python/tool installations, named or
-persistent Docker volumes without disposal intent, globally installed packages/custom browser
-installations, and build output/dependency directories inside worktrees. A
-disabled capability or exclusion also makes a category report-only.
+folders themselves, persistent OpenCode data, UV Python/tool installations,
+named or persistent Docker volumes without disposal intent, and globally
+installed packages. Dependency and build directories inside finished
+workspaces are removed only by the opt-in `workspace-artifacts` stage; see
+[storage management](docs/storage-management.md). A disabled capability or
+exclusion also makes a category report-only.
 
 ## Safety and races
 

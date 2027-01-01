@@ -70,6 +70,100 @@ volumes, workspace directories, and application databases were left in place.
   execution, last sweep, last recovery, and ongoing pressure. Positive net
   space during a sweep still includes concurrent activity.
 
+## Reclaiming finished work
+
+T3 removes the worktrees it created after their thread settles. It does not
+remove a worktree with uncommitted changes, a worktree an agent made with
+`git worktree add`, or a scratch folder that holds a repository. Dependencies
+installed there stayed until the disk filled. Three stages close this gap.
+They run every `monitoring.lifecycle_interval_minutes` whatever the disk usage,
+need `host_mode: "dedicated"`, and are off by default.
+
+| Stage | Removes | Keeps |
+| --- | --- | --- |
+| `workspace-artifacts` | npm `node_modules`, uv `.venv`, tool caches and tool output (`.next`, `.turbo`, `.vite`, `test-results`, `playwright-report`) in finished workspaces | Source, Git data, uncommitted and untracked files, the worktree itself |
+| `runtime-versions` | T3 runtimes that are not running, launched by `t3`, or the newest rollback | Those three |
+| `browser-caches` | Playwright browsers after the last registered package has been gone for `workspaces.browser_unreferenced_hours` | Every browser while any registered package exists. Playwright collects its own old revisions. |
+
+A workspace is finished only when **every** thread whose folder overlaps it is
+settled, archived or deleted for `workspaces.settled_grace_minutes`, with no
+run, live session, request, background task, queued settle script, enabled
+schedule or active snooze. A completed run, an old timestamp or low activity is
+not enough. A task that works directly in the project folder protects that
+folder. When no thread names a folder, all of these must hold: its files and
+Git metadata are unchanged for `workspaces.orphan_idle_hours`, no unsettled
+task is old enough to have made it, and no unsettled task, running or idle,
+belongs to the same project.
+
+A directory is then removed only if Git ignores it and tracks nothing in it.
+Dependencies must also be proven to match a committed, unmodified lockfile:
+
+- **npm**: every installed package, version, source and hash is the one in
+  `package-lock.json`, nothing else lies in any `node_modules`, and one `npm`
+  run wrote the whole tree. npm records no file hashes, so a tree changed by a
+  later `npm install` is kept.
+- **uv**: every distribution is in `uv.lock` and can be fetched again, and every
+  file matches the hash its package recorded.
+
+Other package managers, `requirements.txt` and environments not named `.venv`
+are kept, because their contents cannot be proven. `dist`, `build` and `out` can
+hold original work, so they are kept unless you list them in
+`workspaces.build_outputs`. Nested repositories, mounts, sockets, container
+mounts, files named like credentials or databases, links from other workspaces,
+exclusions and protected paths all block removal. Anything that cannot be read
+blocks it too. A failure that blocks every workspace, such as unreadable T3
+state, makes the monitor fail instead of passing as "protected".
+
+Removal has two phases because T3 offers no lock:
+
+1. Read T3 state, processes and the workspace again, then rename the directory into `state/evicting`. This is atomic, works on a full
+   disk, and never replaces anything.
+2. Check its contents, then T3 state, processes and containers once more. If a
+   task resumed or a file changed, rename the directory back. Otherwise delete
+   it.
+
+The renamed entry encodes its origin, so the next run finishes or undoes a
+removal that a crash interrupted. If local work was found in a directory whose
+place has since been taken by a new install, it stays in `state/evicting` and the
+monitor reports it until you move it. A task that resumes after step 2 finds its
+dependencies absent, as in a new checkout.
+
+```sh
+t3-maintenance lifecycle                  # preview every stage with reasons
+t3-maintenance lifecycle --apply          # run the enabled stages now
+t3-maintenance restore WORKSPACE          # show what would be installed
+t3-maintenance restore WORKSPACE --apply  # run them
+```
+
+Dependencies are not reinstalled automatically on resume. An install started
+behind an agent's back could collide with the agent's own. The agent, a T3
+project setup script, or `restore` reinstalls them. `restore` never changes an installation that exists. It
+checks its own result and reports a failure when packages are still missing.
+
+Before upgrading, check `automatic_stages`. Earlier versions accepted
+`runtime-versions` and `browser-caches` but only reported. They now remove
+files.
+
+### Used-space targets
+
+`idle_used_gib`, `normal_used_gib` and `critical_used_gib` under `monitoring`
+classify the root filesystem by GiB used. Set all three or none. Use above
+`normal_used_gib` counts as pressure and recovery aims to get back under it. For
+a 25 GiB root intended to idle near 10 GiB:
+
+```json
+"monitoring": {
+  "idle_used_gib": 10,
+  "normal_used_gib": 15,
+  "critical_used_gib": 20
+}
+```
+
+Each allocation sample also divides used space into `essential_persistent`,
+`active_workload`, `reclaimable`, `protected_inactive`, `shared_caches` and
+`unattributed`. Growth of `unattributed` beyond `growth_alert_mib` raises
+`unexplained-growth`.
+
 ## Compose, builds and Docker logging
 
 Compose project/service and OCI source/revision labels are recorded as
@@ -130,15 +224,10 @@ No Docker service configuration or container was changed in this incident.
 Attribution groups T3, Claude, Codex, OpenCode, other provider stores,
 workspaces, runtimes, browsers, caches and journals. It reads metadata,
 not transcript or database contents, and reports size trends. The installed
-T3 CLI has thread operations and an updater, but no supported lock held across
-task start/resume and external workspace cleanup, or an updater handoff for
-removing runtime versions. A check followed by a filesystem rename cannot
-provide that guarantee. Workspace artifacts, active and dirty repositories,
-browser revisions, and runtime candidates therefore remain report-only.
-Keep the active runtime and a tested rollback; rehearse rollback against
-copied userdata before retiring an older runtime. Use the installed version's
-Playwright-native lifecycle only after checking every registered package and
-manifest. A budget breach is never permission to delete.
+T3 CLI has thread operations and an updater, but no supported lock that an
+external process can hold across a task's start or resume. The lifecycle
+stages below are designed for that limit. A budget breach is never permission
+to delete.
 
 Claude Code documents native transcript retention. Codex exposes
 `archive`, `unarchive` and `resume`; archival should be tested for actual

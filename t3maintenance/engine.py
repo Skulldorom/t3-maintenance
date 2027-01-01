@@ -15,8 +15,10 @@ from . import (
     lifecycle,
     provenance,
     reporting,
+    retirement,
     storage,
     telemetry,
+    workspaces,
     worktrees,
 )
 from . import inventory as inventory_mod
@@ -183,13 +185,14 @@ CONCURRENCY_MODEL = {
         "an unreferenced anonymous volume can be removed between a person noting its ID and attaching it again; Docker itself refuses removal once any container references it",
         "a mount shorter than one sweep is found through Docker's event buffer, which a busy daemon or a daemon restart can empty",
         "npm, npx, pip and pnpm take no shared lock: an install that starts between the last activity check and the native command can fail and need a retry",
-        "filesystem operations without a native command are report-only because activity scans do not exclude late writers",
+        "T3 has no lock for workspaces: artifacts are renamed away, T3 and processes are checked again, and a task that resumed gets them back; a task that resumes later must reinstall them",
+        "other filesystem operations without a native command are report-only because activity scans do not exclude late writers",
     ],
 }
 DEDICATED_MANUAL_ONLY = (
     {
         "resource": "Worktrees and scratch folders",
-        "reason": "report-only; T3 Code owns their lifecycle",
+        "reason": "T3 Code removes worktrees; the workspace-artifacts stage removes only reproducible files of finished tasks",
         "command": None,
     },
     {
@@ -203,7 +206,7 @@ DEDICATED_MANUAL_ONLY = (
         "command": None,
     },
     {
-        "resource": "Browser installations, logs and T3 runtimes",
+        "resource": "Logs",
         "reason": host.HOST_REPORT_ONLY,
         "command": None,
     },
@@ -626,7 +629,7 @@ def _observe_scan(store, scan: dict, *, persist: bool = False) -> None:
     if persist:
         try:
             store.save()
-        except MaintenanceError as exc:
+        except (MaintenanceError, OSError) as exc:
             store.warnings.append(f"could not persist inventory state: {exc}")
 
 
@@ -901,8 +904,8 @@ REMEDIES = {
     "docker-networks": "networks use no disk space",
     "package-caches": "see cache_budgets for the reason and a manual command",
     "logs": "report-only; rotate or remove old logs while T3 Code is stopped",
-    "t3-runtime": "report-only; remove old runtime versions while T3 Code is stopped",
-    "playwright-browsers": "report-only; run `npx playwright uninstall`",
+    "t3-runtime": "running, launcher and rollback versions are kept; `lifecycle` shows the rest",
+    "playwright-browsers": "kept while an installed Playwright package uses them; `lifecycle` shows the reason",
     "worktrees": "owned by T3 Code; delete finished conversations there",
     "scratch": "owned by T3 Code; delete finished conversations there",
 }
@@ -1403,7 +1406,8 @@ def _plan_dedicated_stage(
         return
 
     if stage in DEDICATED_HOST_STAGES:
-        _add_blocker(report, stage, host.HOST_REPORT_ONLY)
+        reason = LIFECYCLE_NOTE if stage in LIFECYCLE_STAGES else host.HOST_REPORT_ONLY
+        _add_blocker(report, stage, reason)
         if stage == "browser-caches" and scan["browser_data"].get(
             "unresolved_references"
         ):
@@ -1422,7 +1426,7 @@ def _plan_dedicated_stage(
                 )
         _append_action(
             report,
-            {"stage": stage, "status": "protected", "reasons": [host.HOST_REPORT_ONLY]},
+            {"stage": stage, "status": "protected", "reasons": [reason]},
         )
 
 
@@ -3619,8 +3623,8 @@ def cleanup(
             if not store.load_failed:
                 try:
                     store.save()
-                except MaintenanceError as exc:
-                    report["warnings"].append(
+                except (MaintenanceError, OSError) as exc:
+                    report.setdefault("reporting_errors", []).append(
                         f"could not persist inventory state: {exc}"
                     )
             _record_provenance_events(cfg, scan, report["warnings"])
@@ -3658,6 +3662,67 @@ def monitor(cfg: dict, runner=None, use_lock: bool = True) -> int:
             reporting.close_lock(handle)
 
 
+LIFECYCLE_NOTE = "handled by the lifecycle sweep; see `t3-maintenance lifecycle`"
+LIFECYCLE_STAGES = ("workspace-artifacts", "runtime-versions", "browser-caches")
+
+
+def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
+    """Reclaim what finished work left behind, whatever the disk usage."""
+    report = {"generated_at": iso(), "applied": apply, "stages": {}, "errors": []}
+    passes = {
+        "workspace-artifacts": lambda on: workspaces.sweep(cfg, runner, apply=on),
+        "runtime-versions": lambda on: retirement.runtimes(cfg, apply=on),
+        # Last, because evicting workspaces can remove the last browser user.
+        "browser-caches": lambda on: retirement.browsers(cfg, apply=on),
+    }
+    for stage in LIFECYCLE_STAGES:
+        if apply and not cfg["automatic_stages"][stage]:
+            continue
+        try:
+            result = passes[stage](apply)
+        except (MaintenanceError, OSError, ValueError) as exc:
+            report["errors"].append(f"{stage}: {exc}")
+            continue
+        report["stages"][stage] = {"enabled": cfg["automatic_stages"][stage], **result}
+        report["errors"].extend(f"{stage}: {error}" for error in result["errors"])
+    return report
+
+
+def lifecycle_enabled(cfg: dict) -> bool:
+    return (
+        cfg.get("host_mode") == "dedicated"
+        and cfg["automatic_cleanup"]
+        and not cfg["lifecycle_dry_run"]
+        and any(cfg["automatic_stages"][stage] for stage in LIFECYCLE_STAGES)
+    )
+
+
+def _run_lifecycle(cfg: dict, runner, disk: dict, errors: list) -> tuple[dict, dict]:
+    """Sweep, then measure the signed change on the filesystem itself."""
+    report = lifecycle_sweep(cfg, runner, apply=True)
+    errors.extend(report["errors"][:4])
+    removed = {
+        stage: len(result["removed"])
+        for stage, result in report["stages"].items()
+        if result["removed"]
+    }
+    summary = {"removed": removed, "net_available_delta_kib": 0}
+    if removed:
+        try:
+            after = storage.disk_state(runner=runner)
+            if after.get("complete"):
+                summary["net_available_delta_kib"] = storage.reclaimed_kib(disk, after)
+                disk = after
+        except (MaintenanceError, OSError, ValueError) as exc:
+            errors.append(f"disk recheck failed: {exc}")
+    report["summary"] = summary
+    try:
+        reporting.write_report("lifecycle", report)
+    except (MaintenanceError, OSError) as exc:
+        errors.append(f"could not persist lifecycle report: {exc}")
+    return summary, disk
+
+
 def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     now = int(utcnow().timestamp())
     policy = cfg["monitoring"]
@@ -3681,6 +3746,23 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         errors.append(f"disk measurement failed: {exc}")
     if not disk.get("complete"):
         errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
+
+    swept = None
+    if not lock_error and not (
+        lifecycle_enabled(cfg) and cfg["automatic_stages"][workspaces.STAGE]
+    ):
+        # Turning the stage off must not strand an interrupted removal.
+        errors.extend(workspaces.recover(delete=False)[1][:4])
+    if (
+        disk.get("complete")
+        and not lock_error
+        and not derived_state_error
+        and lifecycle_enabled(cfg)
+        and now
+        >= state.get("last_lifecycle", 0) + policy["lifecycle_interval_minutes"] * 60
+    ):
+        state["last_lifecycle"] = now
+        swept, disk = _run_lifecycle(cfg, runner, disk, errors)
 
     if policy["capacity_policy"]:
         # Existing manual cleanup profiles remain explicit. Automatic recovery uses
@@ -3713,9 +3795,12 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
             errors.append(str(exc))
     if baseline_due and disk.get("complete") and not lock_error:
         try:
+            evidence = workspaces.Evidence(cfg, runner)
             current = telemetry.allocation_sample(
-                telemetry.roots(), os.stat("/").st_dev
+                telemetry.roots(evidence.snapshot.projects.values()),
+                os.stat("/").st_dev,
             )
+            rows = workspaces.assess(cfg, evidence=evidence, inspect=False)
         except (OSError, MaintenanceError) as exc:
             errors.append(f"allocation scan failed: {exc}")
         else:
@@ -3731,13 +3816,30 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
                 for key, value in current["category_bytes"].items()
                 if comparable and key in last_sample.get("category_bytes", {})
             }
+            root = next(
+                (item for item in disk["filesystems"] if item.get("path") == "/"), None
+            )
+            if root and "artifact_bytes" in current:
+                classes = telemetry.storage_classes(
+                    current, rows["artifacts"], root["used_kib"] * 1024
+                )
+                before = last_sample.get("classes") or {}
+                current["classes"] = classes
+                current["unexplained_growth_bytes"] = (
+                    classes["unattributed"] - before["unattributed"]
+                    if comparable and "unattributed" in before
+                    else None
+                )
+            current.pop("artifact_bytes", None)
             last_sample = state["allocation"] = {**current, "at": now}
 
     budgets = {
         "workspace_artifacts": {
             "allocated_bytes": last_sample.get("workspace_artifact_bytes"),
             "limit_bytes": policy["workspace_artifacts_mib"] * telemetry.MIB,
-            "enforcement": "protected without T3 lifecycle interlock",
+            "enforcement": "reclaimed when the owning task settles"
+            if lifecycle_enabled(cfg)
+            else "report only",
         },
         "download_caches": {
             "allocated_bytes": last_sample.get("category_bytes", {}).get(
@@ -3860,6 +3962,9 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         conditions.append("unresolved-pressure")
     if growth:
         conditions.append("sustained-growth")
+    unexplained = last_sample.get("unexplained_growth_bytes")
+    if unexplained and unexplained >= policy["growth_alert_mib"] * telemetry.MIB:
+        conditions.append("unexplained-growth")
     if any(budget["over_budget"] for budget in budgets.values()):
         conditions.append("storage-budget-exceeded")
     if errors:
@@ -3872,9 +3977,9 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         and disk.get("complete")
     )
     transition = key != alert.get("key", "") or recovered
-    reminder = bool(
-        key and now >= alert.get("at", 0) + cfg["critical_cooldown_minutes"] * 60
-    )
+    # Elevated usage with protected data can last; repeat it daily, not hourly.
+    repeat = cfg["critical_cooldown_minutes"] if pressure["critical"] else 1440
+    reminder = bool(key and now >= alert.get("at", 0) + repeat * 60)
     if recovered:
         event_name = "storage-recovered"
     elif alert.get("key") or key:
@@ -3890,6 +3995,8 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         "execution": execution,
         "recovery": state["recovery"],
         "sweep": reason,
+        "level": pressure.get("level"),
+        "lifecycle": swept,
         "net_available_delta_kib": result.get("reclaimed_kib") if result else None,
         "budgets_over": [
             name for name, budget in budgets.items() if budget["over_budget"]
@@ -3925,7 +4032,8 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
             except (MaintenanceError, OSError) as alert_exc:
                 errors.append(str(alert_exc))
 
-    if transition or reminder or reason == "attempted" or errors:
+    reclaimed = bool(swept and swept["removed"])
+    if transition or reminder or reclaimed or reason == "attempted" or errors:
         event["errors"] = [str(error)[:240] for error in errors[:4]]
         print(json.dumps(event, separators=(",", ":")), flush=True)
     return (

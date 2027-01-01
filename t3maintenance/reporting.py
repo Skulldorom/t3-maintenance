@@ -22,7 +22,7 @@ from .util import (
 
 
 def report_path(kind: str) -> Path:
-    if kind not in {"audit", "cleanup"}:
+    if kind not in {"audit", "cleanup", "lifecycle"}:
         raise MaintenanceError(f"unknown report kind: {kind}")
     return config.state_dir() / "reports" / f"{kind}.json"
 
@@ -105,11 +105,8 @@ def acquire_lock(path: Path | None = None, timeout: bool = False):
     except OSError as exc:
         close_lock(handle)
         raise MaintenanceError(f"could not acquire maintenance lock: {exc}")
-    handle.seek(0)
-    handle.truncate()
-    handle.write(str(os.getpid()))
-    handle.flush()
-    os.fsync(handle.fileno())
+    # The open file description owns the lock. Do not allocate a data block
+    # just to write a PID before the recovery sweep can run.
     return handle
 
 
@@ -172,7 +169,10 @@ def read_maintenance_state() -> dict:
         return {"ok": False, "error": str(exc)}
     if state is None:
         return {"ok": True, "last_attempt": None, "last_success": None}
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) or any(
+        state.get(key) is not None and not isinstance(state[key], dict)
+        for key in ("last_attempt", "last_success")
+    ):
         return {"ok": False, "error": "maintenance state is malformed"}
     return state
 

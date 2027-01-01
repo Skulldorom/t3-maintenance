@@ -5,8 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
-from . import __version__, adoption, config, engine, provenance, reporting
+from . import (
+    __version__,
+    adoption,
+    config,
+    engine,
+    provenance,
+    reporting,
+    workspaces,
+)
 from .docker import DockerSession
 from .registry import Registry
 from .t3state import load_t3_snapshot
@@ -28,6 +37,19 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("version")
     sub.add_parser("resources")
     sub.add_parser("attribution")
+    lifecycle_parser = sub.add_parser(
+        "lifecycle", help="reclaim reproducible files of finished tasks"
+    )
+    lifecycle_parser.add_argument(
+        "--apply", action="store_true", help="run enabled stages; default is a preview"
+    )
+    restore_parser = sub.add_parser(
+        "restore", help="reinstall dependencies removed from a workspace"
+    )
+    restore_parser.add_argument("workspace")
+    restore_parser.add_argument(
+        "--apply", action="store_true", help="run the commands; default is a preview"
+    )
     stages_parser = sub.add_parser(
         "stages", help="show or change which stages run automatically"
     )
@@ -169,6 +191,21 @@ def main(argv=None) -> int:
                     }
                 )
             return 0
+        if args.command == "lifecycle":
+            if args.apply and not engine.lifecycle_enabled(cfg):
+                raise MaintenanceError(
+                    "lifecycle stages need dedicated mode, automatic_cleanup, "
+                    "lifecycle_dry_run off and an enabled stage"
+                )
+            with reporting.maintenance_lock():
+                report = engine.lifecycle_sweep(cfg, apply=args.apply)
+            _print(report)
+            return 1 if report["errors"] else 0
+        if args.command == "restore":
+            with reporting.maintenance_lock():
+                report = workspaces.restore(Path(args.workspace), apply=args.apply)
+            _print(report)
+            return 0 if report["ok"] else 1
         if args.command == "collect-docker-events":
             from .event_history import collect_forever
 
