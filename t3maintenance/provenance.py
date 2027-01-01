@@ -42,18 +42,6 @@ WRAPPER_MARKER = "T3-MAINT-DOCKER-WRAPPER"
 
 # Docker global options that consume the following argument. Everything before
 # the subcommand is preserved byte-for-byte.
-DOCKER_GLOBAL_VALUE_OPTIONS = {
-    "-c",
-    "--config",
-    "--context",
-    "-H",
-    "--host",
-    "-l",
-    "--log-level",
-    "--tlscacert",
-    "--tlscert",
-    "--tlskey",
-}
 RAW_CREATE_POSITIONS = {
     ("run",): "container",
     ("create",): "container",
@@ -242,23 +230,8 @@ def find_real_docker(env=None, *, exclude_dir: Path | None = None) -> str:
 
 
 def _docker_command_index(args: list[str]) -> int | None:
-    index = 0
-    while index < len(args):
-        token = args[index]
-        if token == "--":
-            return index + 1 if index + 1 < len(args) else None
-        if token in DOCKER_GLOBAL_VALUE_OPTIONS:
-            index += 2
-            continue
-        if any(
-            token.startswith(option + "=") for option in DOCKER_GLOBAL_VALUE_OPTIONS
-        ):
-            index += 1
-            continue
-        if not token.startswith("-"):
-            return index
-        return None
-    return None
+    index = dockercli.skip_globals(args)
+    return index if index < len(args) else None
 
 
 def _action_context(args: list[str]) -> int | None:
@@ -458,9 +431,7 @@ def _compose_plan(
     """Project name, folder and the names Compose will use, asked from Compose."""
     at = dockercli.skip_globals(words, dockercli.COMPOSE_VALUES)
     options, folder, files = words[:at], None, []
-    for index, option in enumerate(options):
-        name, equals, value = option.partition("=")
-        value = value if equals else (options[index + 1 : index + 2] or [""])[0]
+    for name, value in dockercli.global_options(options, dockercli.COMPOSE_VALUES)[1]:
         if name == "--project-directory":
             folder = value
         elif name in {"-f", "--file"}:
@@ -548,6 +519,25 @@ def _reaches_local_daemon(real: str, options: list[str], env: dict) -> bool:
         return False
 
 
+def _other_builder(words: list[str], env: dict) -> bool:
+    """Whether a build runs in a selected builder, which can be on another host."""
+    for index, word in enumerate(words):
+        if word == "--builder" or word.startswith("--builder="):
+            value = word.partition("=")[2] or "".join(words[index + 1 : index + 2])
+            return value != "default"
+    if env.get("BUILDX_BUILDER"):
+        return env["BUILDX_BUILDER"] != "default"
+    home = env.get("DOCKER_CONFIG") or str(Path(env.get("HOME", "/root")) / ".docker")
+    folder = Path(env.get("BUILDX_CONFIG") or Path(home) / "buildx")
+    try:
+        current = json.loads((folder / "current").read_text("utf-8"))
+        return (current.get("Name") or "default") != "default"
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[str]:
     """Note whose command this is, and wait briefly while a cleanup is at work.
 
@@ -562,10 +552,7 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
     if command is None:
         return []
     directory = None
-    local = _reaches_local_daemon(real, argv[:index], env)
-    if not local:
-        command.happened_elsewhere()
-    elif command.compose:
+    if command.compose:
         command.project = command.project or env.get("COMPOSE_PROJECT_NAME")
         try:
             project, directory, plan = _compose_plan(
@@ -575,6 +562,14 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
             _compose_names(command, plan)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
             pass  # T3's history and the worktree still name the task.
+    local = _reaches_local_daemon(real, argv[:index], env)
+    if command.builds and local and _other_builder(argv[index:], env):
+        command.makes.pop("image", None)
+        local = command.compose  # Its containers still run here.
+    if not local:
+        # Or nobody could tell. What it uses still protects, as do its project
+        # and its build; only the evidence of making goes.
+        command.makes, command.tags = {}, set()
     row = {
         "uses": sorted(filter(None, command.uses)),
         "makes": {kind: sorted(names) for kind, names in command.makes.items()},

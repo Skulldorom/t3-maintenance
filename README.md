@@ -34,9 +34,10 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
 
 ## What changed in 0.8.0
 
-- **Commands for another Docker host** are recognised however they select it:
-  `--host`, `--context`, `DOCKER_HOST`, `DOCKER_CONTEXT`, the current context or a
-  forwarded socket. They run unchanged and are no evidence about local resources.
+- **Commands for another Docker host** are recognised. The wrapper asks Docker
+  where `--host`, `--context`, `DOCKER_HOST`, `DOCKER_CONTEXT` or the current
+  context lead, and notices forwarded sockets and other Buildx builders. Such
+  commands run unchanged and prove nothing about who made local resources.
   Cleanup already ran only on the verified local daemon. The check for container
   mounts now does too.
 - **Health and goals are separate.** `status` and `audit` show the thresholds the

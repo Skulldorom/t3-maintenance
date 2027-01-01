@@ -472,6 +472,15 @@ class LegacyTests(TaskDockerCase):
             run.replace("docker", "docker -H tcp://x:1"),
             run.replace("docker", "docker --host=unix:///tmp/forwarded.sock"),
             run.replace("docker", "docker --context build"),
+            run.replace("docker", "docker -Htcp://10.0.0.5:2375"),
+            run.replace("docker", "docker -DH tcp://10.0.0.5:2375"),
+            run.replace("docker", "docker -cbuild"),
+            f"set -gx DOCKER_HOST tcp://x:1; {run}",
+            f"read DOCKER_HOST < host; {run}",
+            f'"DOCKER_HOST"=tcp://x:1 {run}',
+            "docker buildx build --builder far -t web .",
+            "BUILDX_BUILDER=far docker build -t web .",
+            "docker buildx use far; docker build -t web .",
             run.replace("docker", "docker --config /other"),
             "docker --context build compose -p shop up -d",
             "docker --context build build -t web .",
@@ -488,6 +497,8 @@ class LegacyTests(TaskDockerCase):
             f"DOCKER_HOST= DOCKER_CONTEXT=default {run}",
             f"docker context use default; {run}",
             run.replace("docker", "docker --context default"),
+            run.replace("docker", "docker -D -Hunix:///run/docker.sock"),
+            f'echo "$DOCKER_HOST ${{DOCKER_HOST:-none}}"; {run}',
         ):
             with self.subTest(text):
                 (command,) = dockercli.commands(text)
@@ -708,14 +719,79 @@ class WrapperTests(TaskDockerCase):
                 for row in rows:
                     self.assertEqual(bool(row.get("elsewhere")), not reached)
                     if not reached:
-                        self.assertFalse(
-                            {"makes", "builds", "project", "tags"} & set(row)
-                        )
+                        self.assertFalse({"makes", "tags"} & set(row))
+                # What was used still protects, if the daemon was local after all.
+                self.assertIn("shop", [row.get("project") for row in rows])
+                self.assertEqual(sum(bool(row.get("builds")) for row in rows), 1)
                 self.assertIn(["d", "img", "web"], [row.get("uses") for row in rows])
                 for path in taskdocker.notes_dir().iterdir():
                     path.unlink()
         for broken in ("/nonexistent/docker", "/bin/false"):
             self.assertFalse(provenance._reaches_local_daemon(broken, [], {}))
+
+    def test_an_unanswered_check_keeps_what_an_open_task_uses(self):
+        self.stop_local_patch()
+        self.thread("done", None)
+        self.thread("open", None, settled=None)
+        self.docker.add_container(
+            ident(1), "shop-web-1", labels={TASK: "done", PROJECT: "shop"}
+        )
+        slow = subprocess.TimeoutExpired("docker", 5)
+        with mock.patch.object(provenance.subprocess, "run", side_effect=slow):
+            provenance.announce(["compose", "-p", "shop", "start"], {}, "d", "open")
+        for _ in range(2):  # While it runs, and afterwards.
+            reasons = self.reasons(self.sweep())
+            self.assertIn("task open", reasons["container:shop-web-1"])
+            provenance.release_notes()
+
+    def test_old_notes_about_other_daemons_are_folded(self):
+        for _ in range(5):
+            self.note("done", elsewhere=True, uses=["web"])
+        self.note("done", hours=1, elsewhere=True, uses=["web"])
+        rows = self.notes()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum(bool(row.get("elsewhere")) for row in rows), 1)
+
+    def test_a_build_in_another_builder_makes_no_image_here(self):
+        home = self.tmp / "docker-home"
+        (home / "buildx").mkdir(parents=True)
+        for argv, env, current, extra in (
+            (["build", "-t", "web", "."], {}, None, True),
+            (["build", "-t", "web", "."], {}, '{"Name": ""}', True),
+            (["build", "-t", "web", "."], {}, '{"Name": "far"}', False),
+            (["build", "-t", "web", "."], {}, "broken", False),
+            (["build", "--builder", "default", "."], {}, '{"Name": "far"}', True),
+            (["buildx", "build", "--builder", "far", "-t", "w", "."], {}, None, False),
+            (["buildx", "build", "--builder=far", "."], {}, None, False),
+            (["build", "-t", "web", "."], {"BUILDX_BUILDER": "far"}, None, False),
+        ):
+            with self.subTest(argv=argv, env=env, current=current):
+                path = home / "buildx" / "current"
+                path.unlink(missing_ok=True)
+                if current is not None:
+                    path.write_text(current)
+                env = {"DOCKER_CONFIG": str(home), **env}
+                self.assertEqual(bool(self.announce(*argv, **env)), extra)
+                provenance.release_notes()
+                (note,) = taskdocker.notes_dir().glob("*.json")
+                row = json.loads(note.read_text())
+                self.assertEqual(bool(row.get("elsewhere")), not extra)
+                self.assertEqual("makes" in row, extra and "-t" in argv)
+                note.unlink()
+
+    def test_options_before_the_command_never_hide_it(self):
+        for options in (
+            ["-D"],
+            ["--debug", "--tls", "--tlsverify"],
+            ["-Hunix:///run/docker.sock"],
+            ["-DH", "unix:///run/docker.sock"],
+            ["-lerror", "-cdefault"],
+            ["-D", "--log-level=error"],
+        ):
+            argv = [*options, "run", "--name", "web", "img"]
+            self.assertEqual(provenance._docker_command_index(argv), len(options))
+            self.announce(*argv)
+            self.assertEqual(self.notes()[-1]["makes"]["container"], ["web"])
 
     def test_a_socket_that_is_not_the_native_daemon_is_not_local(self):
         self.stop_local_patch()

@@ -295,8 +295,10 @@ the same name.
   unproven endpoint selected, all Docker stages refuse to run.
 - The wrapper asks Docker itself which daemon a command will reach. Unless that is
   an allowed socket of the native local daemon, the command runs unchanged, and
-  the note says that it worked elsewhere. It then names what was used, which only
-  protects, and nothing as made.
+  the note says that it worked elsewhere, or that nobody could tell. It names
+  nothing as made. What it uses still protects, in case it was local after all. A
+  build in a selected Buildx builder counts the same way, since that can be on
+  another host.
 - When T3's history is read, a command that selects another daemon in any of these
   ways, or an unusual socket, makes nothing here. Neither does one whose note says
   that it worked elsewhere.

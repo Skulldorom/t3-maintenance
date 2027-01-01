@@ -113,9 +113,19 @@ the ones in this repository do, or they leave such leases on the host.
 Stopping Docker and letting it start with empty folders is the supported way to
 take the space back. It deletes **everything** in Docker, so do it only when
 `docker ps -a`, `docker images -a` and `docker volume ls` are empty and no task
-uses Docker. Stop `t3-maintenance.timer` first, hold the two locks as any cleanup
-does, and keep `/var/lib/docker/engine-id`, so that records about this daemon stay
-valid. Move the folders aside, and delete them only after Docker works again.
+uses Docker. `/var/lib/containerd` can also serve other programs, such as
+Kubernetes: `sudo ctr namespaces ls` must list only `moby` and `moby_history`.
+
+1. Stop `t3-maintenance.timer`. Hold both locks for as long as it takes, so that
+   neither a cleanup nor a wrapped Docker command starts in between, with
+   `cd /opt/t3-maintenance` and then
+   `flock maintenance.lock flock state/task-docker.lock sh reset.sh`.
+   A wrapped command waits ten seconds and then fails, as Docker is down.
+2. Stop `docker.socket`, `docker` and `containerd`.
+3. Move both folders aside on the same disk. Create `/var/lib/docker` again (mode
+   710) and copy `engine-id` into it, so that records about this daemon stay valid.
+4. Start `containerd` and `docker`, then run, build and remove something.
+5. Delete the old folders only now, and start the timer.
 
 ## Upgrading a dedicated host to 0.7.0
 

@@ -171,6 +171,10 @@ def _absorb_notes(state: dict) -> list[Path]:
     for row in notes.values():
         row["live"] = False
         row.setdefault("end", iso())
+    for name, row in list(notes.items()):
+        # By then, every resource of that time has been looked up in the history.
+        if row.get("elsewhere") and _older(row["end"], days=1):
+            _fold(notes, name, row)
     for path in sorted(notes_dir().glob("*.json")):
         try:
             live = _is_running(path)
@@ -203,12 +207,20 @@ def _absorb_notes(state: dict) -> list[Path]:
                 and not row.get("builds")
                 and not row.get("elsewhere")
             ):
-                # Keep one entry for a command that is repeated.
-                text = json.dumps([task, sorted(row.get("uses") or [])])
-                identity = "use-" + hashlib.sha256(text.encode()).hexdigest()[:24]
-                notes.pop(path.stem, None)
+                _fold(notes, identity, row)
+                continue
         notes[identity] = row
     return done
+
+
+def _fold(notes: dict, name: str, row: dict) -> None:
+    """Keep one entry, the latest, for a command that only uses and is repeated."""
+    notes.pop(name, None)
+    used = [row["task"], sorted(row.get("uses") or [])]
+    used += [row.get(key) for key in ("project", "builds") if row.get(key)]
+    identity = "use-" + hashlib.sha256(json.dumps(used).encode()).hexdigest()[:24]
+    if identity not in notes or notes[identity]["end"] <= row["end"]:
+        notes[identity] = {k: v for k, v in row.items() if k != "elsewhere"}
 
 
 def _older(value, **span) -> bool:
@@ -530,6 +542,8 @@ def _from_notes(row: Resource, state: dict) -> None:
         if _spelled(row, entry.get("copies") or []) and row.kind == "image":
             row.suspects[task] = "made by hand, so nothing can build it again"
             continue
+        if entry.get("elsewhere"):
+            continue  # It made nothing here, or that could not be shown.
         # A build names its image, so its time does not matter. One without a
         # name is known by its id alone.
         if row.kind == "image" and entry.get("image") == row.identity:
@@ -594,6 +608,7 @@ def _time_notes(view: View) -> None:
         if not row["live"]
         and not row.get("timed")
         and (row.get("makes") or row.get("project"))
+        and not row.get("elsewhere")
     ]
     if not waiting:
         return
