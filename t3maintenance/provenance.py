@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, docker
+from . import config, docker, dockercli
 from .util import (
     MaintenanceError,
     atomic_write_json,
@@ -446,40 +446,41 @@ def build_wrapped_command(
     return plan
 
 
-# Commands that make or use something. The others need no note.
-ACTIVE_VERBS = {
-    *("run", "create", "start", "restart", "unpause", "exec", "build", "pull"),
-    *("tag", "load", "import", "commit", "compose", "bake", "cp"),
-}
-GROUPS = {"container", "image", "volume", "network", "builder", "buildx"}
-COMPOSE_ACTIVE = ACTIVE_VERBS | {"up", "watch", "scale", "unpause"}
-COMPOSE_VALUE_OPTIONS = {
-    *("-f", "--file", "-p", "--project-name", "--profile", "--env-file"),
-    *("--project-directory", "--parallel", "--ansi", "--progress"),
-}
+# Notes of the command this process is about to become. They stay locked.
+_held: list[int] = []
+COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml")
+COMPOSE_FILES += ("docker-compose.yml",)
 
 
-def _compose_call(words: list[str]) -> tuple[list[str], str | None]:
-    """Split the arguments of ``compose`` into its own options and the verb."""
-    index = 0
-    while index < len(words) and words[index].startswith("-"):
-        index += 2 if words[index] in COMPOSE_VALUE_OPTIONS else 1
-    return words[:index], words[index] if index < len(words) else None
-
-
-def _compose_project(
-    real: str, before: list[str], options: list[str], env
-) -> str | None:
-    """The project name, asked from Compose itself unless it is given."""
+def _compose_plan(
+    real: str, before: list[str], words: list[str], env: dict
+) -> tuple[str | None, str | None, dict]:
+    """Project name, folder and the names Compose will use, asked from Compose."""
+    at = dockercli.skip_globals(words, dockercli.COMPOSE_VALUES)
+    options, folder, files = words[:at], None, []
     for index, option in enumerate(options):
-        if option in {"-p", "--project-name"}:
-            return options[index + 1] if index + 1 < len(options) else None
-        if option.startswith("--project-name="):
-            return option.partition("=")[2]
-    if env.get("COMPOSE_PROJECT_NAME"):
-        return env["COMPOSE_PROJECT_NAME"]
-    if "-" in options:
-        return None  # The file comes from standard input, which is not ours.
+        name, equals, value = option.partition("=")
+        value = value if equals else (options[index + 1 : index + 2] or [""])[0]
+        if name == "--project-directory":
+            folder = value
+        elif name in {"-f", "--file"}:
+            files.append(value)
+    files = files or [
+        name for name in env.get("COMPOSE_FILE", "").split(os.pathsep) if name
+    ]
+    if "-" in files:
+        # The file comes from standard input, which is not ours to read.
+        return dockercli.compose_project(options), None, {}
+    here = Path.cwd()
+    if not folder and files:
+        folder = str(Path(files[0]).parent)
+    if not folder:
+        found = (
+            parent
+            for parent in (here, *here.parents)
+            if any((parent / name).exists() for name in COMPOSE_FILES)
+        )
+        folder = str(next(found, here))
     proc = subprocess.run(
         [real, *before, "compose", *options, "config", "--format", "json"],
         env=env,
@@ -488,12 +489,32 @@ def _compose_project(
         capture_output=True,
         timeout=15,
     )
-    name = json.loads(proc.stdout).get("name") if proc.returncode == 0 else None
-    return name if isinstance(name, str) else None
+    plan = json.loads(proc.stdout) if proc.returncode == 0 else {}
+    return (
+        plan.get("name")
+        or dockercli.compose_project(options)
+        or env.get("COMPOSE_PROJECT_NAME"),
+        str(here / folder),
+        plan,
+    )
+
+
+def _compose_names(command, plan: dict) -> None:
+    """Add what Compose makes, and what it takes from elsewhere."""
+    for kind in ("volume", "network"):
+        for entry in (plan.get(f"{kind}s") or {}).values():
+            name = (entry or {}).get("name")
+            if (entry or {}).get("external"):
+                command.uses.add(name)
+            else:
+                command.make(kind, name)
+    for name, service in (plan.get("services") or {}).items():
+        image = service.get("image") or f"{command.project}-{name}"
+        command.make("image", image)
 
 
 def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[str]:
-    """Note whose command this is, and wait while a cleanup is at work.
+    """Note whose command this is, and wait briefly while a cleanup is at work.
 
     Returns extra arguments for a build, which make Docker write down the id of
     the new image. Nothing else about the command changes.
@@ -501,32 +522,52 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
     from . import taskdocker
 
     index = _docker_command_index(argv)
-    if index is None or not task:
+    command = dockercli.parse(argv[index:]) if task and index is not None else None
+    if command is None:
         return []
-    words = argv[index:]
-    project = build = None
-    if words[0] == "compose":
-        options, verb = _compose_call(words[1:])
-        if verb not in COMPOSE_ACTIVE:
-            return []
+    directory = None
+    if command.compose:
+        command.project = command.project or env.get("COMPOSE_PROJECT_NAME")
         try:
-            project = _compose_project(real, argv[:index], options, env)
+            project, directory, plan = _compose_plan(
+                real, argv[:index], argv[index + 1 :], env
+            )
+            command.project = project or command.project
+            _compose_names(command, plan)
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-            project = None  # T3's history and the worktree still name the task.
-    else:
-        verb = words[1] if words[0] in GROUPS and len(words) > 1 else words[0]
-        if verb not in ACTIVE_VERBS:
-            return []
-        if verb == "build" and not any(
-            word.startswith(("--iidfile", "--help", "--check", "--call", "--print"))
-            for word in words
-        ):
-            build = uuid.uuid4().hex
-    with taskdocker.lock(shared=True, seconds=300):
-        if build:
-            ensure_private_dir(taskdocker.builds_dir())
-        taskdocker.note(task, project=project, build=build)
-    return ["--iidfile", str(taskdocker.builds_dir() / build)] if build else []
+            pass  # T3's history and the worktree still name the task.
+    row = {
+        "uses": sorted(filter(None, command.uses)),
+        "makes": {kind: sorted(names) for kind, names in command.makes.items()},
+        "copies": sorted(command.copies),
+        "builds": command.builds,
+        "project": command.project,
+        "directory": directory,
+    }
+    name = uuid.uuid4().hex
+    with taskdocker.lock(shared=True, seconds=taskdocker.WRAPPER_SECONDS):
+        handle = taskdocker.note(
+            task, {key: value for key, value in row.items() if value}, name
+        )
+    os.set_inheritable(handle, True)
+    _held.append(handle)
+    if (
+        command.verb != "build"
+        or command.compose
+        or dockercli.writes_elsewhere(argv[index:])
+        or any(
+            word.startswith(("--iidfile", "--check", "--call", "--print"))
+            for word in argv[index:]
+        )
+    ):
+        return []
+    return ["--iidfile", str(taskdocker.notes_dir() / f"{name}.iid")]
+
+
+def release_notes() -> None:
+    """Only for a caller that does not become the command, such as a test."""
+    while _held:
+        os.close(_held.pop())
 
 
 def run_wrapped(
@@ -563,7 +604,7 @@ def run_wrapped(
         if extra:
             words = _docker_command_index(plan["argv"])
             at = len(command) - len(plan["argv"]) + words + 1
-            at += plan["argv"][words] in GROUPS
+            at += plan["argv"][words] in dockercli.GROUPS
             command = [*command[:at], *extra, *command[at:]]
         os.execvpe(command[0], command, plan["env"])
     except (MaintenanceError, OSError) as exc:

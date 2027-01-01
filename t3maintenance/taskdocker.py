@@ -1,19 +1,19 @@
 """Remove what finished tasks left in Docker.
 
 Docker on a dedicated host serves agent tasks. So a container, network, volume
-or image belongs to the tasks that made or used it, and goes when all of them
-are finished, unless somebody marked it persistent. Disk usage plays no part.
+or image goes when the tasks that made and used it are finished, unless somebody
+marked it persistent. Disk usage plays no part.
 
-Who made a resource is known from, in this order: its task label, an adoption,
-the worktree its Compose project or bind mounts live in, and what the Docker
-wrapper noted. T3's own history of commands covers resources made without the
-wrapper. Anything else waits for a person, and so does data or a running
-container that is older than this policy.
+Two kinds of evidence are kept apart. That a task *made* something allows its
+removal: a task label, an adoption, files in the task's worktree, or a command
+that names it and was running when it appeared. That a task *used* something
+only protects it. What nobody is known to have made waits for a person, and so
+do containers and volumes older than this policy and images made by hand.
 
-T3 offers no lock. The wrapper that agents run instead of ``docker`` takes a
-shared lock and leaves a note before each command; a removal holds the lock
-exclusively and reads all evidence again under it. So a command either comes
-first and protects its resources, or waits and finds them gone.
+T3 offers no lock. The wrapper that agents run instead of ``docker`` leaves a
+note before each command, and keeps that note locked until the command ends. It
+waits briefly for a removal at work, and a removal reads all evidence again
+before and after it stops containers.
 """
 
 from __future__ import annotations
@@ -25,12 +25,13 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
-from . import config, docker, resources
+from . import config, docker, dockercli, resources
 from .inventory import exclusion_match
 from .lifecycle import _association_from_mounts, volume_path_protections
 from .registry import Registry
@@ -54,10 +55,15 @@ KEPT_REMOVALS = 1000
 LONG_ID = re.compile(r"[0-9a-f]{64}")
 LOCK_SECONDS = 60
 
-# Docker commands that make or use something. Listing and removing do neither.
+WRAPPER_SECONDS = 10
+# Docker makes the networks and volumes of a container just before it.
+TOGETHER = 5
+TOGETHER_COMPOSE = 120
+
+# Finds a use in any text. Generous, because a use only protects.
 _VERBS = (
     r"(?:run|create|start|restart|unpause|exec|build|pull|tag|load|import|commit"
-    r"|up|watch|bake)"
+    r"|up|watch|bake|cp|connect|rename)"
 )
 _TOOL = r"(?:\bdocker(?:-compose)?\b|\bcompose\b|\$\{?DC\b)"
 USES = re.compile(rf"{_TOOL}.*?\s{_VERBS}(?=\s|$)", re.DOTALL)
@@ -71,16 +77,17 @@ def state_path() -> Path:
     return config.state_dir() / "task-docker.json"
 
 
-def notes_path() -> Path:
-    return config.state_dir() / "task-docker-notes.jsonl"
+def notes_dir() -> Path:
+    return config.state_dir() / "task-docker-notes"
+
+
+def began_path() -> Path:
+    """Shows that there was a state file, so that losing it is noticed."""
+    return config.state_dir() / "task-docker-began"
 
 
 def removed_path() -> Path:
     return config.state_dir() / "task-docker-removed.json"
-
-
-def builds_dir() -> Path:
-    return config.state_dir() / "task-docker-builds"
 
 
 @contextmanager
@@ -106,23 +113,35 @@ def lock(*, shared: bool = False, seconds: float = LOCK_SECONDS):
         os.close(handle)
 
 
-def note(task: str, *, project: str | None = None, build: str | None = None) -> None:
-    """Called by the wrapper, under the shared lock, before a command starts."""
-    row = {"at": iso(), "task": task, "project": project, "build": build}
-    line = json.dumps({key: value for key, value in row.items() if value}) + "\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
-    handle = os.open(notes_path(), flags, 0o600)
+def note(task: str, row: dict, name: str | None = None) -> int:
+    """Called by the wrapper before a command starts.
+
+    Returns an open, locked file. The command inherits it, so the lock shows
+    for how long the command runs.
+    """
+    directory = ensure_private_dir(notes_dir())
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    handle = os.open(directory / f"{name or uuid.uuid4().hex}.json", flags, 0o600)
     try:
-        os.write(handle, line.encode())
-    finally:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        os.write(handle, json.dumps({"at": iso(), "task": task, **row}).encode())
+    except OSError:
         os.close(handle)
+        raise
+    return handle
 
 
 def load_state() -> dict:
     state = load_json(state_path(), missing_ok=True)
     if state is None:
+        if began_path().exists():
+            # Without it, nobody knows what people marked persistent.
+            raise MaintenanceError(
+                f"{state_path()} is missing; restore it from a backup, or remove "
+                f"{began_path()} to start afresh"
+            )
         state = {}
-    sections = ("known", "approved", "kept", "projects", "builds", "active")
+    sections = ("known", "approved", "kept", "notes", "active", "stopping")
     if not isinstance(state, dict) or any(
         not isinstance(state.get(name, {}), dict) for name in sections
     ):
@@ -133,36 +152,60 @@ def load_state() -> dict:
     return state
 
 
-def _absorb_notes(state: dict) -> None:
-    """Merge what the wrapper wrote. The caller holds the lock."""
+def _is_running(path: Path) -> bool:
+    """Whether the command that left this note still holds its lock."""
+    handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        text = notes_path().read_text("utf-8")
-    except FileNotFoundError:
-        text = ""
-    for line in text.splitlines():
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(handle)
+
+
+def _absorb_notes(state: dict) -> list[Path]:
+    """Merge what the wrapper wrote; returns the files that are then done with."""
+    notes, done = state["notes"], []
+    for row in notes.values():
+        row["live"] = False
+    for path in sorted(notes_dir().glob("*.json")):
         try:
-            row = json.loads(line)
+            live = _is_running(path)
+            row = json.loads(path.read_text("utf-8"))
             task, at = str(row["task"]), str(row["at"])
-        except (ValueError, KeyError, TypeError):
+            if parse_timestamp(at) is None:
+                raise ValueError("no time")
+        except FileNotFoundError:
+            continue
+        except (ValueError, KeyError, TypeError) as exc:
+            if live or time.time() - path.stat().st_mtime < 60:
+                raise MaintenanceError("a Docker command is just starting") from exc
+            done.append(path)  # Cut off, for example by a full disk.
             continue
         state["active"][task] = max(at, state["active"].get(task, ""))
-        if row.get("project"):
-            state["projects"].setdefault(str(row["project"]), {})[task] = at
-        if row.get("build"):
-            # Filled in once the build succeeds, perhaps hours later.
-            state["builds"].setdefault(str(row["build"]), {"task": task, "at": at})
-    for name, row in list(state["builds"].items()):
-        if row.get("image"):
-            continue
-        path = builds_dir() / Path(name).name
-        try:
-            image = path.read_text("utf-8").strip()
-        except FileNotFoundError:
-            image = ""
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", image):
-            row["image"] = image
-        elif _older(row.get("at"), days=7):
-            del state["builds"][name]
+        row["live"] = live
+        identity = path.stem
+        if not live:
+            row["end"] = iso()
+            state["active"][task] = max(row["end"], state["active"][task])
+            image = path.with_suffix(".iid")
+            if image.exists():
+                text = image.read_text("utf-8").strip()
+                if re.fullmatch(r"sha256:[0-9a-f]{64}", text):
+                    row["image"] = text
+                done.append(image)
+            done.append(path)
+            if (
+                not row.get("makes")
+                and not row.get("project")
+                and not row.get("builds")
+            ):
+                # Keep one entry for a command that is repeated.
+                text = json.dumps([task, sorted(row.get("uses") or [])])
+                identity = "use-" + hashlib.sha256(text.encode()).hexdigest()[:24]
+        notes[identity] = row
+    return done
 
 
 def _older(value, **span) -> bool:
@@ -170,14 +213,46 @@ def _older(value, **span) -> bool:
     return moment is None or utcnow() - moment > timedelta(**span)
 
 
-def _save(state: dict) -> None:
+def _save(state: dict, done: list[Path] | None = None) -> None:
     """Write the merged state, then drop the notes it now contains."""
     atomic_write_json(state_path(), state)
-    for path in (notes_path(),):
+    began_path().touch(mode=0o600)
+    for path in done or []:
         path.unlink(missing_ok=True)
-    for name, row in state["builds"].items():
-        if row.get("image"):
-            (builds_dir() / Path(name).name).unlink(missing_ok=True)
+
+
+def tidy() -> None:
+    """While the stage is off, the wrapper's notes must not pile up."""
+    if not notes_dir().is_dir():
+        return
+    with lock() as obtained:
+        if not obtained:
+            return
+        state = load_state()
+        done = _absorb_notes(state)
+        state["notes"] = {
+            name: row
+            for name, row in state["notes"].items()
+            if row["live"] or not _older(row["at"], days=30)
+        }
+        _save(state, done)
+
+
+def with_kept(cfg: dict) -> dict:
+    """The configuration, with what people marked persistent as exclusions."""
+    plural = {kind: f"{kind}s" for kind in ("container", "image", "network", "volume")}
+    exclusions = {
+        **cfg["exclusions"],
+        **{name: list(cfg["exclusions"].get(name, [])) for name in plural.values()},
+    }
+    try:
+        for key in load_state()["kept"]:
+            kind, identity = key.split("/")[:2]
+            exclusions[plural[kind]].append(identity)
+    except (MaintenanceError, OSError, ValueError, KeyError):
+        for name in plural.values():
+            exclusions[name].append("*")
+    return {**cfg, "exclusions": exclusions}
 
 
 # --- Evidence ----------------------------------------------------------------
@@ -193,7 +268,11 @@ class Resource:
     project: str | None
     containers: list[str] = field(default_factory=list)
     owners: dict[str, str] = field(default_factory=dict)
+    # Who used it, as evidence and last time. A use never allows a removal.
+    users: dict[str, tuple[str, str]] = field(default_factory=dict)
     suspects: dict[str, str] = field(default_factory=dict)
+    # Evidence that may still turn out wrong is not remembered.
+    provisional: bool = False
     size: int = 0
     status: str = ""
     reason: str = ""
@@ -202,6 +281,20 @@ class Resource:
     @property
     def identity(self) -> str:
         return self.item.name if self.kind == "volume" else self.item.id
+
+    @property
+    def mark(self) -> str | None:
+        """What a persistent mark holds on to. A new tag keeps the mark."""
+        return (
+            f"image/{self.identity}" if self.key and self.kind == "image" else self.key
+        )
+
+    def used_by(self, task: str, evidence: str, at: str) -> None:
+        if task not in self.users or self.users[task][1] < at:
+            self.users[task] = (evidence, at)
+
+    def made_by(self, task: str, evidence: str) -> None:
+        self.owners.setdefault(task, evidence)
 
     @property
     def title(self) -> str:
@@ -264,6 +357,7 @@ def gather(cfg: dict, session, state: dict) -> View:
     snapshot = load_t3_snapshot(cfg=cfg)
     if not snapshot.verified:
         raise MaintenanceError("T3 state is unavailable or incomplete")
+    _check_schema()
     registry = Registry.load()
     if registry.load_failed:
         raise MaintenanceError("the ownership registry cannot be read")
@@ -299,8 +393,11 @@ def gather(cfg: dict, session, state: dict) -> View:
                     ),
                 }
             )
+    images = {row.identity: row for row in view.of("image")}
+    _time_notes(view)
     for row in rows:
-        _direct_owners(row, cfg, snapshot, state)
+        _direct_owners(row, cfg, snapshot, state, images)
+        _from_notes(row, state)
     _ask_history(view)
     for row in rows:
         for identity in row.containers:
@@ -308,37 +405,185 @@ def gather(cfg: dict, session, state: dict) -> View:
             if other is None:
                 row.decide("keep", "its container could not be identified")
                 continue
-            for task in other.owners:
-                row.owners.setdefault(task, f"used by container {other.names[0]}")
-            for task in other.suspects:
-                row.suspects.setdefault(task, f"used by container {other.names[0]}")
+            for task in {*other.owners, *other.users, *other.suspects}:
+                row.used_by(task, f"used by container {other.names[0]}", iso())
+            if _made_together(row, other):
+                row.provisional |= other.provisional
+                for task in other.owners:
+                    row.made_by(task, f"made with container {other.names[0]}")
     _remember(view)
     return view
 
 
-def _direct_owners(row: Resource, cfg: dict, snapshot, state: dict) -> None:
-    item, owners = row.item, row.owners
+def _made_together(row: Resource, container: Resource) -> bool:
+    """Docker makes a missing volume or network when it makes a container."""
+    if row.kind not in {"volume", "network"} or not (row.created and container.created):
+        return False
+    same = row.project is not None and row.project == container.project
+    seconds = TOGETHER_COMPOSE if same else TOGETHER
+    return (
+        container.created - timedelta(seconds=seconds)
+        <= row.created
+        <= container.created + timedelta(seconds=1)
+    )
+
+
+def _direct_owners(row: Resource, cfg: dict, snapshot, state: dict, images) -> None:
+    item = row.item
     prefix = cfg["ownership"]["label_prefix"]
-    # An image hands its labels to every container made from it, so a label on
-    # an image names the task that built it only if our wrapper never sets one.
-    if row.kind != "image" and (task := (item.labels or {}).get(f"{prefix}.task-id")):
-        owners[task] = "task label"
+    task = (item.labels or {}).get(f"{prefix}.task-id")
+    if task and row.kind == "container":
+        # ``docker commit`` copies labels into an image, and every container
+        # made from that image inherits them. That proves nothing.
+        image = images.get(item.image_id)
+        if image is None or (image.item.labels or {}).get(f"{prefix}.task-id") == task:
+            row.suspects[task] = "its label may come from its image"
+            task = None
+    if task and row.kind != "image":
+        row.made_by(task, "task label")
     if item.ownership and item.ownership.owned and item.ownership.task_id:
-        owners.setdefault(item.ownership.task_id, "adopted for this task")
+        if row.kind != "container" or item.ownership.task_id not in row.suspects:
+            row.made_by(item.ownership.task_id, "adopted for this task")
     if row.kind == "container":
         tasks, _shared, _evidence = _association_from_mounts(item, cfg, snapshot)
         for task in tasks:
-            owners.setdefault(task, "its files are in this task's worktree")
-    for task in state["projects"].get(row.project or "", {}):
-        owners.setdefault(task, f"task ran Compose project {row.project}")
-    if row.kind == "image":
-        for build in state["builds"].values():
-            if build.get("image") == row.identity:
-                owners.setdefault(build["task"], "built by this task")
+            evidence = "its files are in this task's worktree"
+            thread = snapshot.threads[task]
+            ended = thread.deleted_at or thread.settled_at
+            if row.created and (ended is None or row.created <= ended):
+                row.made_by(task, evidence)
+            else:
+                row.suspects[task] = evidence
     known = state["known"].get(row.key or "", {})
     for task, evidence in known.get("owners", {}).items():
-        owners.setdefault(task, evidence)
+        row.made_by(task, evidence)
+    for task, (evidence, at) in known.get("users", {}).items():
+        row.used_by(task, evidence, at)
     row.suspects.update(known.get("suspects", {}))
+
+
+def _spelled(row: Resource, names) -> bool:
+    """Whether one of these arguments of a command means this resource."""
+    bare = row.identity.removeprefix("sha256:")
+    for name in names:
+        if name in row.names or (
+            row.kind == "image"
+            and dockercli.image_name(name) in map(dockercli.image_name, row.names)
+        ):
+            return True
+        if row.kind == "volume":
+            continue
+        digest = name.rpartition("@")[2]
+        if row.kind == "image" and any(
+            entry.endswith(f"@{digest}") for entry in row.item.repo_digests
+        ):
+            return True
+        if re.fullmatch(r"(?:sha256:)?[0-9a-f]+", digest):
+            if bare.startswith(digest.removeprefix("sha256:")):
+                return True
+    return False
+
+
+def _within(row: Resource, start, end) -> bool:
+    if not (row.created and start and end):
+        return False
+    if row.kind == "volume":  # Docker gives these in whole seconds.
+        start = start.replace(microsecond=0)
+    return start <= row.created <= end
+
+
+def _all_named(row: Resource, makes: dict) -> bool:
+    """An extra name on an image shows that somebody else wants it."""
+    made = makes.get(row.kind) or []
+    if row.kind != "image":
+        return row.names[0] in made
+    made = set(map(dockercli.image_name, made))
+    return bool(row.names) and {dockercli.image_name(n) for n in row.names} <= made
+
+
+def _from_notes(row: Resource, state: dict) -> None:
+    """What the wrapper noted about the command that made or used this."""
+    for entry in state["notes"].values():
+        task, at = entry["task"], entry.get("end") or iso()
+        if (
+            _spelled(row, entry.get("uses") or [])
+            or (row.project and row.project == entry.get("project"))
+            or entry.get("image") == row.identity
+        ):
+            row.used_by(task, "its Docker command used this", at)
+        if entry["live"]:
+            if row.kind == "image" and entry.get("builds"):
+                row.used_by(task, "its build is running", at)
+            continue
+        if _spelled(row, entry.get("copies") or []) and row.kind == "image":
+            row.suspects[task] = "made by hand, so nothing can build it again"
+            continue
+        # A build names its image, so its time does not matter. One without a
+        # name is known by its id alone.
+        if row.kind == "image" and entry.get("image") == row.identity:
+            if not row.names or _all_named(row, entry.get("makes") or {}):
+                row.made_by(task, "built by this task")
+            continue
+        if not _within(
+            row, parse_timestamp(entry["at"]), parse_timestamp(entry["end"])
+        ):
+            continue
+        named = _all_named(row, entry.get("makes") or {})
+        if row.project and row.kind != "image":
+            named = row.project == entry.get("project")
+            if row.kind == "container":
+                named = named and _same_folder(row, entry.get("directory"))
+            else:
+                named = named and row.names[0] in (entry["makes"].get(row.kind) or [])
+        if named:
+            row.made_by(task, "its Docker command made this")
+            row.provisional |= not entry.get("timed")
+
+
+def _same_folder(row: Resource, directory: str | None) -> bool:
+    found = (row.item.labels or {}).get(f"{PROJECT}.working_dir")
+    return bool(
+        directory and found and os.path.realpath(found) == os.path.realpath(directory)
+    )
+
+
+def _time_notes(view: View) -> None:
+    """Take the end of a noted command from T3, which knows it exactly.
+
+    The wrapper turns into the command, so it cannot write the end down. Until
+    T3 has recorded the command, the end is when a run first found it ended.
+    """
+    waiting = [
+        row
+        for row in view.state["notes"].values()
+        if not row["live"]
+        and not row.get("timed")
+        and (row.get("makes") or row.get("project"))
+    ]
+    if not waiting:
+        return
+    with _database() as conn:
+        for row in waiting:
+            start = parse_timestamp(row["at"])
+            found = conn.execute(
+                "SELECT MIN(json_extract(payload_json, '$.completedAt')) "
+                f"FROM {ITEMS} WHERE thread_id = ? AND type = 'command_execution' "
+                "AND updated_at >= ? "
+                "AND json_extract(payload_json, '$.startedAt') <= ? "
+                "AND json_extract(payload_json, '$.completedAt') >= ?",
+                (
+                    row["task"],
+                    iso(start),
+                    iso(start + timedelta(seconds=1)),
+                    iso(start),
+                ),
+            ).fetchone()[0]
+            latest = min(parse_timestamp(row["end"]), start + timedelta(hours=1))
+            if found and parse_timestamp(found):
+                row["end"] = iso(min(latest, parse_timestamp(found)))
+                row["timed"] = True
+            elif _older(row["at"], hours=1):
+                row["end"], row["timed"] = iso(latest), True
 
 
 def _remember(view: View) -> None:
@@ -346,7 +591,8 @@ def _remember(view: View) -> None:
     before = view.state["known"]
     view.state["known"] = {
         row.key: {
-            "owners": row.owners,
+            "owners": {} if row.provisional else row.owners,
+            "users": row.users,
             "suspects": row.suspects,
             # T3 writes a command down with some delay, so ask again at first.
             "asked": before.get(row.key, {}).get("asked", False)
@@ -357,27 +603,60 @@ def _remember(view: View) -> None:
     }
 
 
-def _database() -> sqlite3.Connection:
+@contextmanager
+def _database():
+    """T3's state, read-only. Any failure stops the whole stage."""
     path = Path(config.state_db_path())
-    conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+    try:
+        conn = sqlite3.connect(
+            f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=5
+        )
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise MaintenanceError(f"T3 history could not be read: {exc}") from exc
+
+
+def _check_schema() -> None:
+    """Notice when T3 renames what protects resources of an open task."""
+    with _database() as conn:
+        filled, commands = conn.execute(
+            f"SELECT EXISTS(SELECT 1 FROM {ITEMS}), "
+            f"EXISTS(SELECT 1 FROM {ITEMS} WHERE type = 'command_execution' "
+            "AND json_extract(payload_json, '$.input') IS NOT NULL)"
+        ).fetchone()
+        orphans = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE "
+            "thread_id LIKE 'thread:%' AND json_type(payload_json, '$.lineage') IS NULL)"
+        ).fetchone()[0]
+    if (filled and not commands) or orphans:
+        raise MaintenanceError(
+            "T3 stores its history in a form this version cannot read"
+        )
 
 
 def _text(value) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
-def _named(names: list[str], text: str) -> bool:
-    """Whether a command spells one of these names out in full."""
-    for name in names:
-        base, _, label = name.rpartition(":")
-        word = re.escape(name)
-        if base and label == "latest":
-            word = re.escape(base) + "(?::latest)?"
-        if re.search(rf"(?<![\w./-]){word}(?![\w.:-])", text):
+def _mentions(row: Resource, text: str) -> bool:
+    """Whether a text may mean this resource. Generous, as it only protects."""
+    anonymous = row.kind == "volume" and row.item.anonymous
+    names = [] if anonymous else [*row.names]
+    for name in [*names, *([row.project] if row.project else [])]:
+        word, after = re.escape(name), r"[\w.-]|:(?!/|r[ow]\b)"
+        if row.kind == "image" and name.endswith(":latest"):
+            word, after = re.escape(name[:-7]) + "(?::latest)?", r"[\w.:-]"
+        if re.search(rf"(?<![\w./-]){word}(?!{after})", text):
             return True
-    return False
+    bare = row.identity.removeprefix("sha256:")
+    return any(
+        bare.startswith(found) or (row.kind == "image" and _spelled(row, [found]))
+        for found in re.findall(r"(?<!\w)[0-9a-f]{6,64}(?!\w)", text)
+    )
 
 
 def _ask_history(view: View) -> None:
@@ -395,44 +674,53 @@ def _ask_history(view: View) -> None:
     ]
     if not open_rows:
         return
-    try:
-        conn = _database()
-        try:
-            for row in open_rows:
-                # Docker rounds some times down to the second.
-                start = iso(row.created + timedelta(seconds=1))
-                end = iso(row.created - timedelta(seconds=1))
-                commands = conn.execute(
-                    f"SELECT thread_id, json_extract(payload_json, '$.input') "
-                    f"FROM {ITEMS} WHERE type = 'command_execution' "
-                    "AND updated_at >= ? "
-                    "AND json_extract(payload_json, '$.startedAt') <= ? "
-                    "AND COALESCE(json_extract(payload_json, '$.completedAt'), '9') >= ?",
-                    (end, start, end),
-                ).fetchall()
-                _judge(row, [(task, _text(text)) for task, text in commands])
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        raise MaintenanceError(f"T3 history could not be read: {exc}") from exc
+    with _database() as conn:
+        for row in open_rows:
+            # Docker gives the times of volumes in whole seconds.
+            slack = timedelta(seconds=1 if row.kind == "volume" else 0)
+            start, end = iso(row.created + slack), iso(row.created)
+            found = conn.execute(
+                f"SELECT thread_id, json_extract(payload_json, '$.input') "
+                f"FROM {ITEMS} WHERE type = 'command_execution' "
+                "AND updated_at >= ? "
+                "AND json_extract(payload_json, '$.startedAt') <= ? "
+                "AND COALESCE(json_extract(payload_json, '$.completedAt'), '9') >= ?",
+                (end, start, end),
+            ).fetchall()
+            _judge(row, [(task, _text(text)) for task, text in found])
 
 
-def _judge(row: Resource, commands: list[tuple[str, str]]) -> None:
-    makers = [(task, text) for task, text in commands if USES.search(text)]
-    names = row.names + ([row.project] if row.project else [])
-    untagged = row.kind == "image" and not names
-    certain = [
-        task
-        for task, text in makers
-        if (BUILDS.search(text) if untagged else _named(names, text))
-    ]
-    if certain:
-        # Every task that ran Docker at that moment has to be finished.
-        for task, _text_ in makers:
-            row.owners[task] = "its Docker command was running at the time"
-    else:
-        for task, _text_ in commands:
+def _judge(row: Resource, found: list[tuple[str, str]]) -> None:
+    """Sort the tasks that ran something when this resource appeared."""
+    calls = [(task, text, dockercli.commands(text)) for task, text in found]
+    if row.kind == "image":
+        for task, _text_, commands in calls:
+            if any(_spelled(row, command.copies) for command in commands):
+                row.suspects[task] = "made by hand, so nothing can build it again"
+                return
+    for task, text, commands in calls:
+        if any(_makes(row, command, text) for command in commands):
+            row.made_by(task, "its Docker command made this at the time")
+    for task, text, _commands in calls:
+        if USES.search(text):
+            row.used_by(
+                task, "its Docker command was running at the time", iso(row.created)
+            )
+        else:
             row.suspects[task] = "a command of this task was running at the time"
+
+
+def _makes(row: Resource, command: dockercli.Command, text: str) -> bool:
+    if row.kind == "image" and not row.names:
+        return command.builds
+    if _all_named(row, command.makes):
+        return True
+    if not command.compose or not row.project or row.kind == "image":
+        return False
+    folder = (row.item.labels or {}).get(f"{PROJECT}.working_dir")
+    return command.project == row.project or bool(
+        command.project is None and folder and folder in text
+    )
 
 
 # --- Decisions ---------------------------------------------------------------
@@ -463,6 +751,11 @@ def unfinished(view: View, task: str) -> str | None:
         done, reason = view.snapshot.workspace_released(member, view.grace)
         if not done:
             return f"task {member}: {reason}"
+        if any(
+            entry["live"] and entry["task"] == member
+            for entry in view.state["notes"].values()
+        ):
+            return f"task {member}: a Docker command is running"
         used = view.state["active"].get(member)
         if used and not _older(used, minutes=view.grace):
             return f"task {member}: used Docker less than {view.grace} minutes ago"
@@ -474,7 +767,7 @@ def _protection(row: Resource, cfg: dict, state: dict) -> str | None:
     item = row.item
     if row.key is None:
         return "Docker gave no creation time for it"
-    if mark := state["kept"].get(row.key):
+    if mark := state["kept"].get(row.mark):
         return f"marked persistent: {mark.get('reason') or 'no reason given'}"
     for name in row.names or [None]:
         if excluded := exclusion_match(row.kind, row.identity, name, cfg):
@@ -505,33 +798,31 @@ def _protection(row: Resource, cfg: dict, state: dict) -> str | None:
     return None
 
 
-def _open_commands(view: View) -> dict[str, list[str]]:
-    """Docker commands of the tasks that are not finished."""
+def _open_commands(view: View) -> dict[str, list[tuple[str, str]]]:
+    """Docker commands of the tasks that are not finished, with their times."""
     tasks = [
         task
         for task, thread in view.snapshot.threads.items()
         if thread.deleted_at is None and unfinished(view, task)
     ]
-    if not tasks:
-        return {}
-    found: dict[str, list[str]] = {}
-    try:
-        conn = _database()
-        try:
-            for task in tasks:
-                for (text,) in conn.execute(
-                    f"SELECT json_extract(payload_json, '$.input') FROM {ITEMS} "
-                    "WHERE thread_id = ? AND type = 'command_execution'",
-                    (task,),
-                ):
-                    lines = re.split(r"[\n;|&]+", _text(text).replace("\\\n", " "))
-                    for line in lines:
-                        if USES.search(line):
-                            found.setdefault(task, []).append(line)
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        raise MaintenanceError(f"T3 history could not be read: {exc}") from exc
+    found: dict[str, list[tuple[str, str]]] = {}
+    with _database() as conn:
+        for task in tasks:
+            for raw, at in conn.execute(
+                f"SELECT json_extract(payload_json, '$.input'), updated_at FROM {ITEMS} "
+                "WHERE thread_id = ? AND type = 'command_execution'",
+                (task,),
+            ):
+                text = _text(raw).replace("\\\n", " ").replace("\\n", "\n")
+                if not USES.search(text):
+                    continue
+                # Compose names a project after its folder.
+                folders = re.findall(r"(?:\bcd|-f|--project-directory)\s+(\S+)", text)
+                extra = " ".join(folders).replace("/", " ")
+                for line in re.split(r"[\n;|&]+", text):
+                    if USES.search(line):
+                        line = f"{line} {extra}" if "compose" in line else line
+                        found.setdefault(task, []).append((line, at))
     return found
 
 
@@ -545,40 +836,60 @@ def decide(view: View, cfg: dict) -> None:
         if reason := _protection(row, cfg, view.state):
             row.decide("keep", reason)
             continue
-        approved = row.key in view.state["approved"]
-        gone = [task for task in row.owners if task not in view.snapshot.threads]
-        here = [task for task in row.owners if task not in gone]
-        waiting = next(filter(None, (unfinished(view, t) for t in here)), None)
-        names = [
-            name for name in row.names if row.kind != "volume" or not row.item.anonymous
+        approval = view.state["approved"].get(row.key)
+        since_approval = approval["at"] if approval else ""
+        gone = [
+            task
+            for task in {**row.owners, **row.users}
+            if task not in view.snapshot.threads
         ]
+        waiting = next(
+            filter(None, (unfinished(view, t) for t in row.owners if t not in gone)),
+            None,
+        )
+        # Somebody who approves knows about the uses so far, not about later ones.
         user = next(
+            (
+                f"{reason}; {evidence}"
+                for task, (evidence, at) in row.users.items()
+                if task not in gone and at > since_approval
+                if (reason := unfinished(view, task))
+            ),
+            None,
+        )
+        mentioned = next(
             (
                 task
                 for task, lines in in_use.items()
-                if any(_named(names, line) for line in lines)
+                if any(
+                    at > since_approval and _mentions(row, line) for line, at in lines
+                )
             ),
             None,
         )
         old = row.created is None or row.created < since
-        if waiting:
-            row.decide("keep", waiting)
-        elif approved:
+        if waiting or user:
+            row.decide("keep", waiting or user)
+        elif mentioned:
+            # For things older than the policy a person may know better.
+            row.decide(
+                "approve" if old and not approval else "keep",
+                f"task {mentioned} is open and used this name",
+            )
+        elif approval:
             row.decide("remove", "approved by a person")
         elif gone:
             row.decide("approve", f"T3 no longer knows task {gone[0]}")
         elif not row.owners:
-            row.decide("approve", "no task is known to have made it")
-        elif user:
-            # For things older than the policy a person may know better.
+            hint = next(iter(row.suspects.values()), "")
             row.decide(
-                "approve" if old else "keep",
-                f"task {user} is open and used this name",
+                "approve",
+                hint if "by hand" in hint else "no task is known to have made it",
             )
         elif old and row.kind == "volume":
             row.decide("approve", "holds data and is older than this policy")
-        elif old and row.kind == "container" and row.item.running:
-            row.decide("approve", "is running and is older than this policy")
+        elif old and row.kind == "container":
+            row.decide("approve", "is older than this policy")
         else:
             row.decide("remove", "every task that made or used it is finished")
     _agree(view)
@@ -604,8 +915,9 @@ def _agree(view: View) -> None:
                 other = containers.get(identity)
                 if other and other.status != "remove":
                     hold(row, other, "used by")
-                # Removing the container would leave its data without a user.
-                if other and row.kind == "volume" and row.status == "approve":
+                # A container goes together with the data that was made for it.
+                own = row.kind == "volume" and row.owners
+                if other and own and row.status == "approve":
                     hold(other, row, "uses")
         # The services of a stack work together or not at all.
         for row in containers.values():
@@ -657,7 +969,9 @@ def _describe(row: Resource) -> dict:
         "path": row.title,
         "kind": row.kind,
         "id": row.identity,
-        "tasks": row.owners or row.suspects,
+        "tasks": row.owners
+        or {task: evidence for task, (evidence, _at) in row.users.items()}
+        or row.suspects,
         "reason": row.reason,
         "bytes": row.size,
         "created": iso(row.created) if row.created else None,
@@ -699,34 +1013,49 @@ def _call(session, *args: str, timeout: int = 120) -> str | None:
     return failure(proc)
 
 
+def _continued(view: View, cfg: dict, rows: list[Resource], start: str) -> bool:
+    """Whether somebody needs these again since the removal began."""
+    view.snapshot = load_t3_snapshot(cfg=cfg)
+    if not view.snapshot.verified:
+        return True
+    _absorb_notes(view.state)
+    for row in rows:
+        row.users = {}
+        _from_notes(row, view.state)
+        if any(at >= start for _evidence, at in row.users.values()):
+            return True
+        for task in row.owners:
+            known = task in view.snapshot.threads
+            if (known or row.key not in view.state["approved"]) and unfinished(
+                view, task
+            ):
+                return True
+    return False
+
+
 def _remove_unit(view: View, cfg: dict, rows: list[Resource]) -> str | None:
     """Take one group away, or put it back when its task continues."""
-    session = view.session
+    session, start = view.session, iso()
     session.assert_daemon_identity()
     _log_removal(rows)
     running = [row for row in rows if row.kind == "container" and row.item.running]
     seconds = cfg["dedicated"]["stop_timeout_seconds"]
+    if running:
+        # If this run dies half-way, the next one knows what it had stopped.
+        view.state["stopping"] = {row.identity: start for row in running}
+        _save(view.state)
     stopped = []
     for row in running:
         done, error = docker.stop_container(session, row.identity, seconds)
         if not done:
-            _restart(session, stopped)
-            return f"{row.title} could not be stopped: {error}"
+            return f"{row.title} could not be stopped: {error}; " + _restart(
+                view, stopped
+            )
         stopped.append(row)
-    if stopped:
-        # Stopping takes a while. Ask T3 once more before anything is lost.
-        view.snapshot = load_t3_snapshot(cfg=cfg)
-        tasks = {task for row in rows for task in row.owners}
-        approved = all(row.key in view.state["approved"] for row in rows)
-        resumed = [
-            task
-            for task in tasks
-            if (task in view.snapshot.threads or not approved)
-            and unfinished(view, task)
-        ]
-        if not view.snapshot.verified or resumed:
-            _restart(session, stopped)
-            return "its task continued; the containers were started again"
+    # Stopping takes a while. Ask once more before anything is lost.
+    if stopped and _continued(view, cfg, rows, start):
+        return "its task continued; " + _restart(view, stopped)
+    view.state["stopping"] = {}
     for row in rows:
         error = None
         if row.kind == "container":
@@ -744,9 +1073,39 @@ def _remove_unit(view: View, cfg: dict, rows: list[Resource]) -> str | None:
     return None
 
 
-def _restart(session, rows: list[Resource]) -> None:
+def _restart(view: View, rows: list[Resource]) -> str:
+    """Start containers again, and say plainly which ones did not."""
+    failed = []
     for row in rows:
-        _call(session, "start", row.identity)
+        proc = view.session.call(
+            ["docker", "start", row.identity], timeout=120, mutating=True
+        )
+        if proc.returncode:
+            failed.append(f"{row.title} could not be started again: {failure(proc)}")
+        else:
+            view.state["stopping"].pop(row.identity, None)
+    return "; ".join(failed) or "the containers were started again"
+
+
+def _finish_restart(view: View, report: dict) -> None:
+    """Start what an interrupted run stopped and a task needs after all."""
+    left = {
+        row.identity: row
+        for row in view.of("container")
+        if row.identity in view.state["stopping"]
+        and row.status == "keep"
+        and not row.item.running
+    }
+    view.state["stopping"] = {
+        name: at for name, at in view.state["stopping"].items() if name in left
+    }
+    if left:
+        report["errors"].append(
+            "an interrupted cleanup had stopped containers that are needed; "
+            + _restart(view, list(left.values()))
+        )
+        # One more try would only repeat the same failure.
+        view.state["stopping"] = {}
 
 
 def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
@@ -764,14 +1123,15 @@ def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
         if not obtained:
             raise MaintenanceError("Docker commands are still starting; trying later")
         state = load_state()
-        _absorb_notes(state)
+        done = _absorb_notes(state)
         if apply:
             state.setdefault("since", iso())
         view = gather(cfg, session, state)
         decide(view, cfg)
         if apply:
+            _finish_restart(view, report)
             _forget_old(view)
-            _save(state)
+            _save(state, done)
     sizes = _measure(session, view)
     lists = {"keep": "protected", "approve": "needs_approval"}
     for row in view.rows:
@@ -815,7 +1175,7 @@ def _remove_checked(
         if not obtained:
             return
         state = load_state()
-        _absorb_notes(state)
+        done = _absorb_notes(state)
         view = gather(cfg, session, state)
         decide(view, cfg)
         unit = next(
@@ -835,30 +1195,24 @@ def _remove_checked(
                 state["approved"].pop(row.key, None)
         if error:
             report["errors"].append(error)
-        _save(state)
+        _save(state, done)
 
 
 def _forget_old(view: View) -> None:
     """Drop notes about things that no longer exist."""
     state = view.state
-    live = {row.key for row in view.rows}
-    for name in ("approved", "kept"):
+    for name, live in (
+        ("approved", {row.key for row in view.rows}),
+        ("kept", {row.mark for row in view.rows}),
+    ):
         state[name] = {key: row for key, row in state[name].items() if key in live}
-    projects = {row.project for row in view.rows}
-    state["projects"] = {
-        name: {
-            task: at
-            for task, at in tasks.items()
-            if name in projects or not _older(at, days=7)
-        }
-        for name, tasks in state["projects"].items()
-        if name in projects or not all(_older(at, days=7) for at in tasks.values())
+    needed = {
+        task for task in view.snapshot.threads if unfinished(view, task) is not None
     }
-    images = {row.identity for row in view.of("image")}
-    state["builds"] = {
+    state["notes"] = {
         name: row
-        for name, row in state["builds"].items()
-        if row.get("image") in images or not _older(row.get("at"), days=7)
+        for name, row in state["notes"].items()
+        if row["live"] or row["task"] in needed or not _older(row["at"], days=7)
     }
     state["active"] = {
         task: at for task, at in state["active"].items() if not _older(at, days=7)
@@ -868,12 +1222,16 @@ def _forget_old(view: View) -> None:
 def _build_cache(cfg: dict, session, view: View, report: dict) -> None:
     """Empty the build cache when no open task has built anything."""
     if not cfg["capabilities"]["buildkit"] or any(
-        BUILDS.search(line) for lines in _open_commands(view).values() for line in lines
+        BUILDS.search(line)
+        for lines in _open_commands(view).values()
+        for line, _at in lines
     ):
         return
     # T3 records a command when it ends; the wrapper noted it when it began.
+    notes = dict(view.state["notes"])
+    _absorb_notes({**view.state, "notes": notes, "active": {}})
     if any(
-        unfinished(view, str(row.get("task"))) for row in view.state["builds"].values()
+        row.get("builds") and unfinished(view, row["task"]) for row in notes.values()
     ):
         return
     size = docker.disk_usage(session)["build_cache_bytes"]
@@ -883,16 +1241,15 @@ def _build_cache(cfg: dict, session, view: View, report: dict) -> None:
     if not done:
         report["errors"].append(f"build cache: {reason}")
         return
-    with lock() as obtained:
-        if not obtained or notes_path().exists():
-            return
-        session.assert_daemon_identity()
-        proc = docker._buildx_call(
-            session,
-            ["docker", "buildx", "prune", "--force", "--all"]
-            + ["--filter", f"until={view.grace}m", "--builder", "default"],
-            timeout=600,
-        )
+    # Without the lock: this can take minutes, BuildKit spares what a build
+    # uses, and a build that misses a layer makes it again.
+    session.assert_daemon_identity()
+    proc = docker._buildx_call(
+        session,
+        ["docker", "buildx", "prune", "--force", "--all"]
+        + ["--filter", f"until={view.grace}m", "--builder", "default"],
+        timeout=600,
+    )
     if proc.returncode:
         report["errors"].append(f"build cache: {failure(proc)}")
         return
@@ -926,7 +1283,7 @@ def choose(
         if not obtained:
             raise MaintenanceError("Docker commands are still starting; try again")
         state = load_state()
-        _absorb_notes(state)
+        done = _absorb_notes(state)
         view = gather(cfg, session, state)
         decide(view, cfg)
         chosen: list[Resource] = []
@@ -952,15 +1309,15 @@ def choose(
                 if action == "approve":
                     state["approved"][row.key] = {"at": iso(), "name": row.title}
                 elif action == "keep":
-                    state["kept"][row.key] = {
+                    state["kept"][row.mark] = {
                         "at": iso(),
                         "name": row.title,
                         "reason": reason,
                     }
                     state["approved"].pop(row.key, None)
                 else:
-                    state["kept"].pop(row.key, None)
-            _save(state)
+                    state["kept"].pop(row.mark, None)
+            _save(state, done)
     return {
         "action": action,
         "applied": apply,
@@ -975,7 +1332,7 @@ def _matches(row: Resource, name: str) -> bool:
     if kind == "project":
         return row.project == value
     if kind == "task":
-        return value in row.owners or value in row.suspects
+        return any(value in found for found in (row.owners, row.users, row.suspects))
     bare = row.identity.removeprefix("sha256:")
     short = re.fullmatch(r"[0-9a-f]{12,64}", value.removeprefix("sha256:"))
     return row.kind == kind and (

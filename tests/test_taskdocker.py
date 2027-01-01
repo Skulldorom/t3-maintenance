@@ -42,6 +42,8 @@ class Docker(FakeRunner):
     def __call__(self, args, timeout=60, env=None, cwd=None):
         if args[:2] == ["docker", "start"]:
             self.calls.append(args)
+            if getattr(self, "start_fails", False):
+                return proc(args, 1, "", "No such container")
             for item in self.containers:
                 if item["Id"] == args[2]:
                     item["State"].update(Running=True, Status="running")
@@ -74,6 +76,7 @@ class Docker(FakeRunner):
 class TaskDockerCase(WorkspaceCase):
     def setUp(self):
         super().setUp()
+        self.addCleanup(provenance.release_notes)
         self.docker = Docker(self.tmp)
         self.sql(
             f"CREATE TABLE {taskdocker.ITEMS} (thread_id TEXT, type TEXT, "
@@ -118,7 +121,32 @@ class TaskDockerCase(WorkspaceCase):
             box, name, running=running, labels=labels, image=image, mounts=[mount]
         )
         self.docker.join(box, net)
+        if task:
+            made = {"image": [f"{name}:test"]}
+            self.note(task, builds=True, image=image, makes=made)
         return box
+
+    def note(self, task, *, hours=48.0, seconds=30, live=False, **row):
+        """What the wrapper noted about a command that has ended since."""
+        start = utcnow() - timedelta(hours=hours, seconds=seconds / 2)
+        state = taskdocker.load_state()
+        state["notes"][f"note-{len(state['notes'])}"] = {
+            "task": task,
+            "at": iso(start),
+            "end": iso(start + timedelta(seconds=seconds)),
+            "live": live,
+            "timed": True,
+            **row,
+        }
+        atomic_write_json(taskdocker.state_path(), state)
+
+    def forget_recent_use(self):
+        """As if the grace period had passed since the last command."""
+        provenance.release_notes()
+        state = taskdocker.load_state()
+        done = taskdocker._absorb_notes(state)
+        state["active"] = {}
+        taskdocker._save(state, done)
 
     def left(self):
         return [
@@ -200,12 +228,16 @@ class LifecycleTests(TaskDockerCase):
     def test_a_volume_keeps_its_owner_when_its_container_is_gone(self):
         self.thread("open", None, settled=None)
         self.docker.add_anonymous_volume("a" * 64)
+        self.docker.volumes[0]["CreatedAt"] = iso(utcnow() - timedelta(hours=48))
         mount = {"Type": "volume", "Name": "a" * 64, "Source": "/x"}
-        self.docker.add_container(ident(1), "db", labels={TASK: "open"}, mounts=[mount])
+        image = f"sha256:{ident(1)}"
+        self.docker.add_image(image, tags=["base:1"])
+        self.docker.add_container(
+            ident(1), "db", labels={TASK: "open"}, mounts=[mount], image=image
+        )
         self.sweep()
         self.docker.containers.clear()
         report = self.sweep()
-        self.assertEqual(report["needs_approval"], [])
         self.assertIn("task open", self.reasons(report)[f"volume:{'a' * 12}"])
         self.sql(
             "UPDATE orchestration_v2_projection_threads SET payload_json = "
@@ -234,9 +266,7 @@ class LifecycleTests(TaskDockerCase):
         self.docker.build_cache = [cache]
         self.thread("open", None, settled=None)
         self.policy_since(days=365)
-        state = taskdocker.load_state()
-        state["builds"]["b"] = {"task": "open", "at": iso()}
-        atomic_write_json(taskdocker.state_path(), state)
+        self.note("open", builds=True)
         self.sweep()
         self.assertEqual(self.docker.build_cache, [cache])
 
@@ -363,12 +393,15 @@ class LegacyTests(TaskDockerCase):
 
     def test_old_data_and_old_running_containers_need_one_approval(self):
         self.stack("done")
-        self.docker.add_container(ident(5), "stopped", labels={TASK: "done"})
-        report = self.sweep()
-        self.assertEqual(
-            [row["path"] for row in report["removed"]], ["container:stopped"]
+        image = self.docker.containers[0]["Image"]
+        self.docker.add_container(
+            ident(5), "stopped", labels={TASK: "done"}, image=image
         )
-        self.assertEqual(self.left(), [1, 1, 1, 1])
+        report = self.sweep()
+        # Files inside a container are data too, so a stopped one waits as well.
+        self.assertEqual(report["removed"], [])
+        self.assertIn("older than", self.reasons(report)["container:stopped"])
+        self.docker.containers.pop()
         preview = taskdocker.choose(
             self.cfg, "approve", ["container:app"], "", self.docker, apply=False
         )
@@ -405,6 +438,7 @@ class LegacyTests(TaskDockerCase):
         self.assertEqual(self.sweep()["removed"], [])
 
     def test_history_names_the_task_of_an_unlabelled_resource(self):
+        self.policy_since(days=365)
         self.docker.add_container(ident(1), "pg-test")
         self.docker.add_container(ident(2), "mystery")
         self.command("done", "docker run -d --name pg-test postgres")
@@ -429,6 +463,7 @@ class LegacyTests(TaskDockerCase):
         self.assertIn("task open", self.reasons(self.sweep())["container:pg-test"])
 
     def test_a_late_history_is_asked_again(self):
+        self.policy_since(days=365)
         self.docker.add_container(ident(1), "pg-test")
         self.docker.containers[0]["Created"] = iso(utcnow() - timedelta(minutes=5))
         self.sweep()
@@ -461,9 +496,39 @@ class RaceTests(TaskDockerCase):
         self.assertEqual(self.left(), [1, 1, 1, 1])
         self.assertTrue(self.docker.containers[0]["State"]["Running"])
 
+    def test_a_failed_restart_is_reported(self):
+        self.at(["stop"], lambda: self.resume("done"))
+        self.docker.start_fails = True
+        report = self.sweep()
+        self.assertIn("could not be started again", report["errors"][0])
+        self.assertNotIn("were started again", report["errors"][0])
+        self.assertEqual(self.left(), [1, 1, 1, 1])
+
+    def test_a_use_while_stopping_brings_the_stack_back(self):
+        self.thread("open", None, settled=None)
+        note = {"uses": ["app-data"]}
+        self.at(["stop"], lambda: os.close(taskdocker.note("open", note)))
+        report = self.sweep()
+        self.assertIn("started again", report["errors"][0])
+        self.assertEqual(self.left(), [1, 1, 1, 1])
+
+    def test_an_interrupted_removal_is_undone_for_a_resumed_task(self):
+        def die():
+            raise KeyboardInterrupt
+
+        self.at(["rm"], die)
+        with self.assertRaises(KeyboardInterrupt):
+            self.sweep()
+        self.assertFalse(self.docker.containers[0]["State"]["Running"])
+        self.resume("done")
+        report = self.sweep()
+        self.assertIn("interrupted cleanup", report["errors"][0])
+        self.assertTrue(self.docker.containers[0]["State"]["Running"])
+        self.assertEqual(self.sweep()["errors"], [])
+
     def test_a_docker_command_after_the_first_look_protects(self):
         # Sizes are read between the first look and the removal.
-        fired = self.at(["system", "df"], lambda: taskdocker.note("done"))
+        fired = self.at(["system", "df"], lambda: os.close(taskdocker.note("done", {})))
         report = self.sweep()
         self.assertTrue(fired)
         self.assertEqual(report["removed"], [])
@@ -528,58 +593,87 @@ class WrapperTests(TaskDockerCase):
     def notes(self):
         state = taskdocker.load_state()
         taskdocker._absorb_notes(state)
-        return state
+        return list(state["notes"].values())
 
     def test_builds_note_their_image(self):
         self.thread("done", None)
-        flag, path = self.announce("build", "-t", "x", ".")
+        flag, path = self.announce("build", ".")
         self.assertEqual(flag, "--iidfile")
         image = f"sha256:{ident(7)}"
         with open(path, "w") as handle:
             handle.write(image)
         self.docker.add_image(image)
         self.docker.images[0]["RepoTags"] = []
+        key = f"image:{ident(7)[:12]}"
+        self.assertIn("command is running", self.reasons(self.sweep())[key])
+        provenance.release_notes()
         # The wrapper's own note protects it for the grace period.
-        self.assertIn(
-            "used Docker", self.reasons(self.sweep())[f"image:{ident(7)[:12]}"]
-        )
-        state = load_json(taskdocker.state_path())
-        state["active"] = {}
-        atomic_write_json(taskdocker.state_path(), state)
+        self.assertIn("used Docker", self.reasons(self.sweep())[key])
+        self.forget_recent_use()
         self.sweep()
         self.assertEqual(self.docker.images, [])
-        self.assertEqual(os.listdir(taskdocker.builds_dir()), [])
-        for argv in (["build", "--iidfile", "x", "."], ["buildx", "build", "--help"]):
-            self.assertEqual(self.announce(*argv), [])
+        self.assertEqual(os.listdir(taskdocker.notes_dir()), [])
 
-    def test_compose_projects_are_noted_under_their_real_name(self):
+    def test_builds_that_write_no_image_are_left_alone(self):
+        for argv in (
+            ["build", "-o", "out", "."],
+            ["build", "-oout", "."],
+            ["build", "-qo", "out", "."],
+            ["build", "--output=type=local,dest=out", "."],
+            ["buildx", "build", "--output", "type=tar,dest=x", "."],
+            ["build", "--iidfile", "x", "."],
+            ["build", "--check", "."],
+            ["buildx", "build", "--help"],
+        ):
+            with self.subTest(argv):
+                self.assertEqual(self.announce(*argv), [])
+
+    def test_notes_hold_names_and_no_secrets(self):
+        self.announce(
+            *("run", "-itd", "--rm", "-e", "KEY=s3cret", "--env=B=s3cret"),
+            *("--name", "web", "-v", "data:/d", "-v", "/home:/h", "--network", "n"),
+            *("--mount", "type=volume,source=more,target=/m", "img", "s3cret"),
+        )
+        self.announce("exec", "-e", "K=s3cret", "web", "login", "s3cret")
+        text = "".join(p.read_text() for p in taskdocker.notes_dir().iterdir())
+        self.assertNotIn("s3cret", text)
+        used, run = sorted(self.notes(), key=lambda row: len(row["uses"]))
+        self.assertEqual(used["uses"], ["web"])
+        self.assertEqual(run["uses"], ["data", "img", "more", "n", "web"])
+        self.assertEqual(run["makes"]["volume"], ["data", "more"])
+
+    def test_compose_is_asked_for_its_names(self):
+        plan = {
+            "name": "four",
+            "services": {"app": {"build": {}}, "db": {"image": "redis:7"}},
+            "volumes": {"d": {"name": "four_d"}, "e": {"name": "e", "external": True}},
+            "networks": {"default": {"name": "four_default"}},
+        }
+        answer = subprocess.CompletedProcess([], 0, json.dumps(plan), "")
+        with mock.patch.object(
+            provenance.subprocess, "run", return_value=answer
+        ) as run:
+            self.announce("--host", "unix:///x", "compose", "-f", "/p/a.yml", "up")
+        self.assertEqual(
+            run.call_args.args[0],
+            ["docker", "--host", "unix:///x", "compose", "-f", "/p/a.yml"]
+            + ["config", "--format", "json"],
+        )
+        (row,) = self.notes()
+        self.assertEqual((row["project"], row["directory"]), ("four", "/p"))
+        self.assertEqual(row["makes"]["volume"], ["four_d"])
+        self.assertEqual(row["makes"]["image"], ["four-app", "redis:7"])
+        self.assertIn("e", row["uses"])
+
+    def test_a_project_name_is_noted_even_if_compose_fails(self):
         for argv, env, name in (
             (["compose", "-p", "one", "up", "-d"], {}, "one"),
             (["compose", "--project-name=two", "-f", "x.yml", "run", "a"], {}, "two"),
             (["compose", "up"], {"COMPOSE_PROJECT_NAME": "three"}, "three"),
         ):
-            self.announce(*argv, **env)
-            self.assertIn(name, self.notes()["projects"])
-        answer = subprocess.CompletedProcess([], 0, '{"name": "four"}', "")
-        with mock.patch.object(
-            provenance.subprocess, "run", return_value=answer
-        ) as run:
-            self.announce("--host", "unix:///x", "compose", "-f", "a.yml", "up")
-        self.assertEqual(
-            run.call_args.args[0],
-            ["docker", "--host", "unix:///x", "compose", "-f", "a.yml"]
-            + ["config", "--format", "json"],
-        )
-        self.assertEqual(self.notes()["projects"]["four"].keys(), {"done"})
-
-    def test_a_noted_project_owns_all_its_parts(self):
-        self.thread("done", None)
-        labels = {PROJECT: "shop"}
-        self.stack("", labels=labels)
-        state = {**taskdocker.load_state(), "projects": {"shop": {"done": iso()}}}
-        atomic_write_json(taskdocker.state_path(), state)
-        self.sweep()
-        self.assertEqual(self.left(), [0, 0, 0, 0])
+            with mock.patch.object(provenance.subprocess, "run", side_effect=OSError):
+                self.announce(*argv, **env)
+            self.assertIn(name, [row.get("project") for row in self.notes()])
 
     def test_the_build_option_lands_behind_the_right_word(self):
         for argv, at in (
@@ -602,7 +696,7 @@ class WrapperTests(TaskDockerCase):
             ["volume", "rm", "x"],
         ):
             self.assertEqual(self.announce(*argv), [])
-        self.assertFalse(taskdocker.notes_path().exists())
+        self.assertFalse(taskdocker.notes_dir().exists())
 
     def test_a_note_that_fails_never_fails_the_command(self):
         with (
@@ -613,3 +707,205 @@ class WrapperTests(TaskDockerCase):
                 ["ps"], env={"PATH": "/x"}, real_docker="/bin/docker", task_id="done"
             )
         self.assertEqual(execute.call_args.args[1], ["/bin/docker", "ps"])
+
+    def test_an_agent_does_not_wait_long_for_a_removal(self):
+        with (
+            mock.patch.object(taskdocker, "WRAPPER_SECONDS", 0.2),
+            taskdocker.lock(),
+        ):
+            start = time.monotonic()
+            self.announce("start", "web")
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertLessEqual(taskdocker.WRAPPER_SECONDS, 10)
+        self.assertEqual(self.notes()[0]["uses"], ["web"])
+
+    def test_a_cut_off_note_loses_only_itself(self):
+        self.announce("start", "web")
+        broken = taskdocker.notes_dir() / "0.json"
+        broken.write_text('{"at": "20')
+        with self.assertRaisesRegex(MaintenanceError, "just starting"):
+            self.notes()
+        os.utime(broken, (1, 1))
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_notes_do_not_pile_up_while_the_stage_is_off(self):
+        for _ in range(3):
+            self.announce("start", "web")
+        provenance.release_notes()
+        self.cfg["automatic_stages"] = dict.fromkeys(
+            self.cfg["automatic_stages"], False
+        )
+        engine.lifecycle_sweep(self.cfg, self.docker, apply=True)
+        self.assertEqual(os.listdir(taskdocker.notes_dir()), [])
+        self.assertEqual(len(taskdocker.load_state()["notes"]), 1)
+
+
+class MakingIsNotUsingTests(TaskDockerCase):
+    """Only proof that a task made something allows its removal."""
+
+    def setUp(self):
+        super().setUp()
+        self.thread("done", None)
+
+    def container(self, number=1, name="web", *, image=True, age=48, **options):
+        if image:
+            self.docker.add_image(f"sha256:{ident(number)}", age_hours=500)
+            self.docker.images[-1]["RepoTags"] = ["base:1"]
+            options["image"] = f"sha256:{ident(number)}"
+        self.docker.add_container(ident(number), name, **options)
+        self.docker.containers[-1]["Created"] = iso(utcnow() - timedelta(hours=age))
+
+    def test_a_volume_a_task_only_mounted_is_not_its_own(self):
+        self.docker.add_volume("precious")
+        self.docker.volumes[0]["CreatedAt"] = iso(utcnow() - timedelta(hours=60))
+        mount = {"Type": "volume", "Name": "precious", "Source": "/x"}
+        self.container(labels={TASK: "done"}, mounts=[mount])
+        for _ in range(2):  # With its container, and when that is gone.
+            report = self.sweep()
+            self.assertEqual(len(self.docker.volumes), 1, report)
+        self.assertEqual(self.docker.containers, [])
+        self.assertIn("no task is known", self.reasons(report)["volume:precious"])
+
+    def test_a_reused_project_name_claims_nothing(self):
+        labels = {PROJECT: "shop", f"{PROJECT}.working_dir": "/mine"}
+        self.container(labels=labels)
+        self.docker.add_volume("shop_data", labels={PROJECT: "shop"})
+        makes = {"volume": ["shop_data"]}
+        # Same name from another folder, and same folder at another time.
+        self.note("done", project="shop", directory="/task", makes={})
+        self.note("done", project="shop", directory="/mine", makes=makes, hours=90)
+        self.assertEqual(self.sweep()["removed"], [])
+        self.assertEqual(self.left()[:3], [1, 0, 1])
+
+    def test_a_noted_project_owns_what_it_made(self):
+        labels = {PROJECT: "shop", f"{PROJECT}.working_dir": "/task"}
+        self.container(labels=labels)
+        self.docker.add_volume("shop_data", labels={PROJECT: "shop"})
+        self.docker.volumes[0]["CreatedAt"] = iso(utcnow() - timedelta(hours=48))
+        makes = {"volume": ["shop_data"]}
+        self.note("done", project="shop", directory="/task", makes=makes)
+        self.sweep()
+        self.assertEqual(self.left()[:3], [0, 0, 0])
+
+    def test_an_open_task_protects_what_it_names_in_any_form(self):
+        self.thread("open", None, settled=None)
+        box = ident(0xABCDEF1234567 << 200)
+        for text, note in (
+            ("docker run --rm -v app-data:/d alpine true", {"uses": ["app-data"]}),
+            (f"docker exec {box[:12]} true", {"uses": [box[:5]]}),
+            ("docker compose -p shop restart", {"project": "shop"}),
+            ("cd /srv/shop && docker compose up -d", {"project": "shop"}),
+            ("docker start app", {"uses": ["app"]}),
+        ):
+            for how in ("history", "note"):
+                with self.subTest(text, how=how):
+                    self.docker.containers.clear()
+                    self.docker.volumes.clear()
+                    self.docker.networks.clear()
+                    self.docker.images.clear()
+                    self.stack("done", labels={TASK: "done", PROJECT: "shop"})
+                    self.docker.containers[0]["Id"] = box
+                    self.docker.containers[0]["Config"]["Labels"] = {
+                        TASK: "done",
+                        PROJECT: "shop",
+                    }
+                    self.sql(f"DELETE FROM {taskdocker.ITEMS}")
+                    taskdocker.state_path().unlink()
+                    taskdocker.began_path().unlink(missing_ok=True)
+                    self.policy_since(days=365)
+                    if how == "history":
+                        self.command("open", text, hours=1)
+                    else:
+                        self.note("open", hours=1, **note)
+                    report = self.sweep()
+                    self.assertEqual(self.left()[2], 1, report)
+
+    def test_a_name_in_passing_makes_nothing(self):
+        self.container(name="web", image=False)
+        self.docker.add_volume("data")
+        self.docker.add_image(f"sha256:{ident(3)}", age_hours=48)
+        self.docker.images[-1]["RepoTags"] = []
+        for text in (
+            "docker ps; echo will start web and run data checks",
+            "cat > x.sh <<E\ndocker run --name web -v data:/d alpine\nE\ndocker ps",
+            "docker exec db psql -c 'create web data'",
+            "docker compose up",
+        ):
+            self.command("done", text)
+        self.assertEqual(self.sweep()["removed"], [])
+
+    def test_an_image_made_by_hand_needs_approval(self):
+        self.docker.add_image(f"sha256:{ident(3)}", tags=["saved:1"], age_hours=48)
+        self.command("done", "docker commit web saved:1")
+        report = self.sweep()
+        self.assertEqual(report["removed"], [])
+        self.assertIn("made by hand", self.reasons(report)["image:saved:1"])
+
+    def test_a_label_from_a_committed_image_proves_nothing(self):
+        self.container(labels={TASK: "done"})
+        self.docker.images[0]["Config"] = {"Labels": {TASK: "done"}}
+        report = self.sweep()
+        self.assertEqual(report["removed"], [])
+        self.assertIn("container:web", self.reasons(report))
+
+    def test_an_extra_name_on_a_built_image_keeps_it(self):
+        image = f"sha256:{ident(3)}"
+        self.docker.add_image(image, tags=["x:test", "mine:keep"], age_hours=48)
+        self.note("done", builds=True, image=image, makes={"image": ["x:test"]})
+        self.assertEqual(self.sweep()["removed"], [])
+        self.docker.images[0]["RepoTags"].remove("mine:keep")
+        self.sweep()
+        self.assertEqual(self.docker.images, [])
+
+    def test_images_stay_while_a_build_runs(self):
+        self.docker.add_image(f"sha256:{ident(3)}", tags=["x:test"], age_hours=48)
+        self.command("done", "docker build -t x:test .")
+        self.thread("open", None, settled=None)
+        provenance.announce(["build", "."], {}, "docker", "open")
+        self.assertIn("build is running", self.reasons(self.sweep())["image:x:test"])
+
+    def test_a_mark_survives_a_new_tag_and_holds_for_every_stage(self):
+        image = f"sha256:{ident(3)}"
+        self.docker.add_image(image, tags=["x:test"], age_hours=48)
+        self.command("done", "docker build -t x:test .")
+        taskdocker.choose(
+            self.cfg, "keep", ["image:x:test"], "", self.docker, apply=True
+        )
+        self.docker.images[0]["Metadata"] = {"LastTagTime": iso()}
+        self.assertIn("marked", self.reasons(self.sweep())["image:x:test"])
+        self.assertIn(image, taskdocker.with_kept(self.cfg)["exclusions"]["images"])
+        # Losing the marks must not look like having none.
+        taskdocker.state_path().unlink()
+        with self.assertRaisesRegex(MaintenanceError, "is missing"):
+            self.sweep()
+        self.assertEqual(
+            taskdocker.with_kept(self.cfg)["exclusions"]["volumes"][-1], "*"
+        )
+
+    def test_a_use_after_the_approval_counts(self):
+        self.policy_since(days=0)
+        self.thread("open", None, settled=None)
+        self.stack("done")
+        self.command("open", "docker logs app; docker start app", hours=1)
+        choose = ("approve", ["container:app"], "", self.docker)
+        taskdocker.choose(self.cfg, *choose, apply=True)
+        self.command("open", "docker start app", hours=-0.01)
+        self.assertEqual(self.sweep()["removed"], [])
+        self.sql(
+            f"DELETE FROM {taskdocker.ITEMS} WHERE updated_at > ?",
+            iso(utcnow() - timedelta(minutes=30)),
+        )
+        self.sweep()
+        self.assertEqual(self.docker.containers, [])
+
+    def test_renamed_t3_fields_stop_the_stage(self):
+        self.stack("done")
+        self.command("done", "docker ps")
+        self.sql(f"UPDATE {taskdocker.ITEMS} SET type = 'renamed'")
+        with self.assertRaisesRegex(MaintenanceError, "cannot read"):
+            self.sweep()
+        self.sql(f"DELETE FROM {taskdocker.ITEMS}")
+        self.thread("thread:subagent:1", None)
+        with self.assertRaisesRegex(MaintenanceError, "cannot read"):
+            self.sweep()
+        self.assertEqual(self.docker.changes(), [])

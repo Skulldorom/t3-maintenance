@@ -182,33 +182,41 @@ files.
 ### Docker resources of finished tasks
 
 On a dedicated host Docker serves agent tasks. The `task-docker` stage therefore
-removes containers, networks, volumes and images when every task that made or used
-them is finished, plus `docker.settled_grace_minutes` (60). It runs on every
+removes containers, networks, volumes and images when the tasks that made and used
+them are finished, plus `docker.settled_grace_minutes` (60). It runs on every
 lifecycle pass, whatever the disk usage. With all tasks settled, Docker is empty
-except for what you marked persistent.
+except for what you marked persistent and what waits for your approval.
 
 #### Whose is it?
 
-| Evidence | Source |
+**Making** something allows its removal. It needs one of these:
+
+| Evidence | Applies to |
 | --- | --- |
-| Task label, or `adopt` | Set by the wrapper on `docker run` and `create` |
-| Compose project, built image | The wrapper notes the task, the project name and the image id. It changes neither your files nor your image. |
-| Worktree | The container's Compose folder or bind mounts |
-| Container | Its volumes, networks and image belong to the same tasks. This is remembered when the container is gone. |
-| T3's history | For anything else: the Docker command of a task that was running when the resource appeared and names it |
+| Task label from the wrapper, or `adopt` | Containers, networks, volumes. A label that a container inherited from a committed image does not count. |
+| A command the wrapper noted | What the command names and what appeared while it ran. For Compose, the project folder has to match too. A built image is known by its id. |
+| The task's worktree | Containers with their Compose folder or bind mounts in it, made before the task settled |
+| Made with its container | Networks and volumes that Docker created together with the container of a task. Remembered when the container is gone. |
+| T3's history | What a recorded Docker command names as its own, such as `--name` or `-t`, if it appeared while that command ran |
+
+**Using** something only protects it. An open task keeps whatever its containers
+use and whatever its Docker commands mention by name, id or Compose project. A
+volume you made yourself stays when the task that mounted it settles.
 
 A task counts as finished by the same rule as for workspaces, together with its
 parent task and its subagents, and only when it ran no Docker command during the
-grace period. An image that an open task runs by name stays too.
+grace period.
 
 #### What waits for you
 
 `sudo t3-maintenance docker` lists every resource with its tasks and what will
-happen. Nothing is guessed. These wait under `needs_approval`, and the monitor
-reports `docker-leftovers-need-approval`:
+happen. These wait under `needs_approval`, and the monitor reports
+`docker-leftovers-need-approval`:
 
-- resources whose task is not known;
-- volumes and running containers from before the stage was first enabled.
+- resources nobody is known to have made;
+- images from `docker commit`, `load` or `import`, which no build brings back, and
+  built images that somebody gave another name;
+- containers and volumes from before the stage was first enabled.
 
 ```sh
 sudo t3-maintenance docker                                       # the list
@@ -218,7 +226,7 @@ sudo t3-maintenance docker --removed TASK_ID                     # what a task l
 ```
 
 An approval covers exactly the instances it listed. It never overrides an open
-task or a persistent mark.
+task that owns them, a use after the approval, or a persistent mark.
 
 #### What stays
 
@@ -229,6 +237,10 @@ file. For something that exists already:
 sudo t3-maintenance docker --keep volume:shop-data --reason "demo data" --apply
 ```
 
+The mark holds for every Docker stage, and an image keeps it under a new tag. Marks
+are stored in `task-docker.json` in the state directory. If that file is lost, the
+stage stops instead of assuming that there were none.
+
 `exclusions`, `protected_paths` and the older labels (`pinned`, `shared`,
 `survive-completion`, `role=database`, `disposable=false`) work as well. One
 persistent service keeps its whole Compose project. Volumes of other drivers or
@@ -236,14 +248,21 @@ with driver options, Swarm services and networks that are not bridges always sta
 
 #### How it avoids races
 
-T3 offers no lock, but every Docker command of an agent passes the wrapper. The
-wrapper takes a shared lock and leaves a note before the command starts. A removal
-holds the lock exclusively, reads Docker, T3 and the notes again, and handles one
-stack at a time. So a command either comes first and protects its resources, or
-waits and starts from a clean state. After stopping containers, T3 is asked once
-more; if the task continued, they are started again. Commands that bypass the
-wrapper, such as a library talking to the socket, are covered by T3's state and
-history but not by the lock.
+T3 offers no lock, but every Docker command of an agent passes the wrapper. It
+writes a note with the names the command uses, never with other arguments, and the
+note stays locked until the command ends. So a removal knows what runs right now,
+and removes no image while a build runs.
+
+A removal handles one stack at a time and reads Docker, T3 and the notes again for
+each. After stopping containers it looks once more. If the task continued or
+somebody used the stack, the containers are started again, and a failure to do so
+is reported. A container started with `--rm` cannot come back. A run that was
+interrupted is put right by the next one.
+
+A new command waits up to 10 seconds for a removal at work, then runs anyway. In
+that rare case it can find that something has just gone, and has to be repeated.
+Commands that bypass the wrapper, such as a library talking to the socket, are
+covered by T3's state and history only.
 
 A resumed task runs its usual command again: Compose recreates networks, volumes
 and images. Data in removed volumes is gone, so mark it persistent if a later

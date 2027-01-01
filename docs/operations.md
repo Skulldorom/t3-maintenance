@@ -97,9 +97,9 @@ sudo t3-maintenance docker --keep KIND:NAME --reason WHY --apply
 sudo t3-maintenance stages --enable task-docker --apply
 ```
 
-Mark what must survive **before** you enable the stage. Images and stopped
-containers without volumes go on the first run if their tasks are finished.
-Volumes and running containers from before that moment wait for `--approve`.
+Mark what must survive **before** you enable the stage. Images that a finished task
+built go on the first run. Containers and volumes from before that moment wait for
+`--approve`.
 
 Before a rollback to an older version, disable the stage and remove
 `docker.settled_grace_minutes` and `task-docker` from `config.json`, or let

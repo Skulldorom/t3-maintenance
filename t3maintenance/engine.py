@@ -2613,6 +2613,10 @@ def cleanup(
     use_lock: bool = True,
     ctx: Context | None = None,
 ) -> dict:
+    # What people marked persistent holds for the other Docker stages too.
+    cfg = taskdocker.with_kept(cfg)
+    if ctx is not None:
+        ctx.cfg = taskdocker.with_kept(ctx.cfg)
     if automatic:
         cfg = {
             **cfg,
@@ -3694,6 +3698,11 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
     }
     for stage in LIFECYCLE_STAGES:
         if apply and not cfg["automatic_stages"][stage]:
+            if stage == taskdocker.STAGE:
+                try:
+                    taskdocker.tidy()
+                except (MaintenanceError, OSError) as exc:
+                    report["errors"].append(f"{stage}: {exc}")
             continue
         try:
             if apply:
