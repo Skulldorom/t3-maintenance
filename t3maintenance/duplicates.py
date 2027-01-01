@@ -6,7 +6,8 @@ Three installers leave more behind than they use:
   saying which is which, so npm installs them all. OpenCode does this.
 - Some write the same program to two places. Grok does this.
 - ``uv`` downloads a Python for every version a command ever asked for and
-  never removes one.
+  never removes one. These are only listed: an environment anywhere on the
+  host may need one, and not every folder can be searched.
 
 Each comes back with the tool's next update, so this runs as a lifecycle stage.
 """
@@ -24,12 +25,11 @@ from pathlib import Path
 
 from . import caches, host, resources
 from .inventory import path_excluded
-from .util import MaintenanceError, failure, is_within, run, utcnow
+from .util import MaintenanceError, failure, is_within, run
 
 STAGE = "redundant-tools"
 # Only large programs are worth a hash and a second name.
 LINK_MINIMUM = 16 * 1024**2
-SETTLED_SECONDS = 24 * 3600
 # Parts of a package name that select a build, not a different tool.
 VARIANT = re.compile(r"-(baseline|musl|gnu|glibc|modern|avx2)(?=-|$)")
 HARMLESS = re.compile(r"^(package\.json|README[^/]*|LICEN[CS]E[^/]*)$", re.IGNORECASE)
@@ -198,15 +198,6 @@ def _tree_bytes(folder: Path) -> int:
     )
 
 
-def _tool_folders(root: Path | None) -> list[Path]:
-    home = Path.home()
-    return [
-        folder
-        for folder in (root, home / ".grok" / "bin", home / ".local" / "bin")
-        if folder and folder.is_dir() and not folder.is_symlink()
-    ]
-
-
 def _hash(path: Path) -> str:
     value = hashlib.sha256()
     with path.open("rb") as handle:
@@ -215,44 +206,61 @@ def _hash(path: Path) -> str:
     return value.hexdigest()
 
 
-def _identical_programs(cfg: dict, runner, apply: bool, report: dict) -> None:
-    """Give byte-identical programs one copy on disk. Both names keep working.
+def _grok_copies(root: Path | None) -> tuple[Path, Path] | None:
+    """The two files Grok's installer writes the same program to."""
+    package = root / "@xai-official" / "grok" if root else None
+    if package is None or package.is_symlink() or package.parent.is_symlink():
+        return None
+    version = _manifest(package).get("version")
+    if not isinstance(version, str) or "/" in version:
+        return None
+    folder = Path.home() / ".grok" / "bin"
+    pair = package / "bin" / "grok-native", folder / f"grok-{version}"
+    if any(item.parent.resolve() != item.parent for item in pair):
+        return None
+    return pair if all(os.path.lexists(item) for item in pair) else None
 
-    Installers replace a program by writing a new file and renaming it, so an
-    update separates the two names again and cannot change the other one.
+
+def _identical_programs(cfg: dict, runner, apply: bool, report: dict) -> None:
+    """Give the program Grok installs twice one copy. Both names keep working.
+
+    Its installer replaces a program by writing a new file and renaming it, so
+    an update separates the names again and cannot change the other one. That
+    is not true of every tool, so no other pair is considered.
     """
-    groups: dict[tuple, list[Path]] = {}
-    for folder in _tool_folders(_npm_root(runner)):
-        for base, _directories, files in os.walk(folder):
-            for name in files:
-                path = Path(base, name)
-                info = path.lstat()
-                if (
-                    stat.S_ISREG(info.st_mode)
-                    and info.st_mode & 0o111
-                    and info.st_size >= LINK_MINIMUM
-                ):
-                    key = (info.st_dev, info.st_size, info.st_mode, info.st_uid)
-                    groups.setdefault((*key, info.st_gid), []).append(path)
-    for paths in groups.values():
-        if len({path.lstat().st_ino for path in paths}) < 2:
-            continue
-        known: dict[str, Path] = {}
-        for path in sorted(paths, key=str, reverse=True):
-            keep = known.setdefault(_hash(path), path)
-            info = path.lstat()
-            if keep.lstat().st_ino == info.st_ino:
-                continue
-            row = {
-                "path": str(path),
-                # Other names of this copy keep its blocks.
-                "bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0,
-                "reason": f"identical to {keep}; both names now share one copy",
-                "undo": None,
-            }
-            # Replacing a name is safe for a process that already runs it.
-            reason = _busy(cfg, "npm", [])
-            _note(report, row, reason, apply, lambda p=path, k=keep: _link(k, p))
+    pair = _grok_copies(_npm_root(runner))
+    if pair is None:
+        return
+    keep, path = pair
+    first, second = keep.lstat(), path.lstat()
+    if (
+        first.st_ino == second.st_ino
+        or second.st_size < LINK_MINIMUM
+        or _attributes(keep) is None
+        or _attributes(keep) != _attributes(path)
+        or _hash(keep) != _hash(path)
+    ):
+        return
+    row = {
+        "path": str(path),
+        # Other names of this copy keep its blocks.
+        "bytes": second.st_blocks * 512 if second.st_nlink == 1 else 0,
+        "reason": f"identical to {keep}; both names now share one copy",
+        "undo": None,
+    }
+    _note(report, row, _busy(cfg, "npm", pair), apply, lambda: _link(keep, path))
+
+
+def _attributes(path: Path) -> tuple | None:
+    """Everything two names of one file must have in common, or None."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    extra = {
+        name: os.getxattr(path, name, follow_symlinks=False)
+        for name in os.listxattr(path, follow_symlinks=False)
+    }
+    return info.st_dev, info.st_size, info.st_mode, info.st_uid, info.st_gid, extra
 
 
 def _state(path: Path) -> tuple:
@@ -269,7 +277,11 @@ def _link(keep: Path, path: Path) -> str | None:
     before = _state(path)
     os.link(keep, draft, follow_symlinks=False)
     try:
-        if _hash(draft) != _hash(path) or _state(path) != before:
+        if (
+            _hash(draft) != _hash(path)
+            or _attributes(draft) != _attributes(path)
+            or _state(path) != before
+        ):
             return "the program changed"
         os.replace(draft, path)
     finally:
@@ -339,7 +351,8 @@ def _python_users(cfg: dict, interpreters: dict[str, Path]) -> dict[str, str]:
     return used
 
 
-def _pythons(cfg: dict, runner, apply: bool, report: dict) -> None:
+def _pythons(cfg: dict, runner, _apply: bool, report: dict) -> None:
+    """List uv's Pythons and who uses them. Removing one is a person's choice."""
     tool = caches.resolve_tool("uv")
     if tool is None:
         return
@@ -351,39 +364,19 @@ def _pythons(cfg: dict, runner, apply: bool, report: dict) -> None:
     )
     if listing.returncode != 0:
         raise MaintenanceError(f"uv could not list its Pythons: {failure(listing)}")
-    found, versions = {}, {}
+    found = {}
     for item in json.loads(listing.stdout or "[]"):
         path = Path(os.path.realpath(item["path"])).parent.parent
         # An interpreter outside uv's own folder is not uv's to remove.
         if item["key"] == path.name:
             found[item["key"]] = path
-            parts = item["version_parts"]
-            versions[item["key"]] = tuple(
-                parts[part] for part in ("major", "minor", "patch")
-            )
     if len(found) < 2:
         return
     users = _python_users(cfg, found)
-    newest = max(found, key=versions.get)
-    now = utcnow().timestamp()
     for key, path in sorted(found.items()):
-        row = {
-            "path": str(path),
-            "bytes": _tree_bytes(path),
-            "reason": "no environment, project or process uses this Python",
-            "undo": f"uv python install {key}",
-        }
-        reason = users.get(key)
-        if reason is None and key == newest:
-            reason = "the newest version is kept for new environments"
-        if reason is None and now - path.lstat().st_ctime < SETTLED_SECONDS:
-            reason = "installed less than a day ago"
-        reason = reason or _busy(cfg, "uv", [path])
-
-        def act(key=key):
-            done = caches.package_command(
-                runner, [tool, "python", "uninstall", key], timeout=120
-            )
-            return failure(done) if done.returncode else None
-
-        _note(report, row, reason, apply, act)
+        row = {"path": str(path), "bytes": _tree_bytes(path)}
+        reason = users.get(key) or (
+            "no user found in T3's folders; if nothing else on this host needs it, "
+            f"run: uv python uninstall {key}"
+        )
+        report["protected"].append({**row, "reason": reason})

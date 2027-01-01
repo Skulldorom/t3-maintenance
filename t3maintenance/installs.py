@@ -25,7 +25,8 @@ SCAFFOLD_SLACK_SECONDS = 2
 # npm records no file hashes. A tree written by one run is the only proof that
 # no package was replaced by hand and then covered up by a later install.
 NPM_RUN_SECONDS = 900
-NPM_CACHES = re.compile(r"^\.(bin|cache|vite|vitest|prisma)([-.].*)?$")
+NPM_CACHES = re.compile(r"^\.(bin|cache|vite|vite-temp|vitest|prisma)$")
+CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
 UNHASHED = {
     "RECORD",
     "INSTALLER",
@@ -42,6 +43,41 @@ SCAFFOLD = re.compile(
 LOCKED = re.compile(
     r'^\[\[package\]\]\nname = "([^"]+)"(?:\nversion = "([^"]+)")?', re.MULTILINE
 )
+
+
+def is_cache(folder: Path) -> bool:
+    """Whether a tool wrote this folder and can write it again.
+
+    A project may choose its own cache folder. Its name proves nothing, so the
+    folder must carry the standard cache tag, or hold exactly the files that
+    Vite's own index lists.
+    """
+    if not folder.name.startswith("."):
+        return False
+    if NPM_CACHES.match(folder.name):
+        return True
+    try:
+        with (folder / "CACHEDIR.TAG").open("rb") as handle:
+            return handle.read(len(CACHE_TAG)) == CACHE_TAG
+    except OSError:
+        pass
+    if [item.name for item in folder.iterdir()] != ["deps"]:
+        return False
+    deps = folder / "deps"
+    try:
+        index = json.loads((deps / "_metadata.json").read_text("utf-8"))
+        names = {
+            row["file"]
+            for key in ("optimized", "chunks")
+            for row in index[key].values()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    names |= {f"{name}.map" for name in names} | {"_metadata.json", "package.json"}
+    return not deps.is_symlink() and all(
+        item.name in names and item.is_file() and not item.is_symlink()
+        for item in deps.iterdir()
+    )
 
 
 def npm_problem(artifact: Path, lock: Path) -> str | None:
@@ -81,6 +117,11 @@ def npm_problem(artifact: Path, lock: Path) -> str | None:
             if not modules.is_dir():
                 continue
             prefix = f"{folder}/node_modules/" if folder else "node_modules/"
+            commands = modules / ".bin"
+            if commands.is_dir() and not commands.is_symlink():
+                for entry in commands.iterdir():
+                    if not entry.is_symlink():
+                        return f"{prefix}.bin/{entry.name} was not installed by npm"
             for name in _npm_entries(modules):
                 if prefix + name not in installed:
                     return f"{prefix}{name} was not installed by npm"
@@ -111,7 +152,7 @@ def _npm_entries(artifact: Path):
             if entry.name == ".package-lock.json":
                 continue
             directory = entry.is_dir(follow_symlinks=False)
-            if directory and NPM_CACHES.match(entry.name):
+            if directory and is_cache(Path(entry.path)):
                 continue
             if directory and entry.name.startswith("@"):
                 yield from (f"{entry.name}/{name}" for name in os.listdir(entry.path))
@@ -182,10 +223,10 @@ def uv_packages(environment: Path) -> dict[str, str]:
 
 
 # Options that fetch packages from somewhere a plain reinstall would not look.
-OTHER_SOURCE = re.compile(
-    r"^\s*(-i|-f|-e|--index-url|--extra-index-url|--find-links|--editable"
-    r"|--trusted-host)\b",
-    re.MULTILINE,
+# Options also include other files, which could name such a place.
+OTHER_SOURCE = re.compile(r"^\s*-", re.MULTILINE)
+SYSTEM_PACKAGES = re.compile(
+    r"^include-system-site-packages\s*=\s*true", re.MULTILINE | re.IGNORECASE
 )
 
 
@@ -199,7 +240,10 @@ def uv_problem(environment: Path, lock: Path) -> str | None:
         text = lock.read_text("utf-8")
         pinned = lock.name == "uv.lock"
         if not pinned and OTHER_SOURCE.search(text):
-            return "the requirements name another package source"
+            return "the requirements use options or other files"
+        settings = (environment / "pyvenv.cfg").read_text("utf-8", "replace")
+        if SYSTEM_PACKAGES.search(settings):
+            return "the environment also uses the system's packages"
         locked: dict[str, set] = {}
         for name, version in LOCKED.findall(text):
             locked.setdefault(_normal(name), set()).add(version)

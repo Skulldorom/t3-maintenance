@@ -39,12 +39,14 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
   waits while the host is short of memory or disk. SIGTERM ends a run between
   steps. Files on tmpfs are reported as the memory they occupy.
 - **More installs can be reclaimed.** pnpm and Yarn trees, npm trees changed by
-  later installs and `requirements.txt` environments qualify once their contents
-  are proven to be published packages. This check contacts `registry.npmjs.org`.
-- **Dependencies return by themselves** when a settled task continues
-  (`workspaces.restore_on_resume`).
-- **`redundant-tools`** removes duplicate agent programs and uv Pythons nothing
-  uses. They come back with tool updates, so it is a stage. Off by default.
+  later installs qualify once their contents are proven to be published packages.
+  This check contacts `registry.npmjs.org`, so it is off until you set
+  `workspaces.compare_with_registry`. `requirements.txt` environments qualify too.
+- **Dependencies can return by themselves** when a settled task continues. Set
+  `workspaces.restore_on_resume` to turn this on.
+- **`redundant-tools`** removes agent program builds nothing starts, and lists uv
+  Pythons with their users. Duplicates come back with tool updates, so it is a
+  stage. Off by default.
 - **`t3-maintenance images`** shows which task made each Docker image, and
   retires one by tag after its tasks finish.
 - **`package-caches`** now empties the uv cache of downloadable wheels when it is
@@ -458,9 +460,12 @@ sudo t3-maintenance stages --enable anonymous-volumes --apply   # write
 | npx | `npm cache npx rm KEY`, oldest idle installs first | enforced |
 | pip | `pip cache purge` | enforced |
 | APT | `apt-get clean` | enforced |
-| uv | `uv cache prune` | partial: only unreferenced entries go |
+| uv | `uv cache prune`, with `--ci` when over budget | partial: unreferenced entries and downloadable wheels go |
 | pnpm | `pnpm store prune` | partial: only unreferenced packages go |
 | Corepack, T3 compile, OpenCode | none | advisory: reported only |
+
+Do not use this stage with `UV_LINK_MODE=symlink`: such environments are links into
+the uv cache and break when it is pruned. The default mode is safe.
 
 An enforced cache is emptied once it exceeds its budget. A cache is skipped, with
 the reason in `cache_budgets`, while its package manager is running, when the

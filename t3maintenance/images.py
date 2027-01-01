@@ -15,12 +15,27 @@ import sqlite3
 from pathlib import Path
 
 from . import config
+from .docker import label_protection
+from .inventory import exclusion_match
 from .t3state import T3Snapshot, load_t3_snapshot
-from .util import MaintenanceError, atomic_write_json, failure, iso, load_json, run
+from .util import (
+    MaintenanceError,
+    atomic_write_json,
+    failure,
+    iso,
+    load_json,
+    parse_timestamp,
+    run,
+)
 
-BUILD = re.compile(
-    r"\bdocker\b[^\n;|&]*\b(build|compose|commit|tag|load|import)\b"
-    r"|\b(podman|buildx|docker-compose)\b"
+# The name a command gives to an image: "-t NAME", "docker tag OLD NAME" or
+# "docker commit CONTAINER NAME". A name that only appears nearby proves nothing.
+_WORD = r"""["']?{word}["']?(?=[\s;|&)"'\\]|$)"""
+NAMED = (
+    r"\b(?:docker|podman)\b[^\n;|&]*\bbuild\b(?:\\\n|[^\n;|&])*"
+    r"\s(?:-t|--tag)[\s=]*" + _WORD,
+    r"\b(?:docker|podman)\s+(?:image\s+)?tag\s+\S+\s+" + _WORD,
+    r"\b(?:docker|podman)\s+(?:container\s+)?commit\b[^\n;|&]*\s" + _WORD,
 )
 ITEMS = "orchestration_v2_projection_turn_items"
 THREADS = "orchestration_v2_projection_threads"
@@ -48,19 +63,22 @@ def _images(runner) -> list[dict]:
             "tags": sorted(row.get("RepoTags") or []),
             "size_bytes": row.get("Size"),
             "created": row.get("Created"),
+            "labels": (row.get("Config") or {}).get("Labels") or {},
             "containers": sorted(used.get(row["Id"], [])),
         }
         for row in json.loads(_docker(runner, "image", "inspect", *ids))
     ]
 
 
-def builders(tags: list[str], database: Path | None = None) -> dict[str, set[str]]:
-    """The tasks whose recorded commands built or tagged each image name.
+def builders(
+    tags: list[str], database: Path | None = None
+) -> dict[str, tuple[set[str], set[str]]]:
+    """The tasks that made each image name, and all tasks that mention it.
 
     Commands can hold credentials, so only the task ids leave this function.
     """
     path = Path(database or config.state_db_path())
-    found: dict[str, set[str]] = {tag: set() for tag in tags}
+    found: dict[str, tuple[set, set]] = {tag: (set(), set()) for tag in tags}
     try:
         conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
     except sqlite3.Error as exc:
@@ -74,6 +92,7 @@ def builders(tags: list[str], database: Path | None = None) -> dict[str, set[str
                 "(:latest)?" if label == "latest" else ":" + re.escape(label)
             )
             exact = re.compile(rf"(?<![\w./-]){word}(?![\w.:-])")
+            named = [re.compile(item.replace("{word}", word)) for item in NAMED]
             for thread, command in conn.execute(
                 f"SELECT thread_id, json_extract(payload_json, '$.input') FROM {ITEMS} "
                 "WHERE instr(payload_json, ?) AND "
@@ -81,8 +100,10 @@ def builders(tags: list[str], database: Path | None = None) -> dict[str, set[str
                 (name,),
             ):
                 text = command if isinstance(command, str) else json.dumps(command)
-                if BUILD.search(text) and exact.search(text):
-                    found[tag].add(thread)
+                if exact.search(text):
+                    found[tag][1].add(thread)
+                    if any(item.search(text) for item in named):
+                        found[tag][0].add(thread)
     except sqlite3.Error as exc:
         raise MaintenanceError(f"T3 history could not be read: {exc}") from exc
     finally:
@@ -102,14 +123,27 @@ def report(cfg: dict, runner=None, *, snapshot: T3Snapshot | None = None) -> dic
     made = builders(sorted({tag for row in rows for tag in row["tags"]}))
     grace = cfg["workspaces"]["settled_grace_minutes"]
     for row in rows:
-        tasks = sorted({task for tag in row["tags"] for task in made[tag]})
-        row["named_by"] = [_task(snapshot, task, grace) for task in tasks]
-        row["retirable"] = _obstacle(row) is None
-        row["reason"] = _obstacle(row)
+        makers, mentions = (
+            sorted({task for tag in row["tags"] for task in made[tag][part]})
+            for part in (0, 1)
+        )
+        row["named_by"] = [_task(snapshot, task, grace) for task in makers]
+        row["mentioned_by"] = [_task(snapshot, task, grace) for task in mentions]
+        row["reason"] = (
+            _protection(row, cfg) or _obstacle(row) or _others(row, snapshot, grace)
+        )
+        row["retirable"] = row["reason"] is None
     return {
         "images": sorted(rows, key=lambda row: -(row["size_bytes"] or 0)),
         "note": "sizes include layers shared with other images",
     }
+
+
+def _protection(row: dict, cfg: dict) -> str | None:
+    for tag in row["tags"] or [None]:
+        if excluded := exclusion_match("image", row["id"], tag, cfg):
+            return excluded
+    return label_protection(row["labels"], cfg)
 
 
 def _obstacle(row: dict) -> str | None:
@@ -117,9 +151,25 @@ def _obstacle(row: dict) -> str | None:
         return "used by container " + ", ".join(row["containers"][:3])
     if not row["named_by"]:
         return "no recorded task built or named this image"
-    for task in row["named_by"]:
+    for task in row["mentioned_by"]:
         if not task["finished"]:
             return f"task {task['task_id']}: {task['reason']}"
+    return None
+
+
+def _others(row: dict, snapshot: T3Snapshot, grace: int) -> str | None:
+    """Commands in scripts leave no name behind, so any open task may be the maker."""
+    created = parse_timestamp(row["created"])
+    if created is None:
+        return "the image has no creation time"
+    makers = [snapshot.threads[task["task_id"]].created_at for task in row["named_by"]]
+    if not all(makers) or created < min(makers):
+        return "the image is older than the task that named it"
+    for task, thread in sorted(snapshot.threads.items()):
+        if thread.created_at is not None and thread.created_at > created:
+            continue
+        if not snapshot.workspace_released(task, grace)[0]:
+            return f"task {task} was open when this image was made and still is"
     return None
 
 
@@ -139,5 +189,5 @@ def retire(cfg: dict, name: str, runner=None, *, apply: bool) -> dict:
     notes = load_json(path, missing_ok=True) or []
     atomic_write_json(path, [*notes, {**row, "tag": name, "at": iso()}][-500:])
     # Without --force Docker itself refuses while a container uses the image.
-    _docker(runner, "image", "rm", name)
+    _docker(runner, "image", "rm", "--no-prune", name)
     return result

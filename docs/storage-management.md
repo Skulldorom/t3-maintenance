@@ -83,7 +83,7 @@ need `host_mode: "dedicated"`, and are off by default.
 | --- | --- | --- |
 | `workspace-artifacts` | `node_modules`, `.venv`, `venv`, tool caches and tool output (`.next`, `.turbo`, `.vite`, `test-results`, `playwright-report`) in finished workspaces | Source, Git data, uncommitted and untracked files, the worktree itself |
 | `runtime-versions` | T3 runtimes that are not running, launched by `t3`, or the newest rollback | Those three |
-| `redundant-tools` | Builds of an npm-installed program that its command does not use, second copies of a large program (replaced by a hard link), and uv Pythons | The build in use, the newest Python, and every Python that an environment, `.python-version` file or process uses |
+| `redundant-tools` | Builds of an npm-installed program that its command does not use, and the second copy of the program Grok installs twice (replaced by a hard link) | The build in use. uv Pythons are listed with their users and the command to remove them, never removed: an environment in a folder that is not searched may need one. |
 | `browser-caches` | Playwright browsers after the last registered package has been gone for `workspaces.browser_unreferenced_hours` | Every browser while any registered package exists. Playwright collects its own old revisions. |
 
 A workspace is finished only when **every** thread whose folder overlaps it is
@@ -122,13 +122,20 @@ Lockfiles and timestamps cannot vouch for a tree that several installs wrote.
 Its content can. Every file in every package must be byte for byte what
 `registry.npmjs.org` publishes for that name and version. A patched, added or
 private file, a hand-made link, or a package that is not published keeps the
-tree. Package names and versions are sent to the registry, as `npm install`
-does; nothing else is.
+tree. One exception: a program that an install script took from one of the
+package's own `optionalDependencies`, as esbuild does.
+
+This is off until you set `workspaces.compare_with_registry` to `true`, because
+it sends package names and versions to the registry, as `npm install` does. No
+request is made for a tree when npm, pnpm or Yarn settings, the environment or
+the lockfile name any other registry, or when a package is not recorded as
+installed from the public one. So private package names stay on the host.
 
 Only a tree that passes every other check is compared, at most two per run, with
-eight downloads at a time. The answer is stored under a fingerprint of the tree
-that includes every file's change time, so any later edit needs a new comparison.
-While the registry is unreachable the tree stays and no alert is raised.
+four downloads at a time, and never while disk pressure is active. The answer is
+stored under a fingerprint of the tree that includes every file's change time,
+so any later edit needs a new comparison. A tree that could not be compared is
+tried again after 12 hours, without an alert.
 `restore` then installs what the lockfile says, which can differ from a tree that
 was out of date.
 
@@ -155,13 +162,15 @@ t3-maintenance restore WORKSPACE          # show what would be installed
 t3-maintenance restore WORKSPACE --apply  # run them
 ```
 
-When a settled task continues, the next timer run reinstalls what was removed
-from its folder. T3 has no resume hook, so this can take one timer interval plus
+With `workspaces.restore_on_resume` set to `true`, the next timer run after a
+settled task continues reinstalls what was removed from its folder, unless disk
+pressure is active. T3 has no resume hook, so this can take one timer interval plus
 the install. An npm tree is built aside and renamed into place only if nothing is
 there, so an agent that installs first wins and never sees half a tree. uv holds
-its own lock. Projects with install scripts, workspaces or local packages, and
-pnpm and Yarn projects, need their own files to install; those are reported once
-and left to the agent or to `restore`. Folders that no thread owns are never
+its own lock. Each install is tried once. Projects with workspaces or local
+packages, projects with a package that has an install script, and pnpm, Yarn and
+`requirements.txt` projects are reported once and left to the agent or to
+`restore`. Folders that no thread owns are never
 restored automatically. `restore` never changes an installation that exists, and
 reports a failure when packages are still missing.
 
@@ -175,8 +184,16 @@ An image built here exists nowhere else, and Docker does not record who built it
 `t3-maintenance images` finds the tasks whose recorded commands built or tagged
 each image, and says whether they are finished and which containers use it. It
 prints task ids, never commands. `images --retire TAG --apply` removes one image
-when every such task is finished and no container uses it, and records it in
-`state/retired-images.json`. Check first that the source is still available: no
+and records it in `state/retired-images.json`. It refuses when:
+
+- a container uses the image;
+- no recorded command gave it this name (`docker build -t`, `tag` or `commit`);
+- any task that mentions the name is unfinished;
+- any task that was open when the image was made still is, since a build inside a
+  script leaves no name behind;
+- `exclusions.images` or the image's own labels protect it.
+
+ Check first that the source is still available: no
 tool can prove that a build would succeed again. For that reason there is no
 stage for it.
 
@@ -198,9 +215,9 @@ No supported way to shrink it without loss was found:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `memory_high_mib`, `memory_max_mib` | 1024, 1536 | Slowed above the first, stopped at the second. No swap. |
+| `memory_high_mib`, `memory_max_mib` | 1536, 2048 | Slowed above the first. Above the second the kernel ends the largest process, such as an installer, and the run goes on. No swap. |
 | `cpu_quota_percent`, `tasks_max` | 200, 512 | At most two cores. |
-| `min_available_memory_mib`, `min_free_disk_mib` | 1536, 1024 | Comparisons and reinstalls wait below this. |
+| `min_available_memory_mib`, `min_free_disk_mib` | 2560, 1024 | Comparisons and reinstalls wait below this. |
 | `max_memory_pressure_percent`, `max_io_pressure_percent` | 10, 40 | They also wait above this, over one minute. |
 | `tmpfs_alert_percent` | 25 | Alert when files on tmpfs hold more of the memory. |
 

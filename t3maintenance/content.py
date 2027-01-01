@@ -22,11 +22,11 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
-from . import config
-from .installs import NPM_CACHES
+from . import config, installs
 from .util import (
     MaintenanceError,
     atomic_write_json,
@@ -67,10 +67,14 @@ SHIM_LINE = re.compile(
     rf"""\s*(exec )?((node(\.exe)?|{_PATH})\s+)?{_PATH}\s+"\$@"|"""
 )
 SHIM_LIMIT = 16 * 1024
-TARBALL_LIMIT = 256 * 1024**2
+TARBALL_LIMIT = 128 * 1024**2
 UNPACKED_LIMIT = 1024 * 1024**2
-DOWNLOADS = 8
+DOWNLOADS = 4
 KEPT_PROOFS = 200
+MEMBER_LIMIT = 50_000
+HEADER_LIMIT = 1024**2
+# A tree that could not be compared waits this long, so others get their turn.
+RETRY_SECONDS = 12 * 3600
 
 
 class Unproven(Exception):
@@ -110,7 +114,7 @@ def recorded(tree: Path) -> tuple[bool, str | None]:
     return True, row["problem"]
 
 
-def check(tree: Path, fetch=None) -> str | None:
+def check(tree: Path, lock: Path, fetch=None) -> str | None:
     """Prove a tree once and remember the answer, good or bad.
 
     A network failure proves nothing and is raised, so a later pass tries again.
@@ -120,7 +124,7 @@ def check(tree: Path, fetch=None) -> str | None:
         return problem
     before = fingerprint(tree)
     try:
-        prove(tree, fetch or download)
+        prove(tree, fetch or download, lock)
     except Unproven as exc:
         problem = str(exc)
     except (OSError, ValueError, tarfile.TarError) as exc:
@@ -135,15 +139,106 @@ def check(tree: Path, fetch=None) -> str | None:
     return problem
 
 
-def prove(tree: Path, fetch) -> None:
+def attempts_path() -> Path:
+    return config.state_dir() / "content-attempts.json"
+
+
+def next_trees(trees: list[Path], count: int) -> list[Path]:
+    """The trees to compare now: those not tried lately, oldest attempt first."""
+    tried = load_json(attempts_path(), missing_ok=True)
+    tried = tried if isinstance(tried, dict) else {}
+    now = time.time()
+    due = [
+        (last, str(tree))
+        for tree in trees
+        for last in [float(tried.get(str(tree)) or 0)]
+        if now - last >= RETRY_SECONDS or last > now
+    ]
+    return [Path(name) for _last, name in sorted(due)[:count]]
+
+
+def note_attempt(tree: Path) -> None:
+    """Written before the work, so a run that dies cannot repeat it forever."""
+    tried = load_json(attempts_path(), missing_ok=True)
+    tried = tried if isinstance(tried, dict) else {}
+    tried[str(tree)] = int(time.time())
+    newest = sorted(tried.items(), key=lambda item: item[1])[-KEPT_PROOFS:]
+    atomic_write_json(attempts_path(), dict(newest))
+
+
+# Any setting that sends some package name to another registry.
+OTHER_REGISTRY = re.compile(
+    r"(registry|registries|npmRegistryServer|npmScopes)\b[\"']?(?=[=:\s])"
+    r"(?!\s*[=:]?\s*[\"']?https://registry\.npmjs\.org/?[\"']?\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+OTHER_SETTINGS = re.compile(
+    r"(npm|pnpm|yarn)_.*(registry|registries|userconfig|globalconfig|rc_filename)",
+    re.IGNORECASE,
+)
+SETTINGS = (".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml")
+
+
+def _only_public(tree: Path, lock: Path) -> None:
+    """Refuse before any request when a package name may be private."""
+    home = Path.home()
+    files = [
+        folder / name
+        for folder in (tree.parent, *tree.parent.parents, home)
+        for name in SETTINGS
+    ]
+    files += [Path("/etc/npmrc"), Path("/usr/etc/npmrc"), home / ".config/pnpm/rc"]
+    for path in files:
+        if path.is_file() and OTHER_REGISTRY.search(path.read_text("utf-8", "replace")):
+            raise Unproven(f"{path} names another package registry")
+    if any(OTHER_SETTINGS.match(key) for key in os.environ):
+        raise Unproven("the environment names another package registry")
+    text = lock.read_text("utf-8", "replace")
+    for host in re.findall(r"https?://([^/\s\"']+)/\S*?\.tgz", text):
+        if host not in {"registry.npmjs.org", "registry.yarnpkg.com"}:
+            raise Unproven("the lockfile names another package registry")
+
+
+def _known_names(tree: Path, lock: Path):
+    """Tells whether the package manager, not a person, put a name in the tree."""
+    try:
+        rows = json.loads((tree / ".package-lock.json").read_text("utf-8"))["packages"]
+    except FileNotFoundError:
+        text = lock.read_text("utf-8", "replace")
+        return lambda folder, name: re.search(
+            # A version, not a repository, an address or a local folder.
+            rf"(?<![\w@/.-]){re.escape(name)}@(npm:)?[\^~<>=*\d]",
+            text,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Unproven("the installation record cannot be read") from exc
+
+    def known(folder: Path, _name: str) -> bool:
+        row = rows.get("node_modules/" + str(folder.relative_to(tree)))
+        return isinstance(row, dict) and (
+            bool(row.get("link"))
+            or bool(row.get("inBundle"))
+            or str(row.get("resolved")).startswith(REGISTRY)
+        )
+
+    return known
+
+
+def prove(tree: Path, fetch, lock: Path) -> None:
     """Raise ``Unproven`` unless every file is a published package file."""
+    _only_public(tree, lock)
+    known = _known_names(tree, lock)
     packages: dict[tuple[str, str], list[Path]] = {}
-    for folder in _packages(tree):
+    for folder in _packages(tree, known):
+        if not known(folder, _identity(folder)[0]):
+            raise Unproven(
+                f"{folder.relative_to(tree)} was not installed from the registry"
+            )
         packages.setdefault(_identity(folder), []).append(folder)
     if not packages:
         raise Unproven("no installed package was found")
-    published: set[str] = set()
-    unmatched: list[tuple[str, str]] = []
+    published: dict[str, set[str]] = {}
+    unmatched: list[tuple[Path, str, str]] = []
     ensure_private_dir(config.state_dir())
     with concurrent.futures.ThreadPoolExecutor(DOWNLOADS) as pool:
         # A bounded window keeps few archives on disk at any moment.
@@ -160,20 +255,26 @@ def prove(tree: Path, fetch) -> None:
                 for job in finished:
                     item = running.pop(job)
                     files = job.result()
-                    published.update(*files.values())
+                    published.setdefault(item[0], set()).update(*files.values())
                     for folder in packages[item]:
-                        unmatched += _differences(tree, folder, files)
+                        unmatched += [
+                            (folder, *row) for row in _differences(tree, folder, files)
+                        ]
         finally:
             for job in running:
                 job.cancel()
-    # An install script may copy a file out of a sibling package, as esbuild
-    # does with its binary. The registry still has those bytes.
-    for name, digest in unmatched:
-        if digest not in published:
+    # An install script may put a program from one of the package's own platform
+    # packages in its place, as esbuild does. The registry has those bytes.
+    for folder, name, digest in unmatched:
+        optional = json.loads((folder / "package.json").read_text("utf-8-sig")).get(
+            "optionalDependencies"
+        )
+        sources = optional if isinstance(optional, dict) else {}
+        if not any(digest in published.get(source, ()) for source in sources):
             raise Unproven(f"{name} is not a file the registry publishes")
 
 
-def _packages(tree: Path):
+def _packages(tree: Path, known):
     """Every installed package folder, refusing anything unrecognised."""
     pending = [(tree, True)]
     while pending:
@@ -184,7 +285,7 @@ def _packages(tree: Path):
             path = Path(child.path)
             where = path.relative_to(tree)
             if child.is_symlink():
-                _check_link(tree, path)
+                _check_link(tree, path, known)
                 continue
             if not child.is_dir(follow_symlinks=False):
                 if top and child.name in BOOKKEEPING:
@@ -194,7 +295,7 @@ def _packages(tree: Path):
                 _check_shims(tree, path)
             elif top and child.name == ".pnpm":
                 pending.extend((folder, False) for folder in _virtual_store(tree, path))
-            elif NPM_CACHES.match(child.name):
+            elif installs.is_cache(path):
                 # Tool caches. The caller looks through them for data files.
                 continue
             elif child.name.startswith("."):
@@ -202,7 +303,7 @@ def _packages(tree: Path):
             elif child.name.startswith("@"):
                 for scoped in sorted(path.iterdir()):
                     if scoped.is_symlink():
-                        _check_link(tree, scoped)
+                        _check_link(tree, scoped, known)
                         continue
                     if not scoped.is_dir():
                         raise Unproven(
@@ -218,12 +319,10 @@ def _packages(tree: Path):
                     pending.append((path / "node_modules", False))
 
 
-def _check_link(tree: Path, link: Path) -> None:
-    """pnpm links packages together and to other folders of the same project.
-
-    A link that leaves the project was made by hand, and no install remakes it.
-    """
-    if not is_within(link, tree.parent):
+def _check_link(tree: Path, link: Path, known) -> None:
+    """pnpm links its packages together. Any other link may be handmade."""
+    npm = (tree / ".package-lock.json").is_file()
+    if not (known(link, link.name) if npm else is_within(link, tree)):
         raise Unproven(f"{link.relative_to(tree)} is linked to a local folder")
 
 
@@ -299,6 +398,15 @@ def _digest(stream) -> str:
     return value.hexdigest()
 
 
+class _Member(tarfile.TarInfo):
+    """Refuses an extended header that tarfile would read whole into memory."""
+
+    def _proc_member(self, archive):
+        if self.type not in tarfile.REGULAR_TYPES and self.size > HEADER_LIMIT:
+            raise Unproven("an archive has an oversized header")
+        return super()._proc_member(archive)
+
+
 def _published(item: tuple[str, str], fetch) -> dict[str, set[str]]:
     """Hashes of the files in one published package, by path.
 
@@ -314,13 +422,17 @@ def _published(item: tuple[str, str], fetch) -> dict[str, set[str]]:
         fetch(url, handle, TARBALL_LIMIT)
         handle.seek(0)
         total = 0
-        with tarfile.open(fileobj=handle, mode="r|*") as archive:
-            for member in archive:
-                if not member.isfile():
-                    continue
+        with tarfile.open(fileobj=handle, mode="r|*", tarinfo=_Member) as archive:
+            for count, member in enumerate(archive):
+                # tarfile keeps every entry it has read. None is needed again.
+                archive.members = []
+                if count > MEMBER_LIMIT:
+                    raise Unproven(f"{name}@{version} has too many files to check")
                 total += member.size
                 if total > UNPACKED_LIMIT:
                     raise Unproven(f"{name}@{version} is too large to check")
+                if not member.isfile():
+                    continue
                 # The first folder is usually "package", but any name is valid.
                 inner = member.name.lstrip("./").partition("/")[2]
                 data = archive.extractfile(member)
@@ -348,14 +460,11 @@ def _differences(
     for base, directories, names in os.walk(folder, onerror=_raise):
         if base == str(folder):
             directories[:] = [name for name in directories if name != "node_modules"]
-        for name in names:
+        links = [name for name in directories if os.path.islink(f"{base}/{name}")]
+        for name in [*names, *links]:
             path = Path(base, name)
             info = path.lstat()
             where = str(path.relative_to(tree))
-            if stat.S_ISLNK(info.st_mode):
-                # Packages cannot ship links; one could point at original work,
-                # but removing the link leaves its target alone.
-                continue
             if not stat.S_ISREG(info.st_mode):
                 raise Unproven(f"{where} is not a regular file")
             with path.open("rb") as handle:

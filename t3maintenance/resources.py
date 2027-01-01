@@ -34,6 +34,8 @@ def unit_limits(cfg: dict) -> list[tuple[str, str]]:
         ("IOWeight", "20"),
         # If memory runs out anyway, this work goes first and agents stay.
         ("OOMScoreAdjust", "500"),
+        # Only the process that ran out ends. The run itself must go on.
+        ("OOMPolicy", "continue"),
     ]
 
 
@@ -43,7 +45,7 @@ def scope_command(cfg: dict, command: list[str], systemd_run: str) -> list[str]:
     properties = [
         f"--property={name}={value}"
         for name, value in unit_limits(cfg)
-        if name != "OOMScoreAdjust"
+        if name not in {"OOMScoreAdjust", "OOMPolicy"}
     ]
     return [systemd_run, "--scope", "--quiet", "--collect", *properties, "--", *command]
 
@@ -152,8 +154,13 @@ def report(cfg: dict) -> dict:
     }
 
 
-def shortage(cfg: dict, *, disk_path: Path | None = None) -> str | None:
-    """Why optional heavy work should wait. Unknown counts as a shortage."""
+def shortage(
+    cfg: dict, *, disk_path: Path | None = None, needed: int = 0
+) -> str | None:
+    """Why optional heavy work should wait. Unknown counts as a shortage.
+
+    ``needed`` is disk space the work itself may fill for a while.
+    """
     limits = cfg["safeguards"]
     state = report(cfg)
     if not state["known"]:
@@ -173,10 +180,11 @@ def shortage(cfg: dict, *, disk_path: Path | None = None) -> str | None:
         except OSError as exc:
             return f"free disk space could not be read: {exc}"
         free = info.f_bavail * info.f_frsize
-        if free < limits["min_free_disk_mib"] * MIB:
+        required = limits["min_free_disk_mib"] * MIB + needed
+        if free < required:
             return (
                 f"only {free // MIB} MiB of disk is free; "
-                f"{limits['min_free_disk_mib']} MiB is required"
+                f"{required // MIB} MiB is required"
             )
     return None
 

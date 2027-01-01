@@ -42,16 +42,19 @@ DEFAULT_CONFIG = {
         "build_outputs": [],
         "browser_unreferenced_hours": 72,
         # Reinstall what was removed when its task continues.
-        "restore_on_resume": True,
+        "restore_on_resume": False,
+        # Send package names and versions to registry.npmjs.org to check trees
+        # that no lockfile proves.
+        "compare_with_registry": False,
     },
     # Limits on the utility itself and everything it starts.
     "safeguards": {
-        "memory_high_mib": 1024,
-        "memory_max_mib": 1536,
+        "memory_high_mib": 1536,
+        "memory_max_mib": 2048,
         "cpu_quota_percent": 200,
         "tasks_max": 512,
         # Optional heavy work waits while the host has less to spare than this.
-        "min_available_memory_mib": 1536,
+        "min_available_memory_mib": 2560,
         "min_free_disk_mib": 1024,
         "max_memory_pressure_percent": 10,
         "max_io_pressure_percent": 40,
@@ -464,7 +467,7 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         _require_object(cfg["workspaces"], "workspaces"),
         "workspaces",
     )
-    for key in ("project_checkouts", "restore_on_resume"):
+    for key in ("project_checkouts", "restore_on_resume", "compare_with_registry"):
         _require_bool(workspaces[key], f"workspaces.{key}")
     for key in (
         "settled_grace_minutes",

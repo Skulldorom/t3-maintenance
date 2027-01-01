@@ -1541,6 +1541,20 @@ def recheck_unreferenced_volume(
     raise DockerError(f"volume {name} could not be re-inspected")
 
 
+def label_protection(labels: dict, cfg: dict) -> str | None:
+    """Why a resource's own labels forbid removing it."""
+    prefix = cfg["ownership"]["label_prefix"]
+    for protection in ("pinned", "shared", "survive-completion"):
+        if labels.get(f"{prefix}.{protection}") not in (None, "false"):
+            return f"resource protected by {protection} label"
+    if labels.get(f"{prefix}.disposable") not in (None, "true"):
+        return "explicit disposable label protects this resource"
+    role = labels.get(f"{prefix}.role")
+    if role is not None and role.strip().lower() in PROTECTED_ROLES:
+        return f"protected resource role: {role}"
+    return None
+
+
 def protected_reasons(
     kind: str,
     item,
@@ -1574,19 +1588,9 @@ def protected_reasons(
     if not ownership.task_id:
         reasons.append("owned resource has no task reference")
         return True, reasons
-    for protection in ("pinned", "shared", "survive-completion"):
-        label = (item.labels or {}).get(
-            f"{cfg['ownership']['label_prefix']}.{protection}"
-        )
-        if label not in (None, "false"):
-            return True, [f"resource protected by {protection} label"]
-    prefix = cfg["ownership"]["label_prefix"]
-    disposition = (item.labels or {}).get(f"{prefix}.disposable")
-    if disposition not in (None, "true"):
-        return True, ["explicit disposable label protects this resource"]
-    role = (item.labels or {}).get(f"{prefix}.role")
-    if role is not None and role.strip().lower() in PROTECTED_ROLES:
-        return True, [f"protected resource role: {role}"]
+    protection = label_protection(item.labels or {}, cfg)
+    if protection:
+        return True, [protection]
     if not ownership.disposable:
         reasons.append("ownership record is not marked disposable")
         return True, reasons

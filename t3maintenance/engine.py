@@ -3762,18 +3762,6 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     if not disk.get("complete"):
         errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
 
-    resumed = None
-    if (
-        not lock_error
-        and lifecycle_enabled(cfg)
-        and cfg["automatic_stages"][workspaces.STAGE]
-    ):
-        try:
-            resumed = workspaces.resume(cfg, runner)
-        except (MaintenanceError, OSError, ValueError) as exc:
-            errors.append(f"resumed tasks could not be checked: {exc}")
-        else:
-            errors.extend(resumed["errors"][:4])
     memory = resources.report(cfg)
 
     swept = None
@@ -3791,7 +3779,12 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         >= state.get("last_lifecycle", 0) + policy["lifecycle_interval_minutes"] * 60
     ):
         state["last_lifecycle"] = now
-        swept, disk = _run_lifecycle(cfg, runner, disk, errors)
+        sweep_cfg = cfg
+        if storage.pressure_status(disk, cfg)["active"]:
+            # Free what is known to be safe first. Downloads can wait.
+            calm = {**cfg["workspaces"], "compare_with_registry": False}
+            sweep_cfg = {**cfg, "workspaces": calm}
+        swept, disk = _run_lifecycle(sweep_cfg, runner, disk, errors)
 
     if policy["capacity_policy"]:
         # Existing manual cleanup profiles remain explicit. Automatic recovery uses
@@ -3962,6 +3955,21 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
 
     pressure = storage.pressure_status(disk, cfg)
     recovery_pending = bool(recovery_pending or pressure["active"])
+    # Last, and only with space to spare: freeing space must never wait for it.
+    resumed = None
+    if (
+        not lock_error
+        and not pressure["active"]
+        and not resources.stopping()
+        and lifecycle_enabled(cfg)
+        and cfg["automatic_stages"][workspaces.STAGE]
+    ):
+        try:
+            resumed = workspaces.resume(cfg, runner)
+        except (MaintenanceError, OSError, ValueError) as exc:
+            errors.append(f"resumed tasks could not be checked: {exc}")
+        else:
+            errors.extend(resumed["errors"][:4])
     available = storage.filesystem_available(disk)
     # Compare the same worst filesystem over consecutive samples.
     filesystem = min(available, key=available.get) if available else None
@@ -4068,6 +4076,8 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     if transition or reminder or reclaimed or reason == "attempted" or errors:
         event["errors"] = [str(error)[:240] for error in errors[:4]]
         print(json.dumps(event, separators=(",", ":")), flush=True)
+    if resources.stopping():
+        errors.append("stopped on request")
     return (
         1 if errors or execution in {"blocked", "measurement-failed", "failed"} else 0
     )

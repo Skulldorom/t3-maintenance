@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -27,7 +28,7 @@ from t3maintenance import (
     resources,
     workspaces,
 )
-from t3maintenance.util import MaintenanceError, load_json
+from t3maintenance.util import MaintenanceError, iso, load_json, utcnow
 
 SHIM = (
     # Written by pnpm 9.
@@ -94,6 +95,7 @@ class ProofCase(WorkspaceCase):
 
     def setUp(self):
         super().setUp()
+        self.cfg["workspaces"]["compare_with_registry"] = True
         self.registry = Registry()
         patcher = mock.patch.object(content, "download", self.registry.fetch)
         patcher.start()
@@ -107,7 +109,22 @@ class ProofCase(WorkspaceCase):
         published = self.registry.publish(name, version, files or {"index.js": name})
         write(where or self.modules / name, published)
 
-    def use_lock(self, name, marker, text="x"):
+    def record(self, *names, **rows):
+        """What npm notes about its own installation."""
+        rows = {
+            **{name: {"resolved": content.REGISTRY + name} for name in names},
+            **rows,
+        }
+        (self.modules / ".package-lock.json").write_text(
+            json.dumps({"packages": {f"node_modules/{k}": v for k, v in rows.items()}})
+        )
+
+    def check(self):
+        return content.check(
+            self.modules, self.path / "package-lock.json", self.registry.fetch
+        )
+
+    def use_lock(self, name, marker, text):
         self.git(self.path, "rm", "-qf", "package-lock.json")
         (self.path / name).write_text(text)
         self.git(self.path, "add", name)
@@ -124,9 +141,7 @@ class ContentProofTests(ProofCase):
         self.put("dep")
         self.put("@scope/tool", "2.0.0", {"lib/a.js": "a"})
         # Another version than the lockfile names, as after a later install.
-        (self.modules / ".package-lock.json").write_text(
-            json.dumps({"packages": {"node_modules/dep": {"version": "9.0.0"}}})
-        )
+        self.record("@scope/tool", dep={"version": "9", "resolved": content.REGISTRY})
 
     def test_changed_installation_is_removed_once_every_file_is_published(self):
         preview = self.sweep(apply=False)
@@ -166,6 +181,15 @@ class ContentProofTests(ProofCase):
             "credential in a cache": lambda: write(
                 self.modules / ".vite", {".env": "TOKEN=x"}
             ),
+            "credential in a nested cache": lambda: write(
+                self.modules / "dep/node_modules/.cache", {".env": "TOKEN=x"}
+            ),
+            "folder named like a cache": lambda: write(
+                self.modules / ".bin-mine", {"deploy.sh": "mine"}
+            ),
+            "link to a folder in a package": lambda: (
+                self.modules / "dep/lib"
+            ).symlink_to(outside),
         }
         original = self.tmp / "copy"
         shutil.copytree(self.modules, original, symlinks=True)
@@ -183,7 +207,7 @@ class ContentProofTests(ProofCase):
                 self.assertEqual(len(self.registry.requests), count)
 
     def test_a_change_after_the_proof_invalidates_it(self):
-        self.assertIsNone(content.check(self.modules, self.registry.fetch))
+        self.assertIsNone(self.check())
         edited = self.modules / "dep/index.js"
         info = edited.stat()
         edited.write_text("fix")
@@ -193,7 +217,7 @@ class ContentProofTests(ProofCase):
         self.assertEqual(edited.read_text(), "fix")
 
     def test_a_proof_survives_the_eviction_rename(self):
-        content.check(self.modules, self.registry.fetch)
+        self.check()
         moved = self.path / "elsewhere"
         self.modules.rename(moved)
         self.assertEqual(content.recorded(moved), (True, None))
@@ -204,7 +228,7 @@ class ContentProofTests(ProofCase):
             self.registry.fetch(url, handle, limit)
 
         with self.assertRaises(MaintenanceError):
-            content.check(self.modules, fetch)
+            content.check(self.modules, self.path / "package-lock.json", fetch)
         self.assertEqual(content.recorded(self.modules)[0], False)
 
     def test_offline_keeps_the_tree_without_an_alert(self):
@@ -213,8 +237,112 @@ class ContentProofTests(ProofCase):
         self.assertTrue(self.modules.exists())
         self.assertEqual(report["errors"], [])
         self.assertIn("offline", report["deferred"][0])
+        # Other trees get their turn before this one is tried again.
+        self.sweep()
+        self.assertTrue(self.modules.exists())
+        content.atomic_write_json(content.attempts_path(), {str(self.modules): 1})
         self.sweep()
         self.assertFalse(self.modules.exists())
+
+    def test_nothing_is_sent_unless_it_is_turned_on(self):
+        self.assertFalse(
+            config.DEFAULT_CONFIG["workspaces"]["compare_with_registry"]
+            or config.DEFAULT_CONFIG["workspaces"]["restore_on_resume"]
+        )
+        self.cfg["workspaces"]["compare_with_registry"] = False
+        self.sweep()
+        self.assertTrue(self.modules.exists())
+        self.assertEqual(self.registry.requests, [])
+
+    def test_a_cache_with_its_own_name_needs_evidence(self):
+        index = {"optimized": {"a": {"file": "a.js"}}, "chunks": {}}
+        vite = self.modules / ".vite-mine"
+        write(
+            vite / "deps",
+            {"_metadata.json": json.dumps(index), "a.js": "x", "a.js.map": "x"},
+        )
+        write(
+            self.modules / ".results",
+            {"CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n", "a": "x"},
+        )
+        self.assertIsNone(self.check())
+        for path, text in ((vite / "deps/mine.js", "work"), (vite / "notes.md", "x")):
+            with self.subTest(path.name):
+                path.write_text(text)
+                self.assertIn(".vite-mine", self.check())
+                path.unlink()
+        (self.modules / ".results/CACHEDIR.TAG").write_text("mine")
+        self.assertIn(".results", self.check())
+
+    def test_private_names_are_never_sent(self):
+        lock = self.path / "package-lock.json"
+        original = lock.read_text()
+        npmrc = self.path.parent / ".npmrc"
+        cases = {
+            "scoped registry": lambda: npmrc.write_text(
+                "@scope:registry=https://npm.example.com/\n"
+            ),
+            "private lock entry": lambda: lock.write_text(
+                '{"resolved": "https://npm.example.com/dep/-/dep-1.0.0.tgz"}'
+            ),
+            "private record": lambda: self.record(
+                "@scope/tool", dep={"resolved": "https://npm.example.com/dep"}
+            ),
+            "git package": lambda: self.record(
+                "@scope/tool", dep={"resolved": "git+ssh://git@example.com/dep"}
+            ),
+            "unrecorded package": lambda: self.record("@scope/tool"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                change()
+                self.assertIsNotNone(self.check())
+                self.assertEqual(self.registry.requests, [])
+                content.proofs_path().unlink()
+                npmrc.unlink(missing_ok=True)
+                lock.write_text(original)
+                self.record("dep", "@scope/tool")
+        with mock.patch.dict(os.environ, {"NPM_CONFIG_REGISTRY": "https://x.example"}):
+            self.assertIn("environment", self.check())
+        content.proofs_path().unlink()
+        npmrc.write_text("registry = https://registry.npmjs.org/\nfund=false\n")
+        self.assertIsNone(self.check())
+
+    def test_each_tree_gets_a_turn(self):
+        trees = [Path(f"/{name}") for name in "abc"]
+        seen = []
+        for _ in range(3):
+            for tree in content.next_trees(trees, 1):
+                content.note_attempt(tree)
+                seen.append(tree)
+        self.assertEqual(sorted(seen), trees)
+        self.assertEqual(content.next_trees(trees, 1), [])
+
+    def test_hostile_archives_are_refused(self):
+        def archive(build):
+            data = io.BytesIO()
+            with tarfile.open(
+                fileobj=data, mode="w:gz", format=tarfile.PAX_FORMAT
+            ) as f:
+                build(f)
+            return data.getvalue()
+
+        def many(file):
+            for number in range(30):
+                file.addfile(tarfile.TarInfo(f"package/{number}"))
+
+        def header(file):
+            member = tarfile.TarInfo("package/x")
+            member.pax_headers = {"comment": "x" * (content.HEADER_LIMIT + 1)}
+            file.addfile(member)
+
+        for build, reason in ((many, "too many files"), (header, "oversized header")):
+            with self.subTest(reason), mock.patch.object(content, "MEMBER_LIMIT", 20):
+                with self.assertRaisesRegex(content.Unproven, reason):
+                    content._published(
+                        ("dep", "1.0.0"),
+                        lambda _u, handle, _l, b=build: handle.write(archive(b)),
+                    )
 
     def test_a_busy_host_postpones_the_comparison(self):
         with mock.patch.object(resources, "shortage", return_value="busy"):
@@ -232,14 +360,32 @@ class ContentProofTests(ProofCase):
     def test_install_script_may_copy_a_published_binary(self):
         self.put("tool", files={"bin/tool": "placeholder"})
         self.put("tool-linux", files={"bin/tool": "real program"})
+        self.record("dep", "@scope/tool", "tool", "tool-linux")
         (self.modules / "tool/bin/tool").write_text("real program")
-        self.assertIsNone(content.check(self.modules, self.registry.fetch))
+        # Bytes of an unrelated package are somebody's change.
+        self.assertIn("tool/bin/tool", self.check())
+        published = self.registry.publish(
+            "tool",
+            "1.0.0",
+            {
+                "bin/tool": "placeholder",
+                "package.json": json.dumps(
+                    {
+                        "name": "tool",
+                        "version": "1.0.0",
+                        "optionalDependencies": {"tool-linux": "1.0.0"},
+                    }
+                ),
+            },
+        )
+        write(self.modules / "tool", {"package.json": published["package.json"]})
+        self.assertIsNone(self.check())
 
     def test_requests_go_only_to_the_public_registry(self):
         (self.modules / "dep/package.json").write_text(
             '{"name": "../../evil", "version": "1.0.0"}'
         )
-        problem = content.check(self.modules, self.registry.fetch)
+        problem = self.check()
         self.assertIn("no usable name", problem)
         with self.assertRaises(content.Unproven):
             # The function itself, not the stand-in these tests install.
@@ -251,7 +397,7 @@ REAL_DOWNLOAD = content.download
 
 class OtherManagerTests(ProofCase):
     def pnpm_tree(self):
-        self.use_lock("pnpm-lock.yaml", ".modules.yaml")
+        self.use_lock("pnpm-lock.yaml", ".modules.yaml", "  a@1.0.0:\n  b@1.0.0:\n")
         store = self.modules / ".pnpm"
         self.put("a", files={"cli.js": "a"}, where=store / "a@1.0.0/node_modules/a")
         self.put("b", files={"index.js": "b"}, where=store / "b@1.0.0/node_modules/b")
@@ -278,6 +424,22 @@ class OtherManagerTests(ProofCase):
         self.sweep()
         self.assertEqual((self.modules / "a/cli.js").read_text(), "fix")
 
+    def test_pnpm_packages_from_elsewhere_are_kept_and_not_named(self):
+        self.pnpm_tree()
+        lock = self.path / "pnpm-lock.yaml"
+        for text in ("a@git+ssh://git@example.com/a:", "a@file:../a:", "aa@1.0.0:"):
+            with self.subTest(text):
+                lock.write_text(f"  {text}\n  b@1.0.0:\n")
+                problem = content.check(self.modules, lock, self.registry.fetch)
+                self.assertIn("not installed from the registry", problem)
+                self.assertEqual(self.registry.requests, [])
+                content.proofs_path().unlink()
+        lock.write_text("  a@1.0.0:\n  b@1.0.0:\n")
+        (self.path / "lib").mkdir()
+        (self.modules / "lib").symlink_to("../lib")
+        problem = content.check(self.modules, lock, self.registry.fetch)
+        self.assertIn("linked to a local folder", problem)
+
     def test_work_beside_a_pnpm_package_is_kept(self):
         self.pnpm_tree()
         (self.modules / ".pnpm/a@1.0.0/notes.md").write_text("mine")
@@ -291,7 +453,7 @@ class OtherManagerTests(ProofCase):
                     workspaces.install_command(self.write_yarn(text))[-1],
                     flag or "--immutable",
                 )
-        self.use_lock("yarn.lock", ".yarn-integrity")
+        self.use_lock("yarn.lock", ".yarn-integrity", "dep@^1.0.0:\n")
         self.put("dep")
         self.sweep()
         self.assertFalse(self.modules.exists())
@@ -302,7 +464,7 @@ class OtherManagerTests(ProofCase):
         return lock
 
     def test_tree_of_another_manager_than_the_lockfile_is_kept(self):
-        self.use_lock("pnpm-lock.yaml", ".package-lock.json")
+        self.use_lock("pnpm-lock.yaml", ".package-lock.json", "  dep@1.0.0:\n")
         self.put("dep")
         self.assertKept(self.modules, "no completed pnpm installation")
 
@@ -350,11 +512,35 @@ class RequirementsTests(WorkspaceCase):
         add_distribution(self.venv, "gpu", "1.0+local", {"gpu.py": "x"})
         self.assertKept(self.venv, "is a local build")
 
-    def test_private_index_is_kept(self):
-        (self.path / "requirements.txt").write_text("--index-url https://x\nthing\n")
-        self.git(self.path, "commit", "-qam", "index")
-        self.age(self.path, 100)
-        self.assertKept(self.venv, "another package source")
+    def test_private_index_is_kept_even_behind_an_include(self):
+        for text in ("--index-url https://x", "-r base.txt", "-c limits.txt"):
+            with self.subTest(text):
+                (self.path / "requirements.txt").write_text(f"{text}\nthing\n")
+                self.git(self.path, "commit", "-qam", "index")
+                self.age(self.path, 100)
+                self.assertKept(self.venv, "options or other files")
+
+    def test_environment_using_system_packages_is_kept(self):
+        with (self.venv / "pyvenv.cfg").open("a") as handle:
+            handle.write("include-system-site-packages = true\n")
+        self.assertKept(self.venv, "system's packages")
+
+    def test_failed_restore_leaves_no_empty_environment(self):
+        self.sweep()
+
+        def broken(args, timeout=60, env=None, cwd=None):
+            if args[:2] == ["uv", "venv"]:
+                write(Path(args[2]), {"pyvenv.cfg": "home = /x\n"})
+                return proc(args, 0)
+            return proc(args, 1, "", "no network")
+
+        report = workspaces.restore(self.path, broken, apply=True)
+        self.assertFalse(report["ok"])
+        self.assertFalse(self.venv.exists())
+        self.cfg["workspaces"]["restore_on_resume"] = True
+        self.resume("a")
+        workspaces.resume(self.cfg, broken)
+        self.assertFalse(self.venv.exists())
 
     def test_environment_stays_when_its_versions_cannot_be_recorded(self):
         with mock.patch.object(workspaces, "_record", return_value="disk full"):
@@ -374,6 +560,7 @@ class RequirementsTests(WorkspaceCase):
 class ResumeTests(WorkspaceCase):
     def setUp(self):
         super().setUp()
+        self.cfg["workspaces"]["restore_on_resume"] = True
         self.path = self.checkout(self.root / "repo" / "task")
         self.modules = self.path / "node_modules"
         self.thread("a", self.path)
@@ -421,6 +608,40 @@ class ResumeTests(WorkspaceCase):
         self.assertEqual(workspaces.resume(self.cfg, broken)["errors"], [])
         report = workspaces.restore(self.path, self.npm, apply=True)
         self.assertTrue(report["ok"], report)
+
+    def test_a_killed_run_is_not_repeated_and_a_stopped_one_is(self):
+        self.resume("a")
+
+        def killed(args, timeout=60, env=None, cwd=None):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            workspaces.resume(self.cfg, killed)
+        self.assertEqual(workspaces.resume(self.cfg, self.npm)["restored"], [])
+        self.assertEqual(self.installs, [])
+        rows = load_json(workspaces.records_path())
+        rows[0].pop("gave_up")
+        content.atomic_write_json(workspaces.records_path(), rows)
+        self.addCleanup(setattr, resources, "_stopping", False)
+
+        def stopped(args, timeout=60, env=None, cwd=None):
+            resources._stopping = True
+            return proc(args, 143)
+
+        report = workspaces.resume(self.cfg, stopped)
+        self.assertEqual(report["errors"], [])
+        resources._stopping = False
+        report = workspaces.resume(self.cfg, self.npm)
+        self.assertEqual(report["restored"], [str(self.modules)])
+
+    def test_packages_with_install_scripts_are_left_to_the_agent(self):
+        lock = self.path / "package-lock.json"
+        value = json.loads(lock.read_text())
+        value["packages"]["node_modules/dep"]["hasInstallScript"] = True
+        lock.write_text(json.dumps(value))
+        self.resume("a")
+        self.assertIn("own files", workspaces.resume(self.cfg, self.npm)["errors"][0])
+        self.assertEqual(self.installs, [])
 
     def test_projects_with_their_own_install_steps_are_left_to_the_agent(self):
         (self.path / "package.json").write_text('{"scripts": {"postinstall": "x"}}')
@@ -476,7 +697,7 @@ class DuplicateToolTests(BaseCase):
             (caches, "resolve_tool", lambda name: None),
             (host, "package_manager_activity", lambda key: []),
             (host, "path_activity", self.activity),
-            (duplicates, "_tool_folders", lambda root: [root, self.tmp / "grok"]),
+            (Path, "home", lambda: self.tmp),
         ):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -539,21 +760,51 @@ class DuplicateToolTests(BaseCase):
         self.assertEqual(report["removed"], [])
         self.assertTrue(self.build(1).exists())
 
-    def test_identical_programs_share_one_copy(self):
-        write(self.npm / "grok", {"package.json": "{}", "bin/grok-native": "program"})
-        write(self.tmp / "grok", {"grok-1": "program", "grok-2": "another"})
-        for path in (self.npm / "grok/bin/grok-native", *(self.tmp / "grok").iterdir()):
+    def grok(self):
+        package = self.npm / "@xai-official/grok"
+        manifest = json.dumps({"name": "@xai-official/grok", "version": "1.0"})
+        write(package, {"package.json": manifest, "bin/grok-native": "program"})
+        folder = self.tmp / ".grok/bin"
+        write(folder, {"grok-1.0": "program", "backup": "program"})
+        paths = package / "bin/grok-native", folder / "grok-1.0", folder / "backup"
+        for path in paths:
             path.chmod(0o755)
+        return paths
+
+    def test_grok_keeps_one_copy_under_both_names(self):
+        native, versioned, backup = self.grok()
         self.sweep()
-        first = self.tmp / "grok/grok-1"
-        self.assertTrue(first.samefile(self.npm / "grok/bin/grok-native"))
-        self.assertEqual((self.tmp / "grok/grok-2").read_text(), "another")
-        self.assertEqual(len(list((self.tmp / "grok").iterdir())), 2)
+        self.assertTrue(versioned.samefile(native))
+        # Anything else with the same content may be a deliberate copy.
+        self.assertFalse(backup.samefile(native))
+        self.assertEqual(len(list(versioned.parent.iterdir())), 2)
         # An update replaces one name and leaves the other alone.
         update = self.tmp / "new"
         update.write_text("newer")
-        update.replace(self.npm / "grok/bin/grok-native")
-        self.assertEqual(first.read_text(), "program")
+        update.replace(native)
+        self.assertEqual(versioned.read_text(), "program")
+
+    def test_grok_copies_that_differ_or_are_protected_stay_apart(self):
+        native, versioned, _backup = self.grok()
+        attributes = {native: ["user.a"], versioned: []}
+        with (
+            mock.patch.object(
+                os, "listxattr", lambda path, **_o: attributes.get(path, [])
+            ),
+            mock.patch.object(os, "getxattr", lambda *_a, **_o: b"x"),
+        ):
+            self.sweep()
+        self.assertFalse(versioned.samefile(native))
+        for key, value in (
+            ("protected_paths", [str(versioned.parent)]),
+            ("exclusions", {**self.cfg["exclusions"], "paths": [str(native)]}),
+        ):
+            with self.subTest(key), mock.patch.dict(self.cfg, {key: value}):
+                self.sweep()
+                self.assertFalse(versioned.samefile(native))
+        versioned.write_text("changed")
+        self.sweep()
+        self.assertEqual(versioned.read_text(), "changed")
 
 
 class UnusedPythonTests(WorkspaceCase):
@@ -568,9 +819,6 @@ class UnusedPythonTests(WorkspaceCase):
         patcher = mock.patch.dict(
             os.environ, {"XDG_DATA_HOME": str(home), "XDG_CACHE_HOME": str(home)}
         )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(duplicates, "SETTLED_SECONDS", -5)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -602,7 +850,7 @@ class UnusedPythonTests(WorkspaceCase):
         with mock.patch.object(duplicates, "_npm_root", return_value=None):
             return duplicates.sweep(self.cfg, self.uv, apply=apply)
 
-    def test_used_pinned_and_newest_versions_are_kept(self):
+    def test_pythons_are_listed_with_their_users_and_never_removed(self):
         space = self.root / "repo" / "task"
         write(
             space,
@@ -612,8 +860,15 @@ class UnusedPythonTests(WorkspaceCase):
             },
         )
         report = self.sweep()
-        self.assertEqual(self.uninstalled, ["3.9.1"], report)
-        self.assertEqual(len(report["protected"]), 3)
+        self.assertEqual(self.uninstalled, [])
+        self.assertEqual(report["removed"] + report["eligible"], [])
+        reasons = {
+            Path(row["path"]).name.split("-")[1]: row["reason"]
+            for row in report["protected"]
+        }
+        self.assertIn("used by", reasons["3.12.3"])
+        self.assertIn("requested by", reasons["3.11.2"])
+        self.assertIn("uv python uninstall cpython-3.9.1", reasons["3.9.1"])
 
     def test_unreadable_state_keeps_everything(self):
         self.database.unlink()
@@ -631,6 +886,8 @@ class ImageTests(WorkspaceCase):
         )
         self.removed = []
         self.container_image = "sha256:used"
+        self.labels = {}
+        self.created = iso(utcnow() - timedelta(hours=100))
 
     def command(self, thread, text):
         self.sql(
@@ -658,7 +915,15 @@ class ImageTests(WorkspaceCase):
                 args,
                 0,
                 json.dumps(
-                    [{"Id": key, "RepoTags": tags} for key, tags in rows.items()]
+                    [
+                        {
+                            "Id": key,
+                            "RepoTags": tags,
+                            "Created": self.created,
+                            "Config": {"Labels": self.labels},
+                        }
+                        for key, tags in rows.items()
+                    ]
                 ),
             )
         if args[1:3] == ["image", "rm"]:
@@ -683,10 +948,57 @@ class ImageTests(WorkspaceCase):
         images.retire(self.cfg, "app:test", self.docker, apply=False)
         self.assertEqual(self.removed, [])
         images.retire(self.cfg, "app:test", self.docker, apply=True)
-        self.assertEqual(self.removed, [["app:test"]])
+        self.assertEqual(self.removed, [["--no-prune", "app:test"]])
         for name in ("used:1", "app:test-2", "missing:1"):
             with self.assertRaises(MaintenanceError):
                 images.retire(self.cfg, name, self.docker, apply=True)
+
+    def assertImageKept(self, reason):
+        with self.assertRaisesRegex(MaintenanceError, reason):
+            images.retire(self.cfg, "app:test", self.docker, apply=True)
+        self.assertEqual(self.removed, [])
+
+    def test_configuration_and_labels_protect_images(self):
+        self.thread("done", None)
+        self.command("done", "docker build . \\\n  --tag=app:test")
+        prefix = self.cfg["ownership"]["label_prefix"]
+        for label, value in (("role", "keep"), ("disposable", "false"), ("pinned", "")):
+            with self.subTest(label):
+                self.labels = {f"{prefix}.{label}": value}
+                self.assertImageKept("protect")
+        self.labels = {}
+        with mock.patch.dict(self.cfg["exclusions"], {"images": ["app:*"]}):
+            self.assertImageKept("excluded")
+        images.retire(self.cfg, "app:test", self.docker, apply=True)
+
+    def test_only_a_build_or_tag_argument_makes_an_author(self):
+        self.thread("done", None)
+        for text in (
+            "docker build -t new . && docker run app:test",
+            "docker compose up # app:test",
+            "docker tag app:test other:1",
+        ):
+            self.command("done", text)
+        self.assertImageKept("no recorded task")
+        self.command("done", "docker tag other:1 app:test")
+        images.retire(self.cfg, "app:test", self.docker, apply=True)
+
+    def test_open_tasks_from_the_time_of_the_build_protect_images(self):
+        self.thread("done", None)
+        self.command("done", "docker build -t app:test .")
+        self.thread("open", None, settled=None, created=150)
+        self.assertImageKept("was open when")
+        self.created = None
+        self.assertImageKept("no creation time")
+        self.created = "1970-01-01T00:00:00Z"
+        self.assertImageKept("older than")
+
+    def test_open_task_that_only_mentions_the_image_protects_it(self):
+        self.thread("done", None)
+        self.command("done", "docker build -t app:test .")
+        self.thread("open", None, settled=None, created=1)
+        self.command("open", "docker run app:test")
+        self.assertImageKept("task open")
 
     def test_image_of_an_unfinished_task_is_kept(self):
         self.thread("open", None, settled=None)
@@ -747,10 +1059,10 @@ class ResourceTests(BaseCase):
 
     def test_service_and_operator_commands_share_the_limits(self):
         unit = installer._service_units(self.cfg)[0]
-        for line in ("MemoryMax=1536M", "MemorySwapMax=0", "CPUQuota=200%"):
+        for line in ("MemoryMax=2048M", "OOMPolicy=continue", "CPUQuota=200%"):
             self.assertIn(line, unit.splitlines())
         command = resources.scope_command(self.cfg, ["x"], "/usr/bin/systemd-run")
-        self.assertIn("--property=MemoryMax=1536M", command)
+        self.assertIn("--property=MemoryMax=2048M", command)
         self.assertEqual(command[-2:], ["--", "x"])
 
     def test_invalid_limits_are_refused(self):
@@ -762,6 +1074,31 @@ class ResourceTests(BaseCase):
         ):
             with self.subTest(limits), self.assertRaises(MaintenanceError):
                 config.validate_config({**self.cfg, "safeguards": limits})
+
+    def test_freeing_space_never_waits_for_optional_work(self):
+        cfg = self.write_config(
+            host_mode="dedicated",
+            automatic_cleanup=True,
+            lifecycle_dry_run=False,
+            automatic_stages={"workspace-artifacts": True},
+            workspaces={"compare_with_registry": True, "restore_on_resume": True},
+        )
+        nothing = {"restored": [], "deferred": [], "errors": []}
+        for percent, resumed, compared in ((95, 0, False), (40, 1, True)):
+            self.runner.set_disk(percent, 8 * 1024 * 1024 if percent < 50 else 1024)
+            with (
+                self.subTest(percent),
+                mock.patch.object(engine.telemetry, "load_state", return_value={}),
+                mock.patch.object(workspaces, "resume", return_value=nothing) as resume,
+                mock.patch.object(
+                    engine, "_run_lifecycle", side_effect=lambda _c, _r, d, _e: ({}, d)
+                ) as sweep,
+                mock.patch("builtins.print"),
+            ):
+                engine.monitor(cfg, self.runner)
+                self.assertEqual(resume.call_count, resumed)
+                used = sweep.call_args.args[0]["workspaces"]
+                self.assertEqual(used["compare_with_registry"], compared)
 
     def test_stop_signal_ends_between_steps(self):
         code = (
@@ -801,8 +1138,8 @@ class StopDuringSweepTests(WorkspaceCase):
         with mock.patch.object(workspaces, "evict", evict):
             report = engine.lifecycle_sweep(self.cfg, self.run_command, apply=True)
         self.assertIn("stopped on request", " ".join(report["errors"]))
-        self.assertFalse((first / "node_modules").exists())
-        self.assertTrue((second / "node_modules").exists())
+        left = [path for path in (first, second) if (path / "node_modules").exists()]
+        self.assertEqual(len(left), 1)
         resources._stopping = False
         self.sweep()
-        self.assertFalse((second / "node_modules").exists())
+        self.assertFalse((left[0] / "node_modules").exists())

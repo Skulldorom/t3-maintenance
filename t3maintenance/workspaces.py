@@ -496,7 +496,12 @@ def inspect_tree(artifact: Path, origin: Path | None = None) -> tuple[str | None
                 freed += info.st_blocks * 512
                 # Packages ship files with such names, and those are verified.
                 # Tool caches beside them are not.
-                unverified = directory == artifact and child.startswith(".")
+                # pnpm keeps its packages in .pnpm.
+                unverified = (
+                    child.startswith(".")
+                    and child != ".pnpm"
+                    and (directory == artifact or directory.name == "node_modules")
+                )
                 pending.append((Path(path), check_names or unverified))
                 continue
             if stat.S_ISLNK(info.st_mode):
@@ -837,15 +842,23 @@ def _compare(cfg: dict, report: dict, batches: dict) -> None:
         if row["state"] == "protected" and str(row["reason"]).endswith(UNCHECKED)
     ]
     report["deferred"] = []
-    for row in waiting[:CHECKS_PER_PASS]:
+    if not cfg["workspaces"]["compare_with_registry"]:
+        return
+    due = content.next_trees([Path(row["path"]) for row in waiting], CHECKS_PER_PASS)
+    for row in [row for row in waiting if Path(row["path"]) in due]:
         resources.check_stop()
         path = Path(row["path"])
-        reason = resources.shortage(cfg, disk_path=config.state_dir())
+        reason = resources.shortage(
+            cfg,
+            disk_path=config.state_dir(),
+            needed=content.DOWNLOADS * content.TARBALL_LIMIT,
+        )
         try:
             if reason is not None:
                 report["deferred"].append(f"{path}: {reason}")
             else:
-                content.check(path)
+                content.note_attempt(path)
+                content.check(path, dependency_inputs(path)[-1])
                 reason, size = inspect_tree(path)
         except (MaintenanceError, OSError) as exc:
             # Being offline is not a fault of this host. Try again later.
@@ -1004,9 +1017,13 @@ def _restore_one(artifact: Path, row: dict, runner, apply: bool) -> dict:
     item["commands"] = commands
     if not apply:
         return {**item, "result": "planned"}
-    for command in commands:
+    for number, command in enumerate(commands):
         proc = _install(runner, command, artifact.parent)
         if proc.returncode != 0:
+            if tool == "pip" and number:
+                # "uv venv" refuses an existing folder, so this one is ours.
+                # Left empty, it would look like an environment.
+                _discard(artifact)
             return {**item, "result": "failed", "error": failure(proc)}
     missing = _missing(artifact, row)
     if missing and tool == "uv":
@@ -1019,6 +1036,15 @@ def _restore_one(artifact: Path, row: dict, runner, apply: bool) -> dict:
         return {**item, "result": "failed", "error": missing}
     _forget(str(artifact))
     return {**item, "result": "restored"}
+
+
+def _discard(artifact: Path) -> None:
+    """Remove an environment this run created, unless something uses it."""
+    scan = host.path_activity(
+        [artifact], proc_root=host.PROC_ROOT, exclude_pids={os.getpid()}
+    )
+    if scan["known"] and not scan["active"]:
+        shutil.rmtree(artifact, ignore_errors=True)
 
 
 def _environment_commands(
@@ -1081,6 +1107,10 @@ def resume(cfg: dict, runner=None) -> dict:
         if reason:
             report["deferred"].append(f"{artifact}: {reason}")
             continue
+        # Recorded first: a run that dies here must not try again every time.
+        if error := _record([{**row, "gave_up": iso()}]):
+            report["errors"].append(error)
+            continue
         try:
             result = _restore_aside(artifact, row, runner or run)
         except (OSError, MaintenanceError, ValueError) as exc:
@@ -1088,9 +1118,12 @@ def resume(cfg: dict, runner=None) -> dict:
         if result["result"] in {"restored", "already present"}:
             _forget(row["path"])
             report["restored"].append(row["path"])
+        elif resources.stopping():
+            # Interrupted, not failed.
+            _record([row])
+            report["deferred"].append(f"{artifact}: stopped on request")
         else:
             # Say so once. The agent or `restore` can still install it.
-            _record([{**row, "gave_up": iso()}])
             report["errors"].append(f"{artifact}: {result.get('error')}")
     return report
 
@@ -1112,7 +1145,7 @@ INSTALL_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublis
 def _restore_aside(artifact: Path, row: dict, runner) -> dict:
     inputs = dependency_inputs(artifact)
     tool = installs.manager(inputs[-1])
-    if tool in {"uv", "pip"}:
+    if tool == "uv":
         return _restore_one(artifact, row, runner, True)
     manifest = json.loads(inputs[0].read_text("utf-8"))
     lock = json.loads(inputs[-1].read_text("utf-8")) if tool == "npm" else {}
@@ -1121,7 +1154,10 @@ def _restore_aside(artifact: Path, row: dict, runner) -> dict:
         or manifest.get("workspaces")
         or INSTALL_SCRIPTS & set(manifest.get("scripts") or {})
         or any(
-            item.get("link") or str(item.get("resolved")).startswith("file:")
+            item.get("link")
+            or str(item.get("resolved")).startswith("file:")
+            # Built aside, such a script would not find the project's files.
+            or item.get("hasInstallScript")
             for item in lock.get("packages", {}).values()
         )
     ):
@@ -1137,6 +1173,7 @@ def _restore_aside(artifact: Path, row: dict, runner) -> dict:
         for item in (*inputs, artifact.parent / ".npmrc"):
             if item.is_file():
                 shutil.copyfile(item, staging / item.name)
+                (staging / item.name).chmod(0o600)
         result = _restore_one(staging / artifact.name, row, runner, True)
         if result["result"] != "restored":
             return result
