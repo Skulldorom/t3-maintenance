@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import caches, config, content, host, installs, resources
+from . import caches, config, content, docker, host, installs, resources
 from .inventory import path_excluded
 from .t3state import T3Snapshot, load_t3_snapshot
 from .util import (
@@ -223,7 +223,15 @@ class Evidence:
         if not self.cfg["capabilities"]["docker"]:
             return None
         if self._container_mounts is None:
-            listing = self.runner(["docker", "ps", "-aq", "--no-trunc"], timeout=60)
+            # The daemon on this host, whatever context somebody has selected.
+            session = docker.DockerSession(self.cfg, self.runner)
+            session.verify()
+            if not session.verified:
+                return self._problem(
+                    "container mounts could not be verified: "
+                    + "; ".join(session.errors)
+                )
+            listing = session.call(["docker", "ps", "-aq", "--no-trunc"])
             if listing.returncode != 0:
                 return self._problem(
                     f"container mounts could not be verified: {failure(listing)}"
@@ -231,7 +239,7 @@ class Evidence:
             sources = []
             ids = listing.stdout.split()
             if ids:
-                result = self.runner(["docker", "container", "inspect", *ids])
+                result = session.call(["docker", "container", "inspect", *ids])
                 if result.returncode != 0:
                     return self._problem(
                         f"container mounts could not be verified: {failure(result)}"

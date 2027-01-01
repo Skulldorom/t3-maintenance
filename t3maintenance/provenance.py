@@ -513,11 +513,47 @@ def _compose_names(command, plan: dict) -> None:
         command.make("image", image)
 
 
+def _reaches_local_daemon(real: str, options: list[str], env: dict) -> bool:
+    """Whether a command goes to the daemon that this utility maintains.
+
+    Docker itself resolves ``--host``, ``--context``, ``DOCKER_HOST``,
+    ``DOCKER_CONTEXT`` and the current context. What cannot be proven is not local.
+    """
+    try:
+        proc = subprocess.run(
+            [real, *options, "context", "inspect"]
+            + ["--format", '{{(index .Endpoints "docker").Host}}'],
+            env=env,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+        host = proc.stdout.strip()
+        if proc.returncode or not host.startswith("unix:///"):
+            return False
+        endpoint = "unix://" + str(Path(host[7:]).resolve())
+        session = docker.DockerSession(config.load_config())
+        return (
+            endpoint in session._allowed_endpoints()
+            and docker.verify_local_daemon(endpoint)[0]
+        )
+    except (
+        MaintenanceError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
+        return False
+
+
 def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[str]:
     """Note whose command this is, and wait briefly while a cleanup is at work.
 
     Returns extra arguments for a build, which make Docker write down the id of
-    the new image. Nothing else about the command changes.
+    the new image. Nothing else about the command changes, and a command for
+    another daemon does not change at all.
     """
     from . import taskdocker
 
@@ -526,7 +562,10 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
     if command is None:
         return []
     directory = None
-    if command.compose:
+    local = _reaches_local_daemon(real, argv[:index], env)
+    if not local:
+        command.happened_elsewhere()
+    elif command.compose:
         command.project = command.project or env.get("COMPOSE_PROJECT_NAME")
         try:
             project, directory, plan = _compose_plan(
@@ -544,6 +583,7 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
         "builds": command.builds,
         "project": command.project,
         "directory": directory,
+        "elsewhere": not local,
     }
     name = uuid.uuid4().hex
     with taskdocker.lock(shared=True, seconds=taskdocker.WRAPPER_SECONDS):
@@ -553,7 +593,8 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
     os.set_inheritable(handle, True)
     _held.append(handle)
     if (
-        command.verb != "build"
+        not local
+        or command.verb != "build"
         or command.compose
         or dockercli.writes_elsewhere(argv[index:])
         or any(

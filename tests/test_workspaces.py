@@ -27,6 +27,7 @@ from t3maintenance import (
     installs,
     resources,
     retirement,
+    storage,
     telemetry,
     workspaces,
 )
@@ -85,6 +86,7 @@ class WorkspaceCase(BaseCase):
             self.addCleanup(patcher.stop)
         self.mounts = []
         self.docker_ok = True
+        self.context = f"unix://{self.runner.socket}"
         self.hook = None
         self.root = self.tmp / "t3" / "worktrees"
         self.root.mkdir(parents=True)
@@ -119,6 +121,13 @@ class WorkspaceCase(BaseCase):
         args = list(args)
         if self.hook:
             self.hook(args)
+        if args[0] == "docker" and env:
+            self.assertEqual(env["DOCKER_HOST"], f"unix://{self.runner.socket}")
+        if args[:3] == ["docker", "context", "inspect"]:
+            return proc(args, 0, self.context)
+        if args[:2] == ["docker", "info"]:
+            info = {"ID": "test-daemon", "Name": "test", "DockerRootDir": "/docker"}
+            return proc(args, 0, json.dumps(info))
         if args[:2] == ["docker", "ps"]:
             return proc(args, 0 if self.docker_ok else 1, "c1\n" if self.mounts else "")
         if args[:3] == ["docker", "container", "inspect"]:
@@ -668,6 +677,11 @@ class ConcurrencyTests(WorkspaceCase):
         (entry / "stat").write_text("77 (a) Z 1 1")
         self.assertFalse(process_exited(entry))
 
+    def test_mounts_are_never_read_from_another_docker_host(self):
+        for other in ("ssh://build.example", "unix:///tmp/forwarded.sock"):
+            self.context = other
+            self.assertKept(self.path / "node_modules", "could not be verified")
+
     def test_container_mount_and_docker_failure(self):
         self.mounts = [self.path / "app.js"]
         self.assertKept(self.modules, "mounted by a container")
@@ -1108,7 +1122,47 @@ class LifecycleMonitorTests(WorkspaceCase):
         with self.assertRaises(config.MaintenanceError):
             self.write_config(monitoring={**policy, "capacity_policy": False})
         with self.assertRaises(config.MaintenanceError):
+            self.write_config(monitoring={"goal_used_gib": -1})
+        with self.assertRaises(config.MaintenanceError):
             self.write_config(workspaces={"build_outputs": ["src"]})
+
+    def test_the_goal_is_reported_and_never_acted_on(self):
+        gib = 1024**2
+        disk = make_disk(50, 8 * gib)
+        for item in disk["filesystems"]:
+            item.update(path="/", used_kib=12 * gib)
+        levels = {"idle_used_gib": 14, "normal_used_gib": 19, "critical_used_gib": 21}
+        plain = storage.monitor_policy(self.write_config(monitoring=levels))
+        self.assertIsNone(storage.goal_status(disk, plain))
+        cfg = storage.monitor_policy(
+            self.write_config(monitoring={**levels, "goal_used_gib": 10})
+        )
+        goal = storage.goal_status(disk, cfg)
+        self.assertEqual(
+            (goal["reached"], goal["above_goal_human"]), (False, "2.0 GiB")
+        )
+        for check in (
+            storage.pressure_status,
+            storage.target_status,
+            storage.recovery_deficit,
+        ):
+            self.assertEqual(check(disk, cfg), check(disk, plain))
+        self.assertFalse(storage.pressure_status(disk, cfg)["active"])
+        self.assertTrue(storage.target_status(disk, cfg)["reached"])
+
+    def test_reports_use_the_thresholds_the_monitor_acts_on(self):
+        cfg = self.write_config()
+        for report in (engine.status_report, engine.audit_report):
+            with mock.patch.object(storage, "disk_state", return_value=make_disk(75)):
+                shown = report(cfg, self.runner)
+            self.assertEqual(shown["thresholds"]["cleanup"], 85)
+            self.assertFalse(shown["pressure"]["active"])
+            self.assertTrue(shown["target"]["reached"])
+        self.assertEqual(cfg["cleanup_threshold"], 70)
+        manual = self.write_config(monitoring={"capacity_policy": False})
+        with mock.patch.object(storage, "disk_state", return_value=make_disk(75)):
+            shown = engine.status_report(manual, self.runner)
+        self.assertTrue(shown["pressure"]["active"])
 
     def test_storage_classes_cover_all_used_space(self):
         sizes = dict.fromkeys(telemetry.roots(), 0)

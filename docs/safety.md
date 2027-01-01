@@ -284,6 +284,23 @@ Docker call runs with `DOCKER_HOST` set to the verified endpoint and
 daemon identity is re-read before every mutation; changed `ID`, name or root
 directory blocks the sweep.
 
+### Commands for another Docker host
+
+A task can work on another host through `--host`, `--context`, `DOCKER_HOST`,
+`DOCKER_CONTEXT`, `docker context use` or another `--config`. What it makes there
+must neither be removed there nor pass for evidence about something here that has
+the same name.
+
+- Every removal goes to the verified local daemon, as above. With a remote or
+  unproven endpoint selected, all Docker stages refuse to run.
+- The wrapper asks Docker itself which daemon a command will reach. Unless that is
+  an allowed socket of the native local daemon, the command runs unchanged, and
+  the note says that it worked elsewhere. It then names what was used, which only
+  protects, and nothing as made.
+- When T3's history is read, a command that selects another daemon in any of these
+  ways, or an unusual socket, makes nothing here. Neither does one whose note says
+  that it worked elsewhere.
+
 If locality cannot be proven, the session is **metadata-only**: `docker info`
 and read-only inventories/reports remain available, while every Docker and
 BuildKit mutation is refused. This is conservative for proxies, forwarded

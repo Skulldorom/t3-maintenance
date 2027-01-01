@@ -201,6 +201,7 @@ def _absorb_notes(state: dict) -> list[Path]:
                 not row.get("makes")
                 and not row.get("project")
                 and not row.get("builds")
+                and not row.get("elsewhere")
             ):
                 # Keep one entry for a command that is repeated.
                 text = json.dumps([task, sorted(row.get("uses") or [])])
@@ -726,12 +727,27 @@ def _ask_history(view: View) -> None:
                 "AND COALESCE(json_extract(payload_json, '$.completedAt'), '9') >= ?",
                 (end, start, end),
             ).fetchall()
-            _judge(row, [(task, _text(text)) for task, text in found])
+            elsewhere = {
+                note["task"]
+                for note in view.state["notes"].values()
+                if note.get("elsewhere")
+                and parse_timestamp(note["at"]) <= row.created + slack
+                and row.created <= (parse_timestamp(note.get("end")) or utcnow())
+            }
+            _judge(row, [(task, _text(text)) for task, text in found], elsewhere)
 
 
-def _judge(row: Resource, found: list[tuple[str, str]]) -> None:
-    """Sort the tasks that ran something when this resource appeared."""
+def _judge(row: Resource, found: list[tuple[str, str]], elsewhere=()) -> None:
+    """Sort the tasks that ran something when this resource appeared.
+
+    Tasks in ``elsewhere`` were working on another daemon at the time, which
+    the text of their commands does not always show.
+    """
     calls = [(task, text, dockercli.commands(text)) for task, text in found]
+    for task, _text_, commands in calls:
+        if task in elsewhere:
+            for command in commands:
+                command.happened_elsewhere()
     if row.kind == "image":
         for task, _text_, commands in calls:
             if any(
@@ -1350,7 +1366,9 @@ def choose(
                     for row in view.of("volume")
                     if row.status == "approve" and users & set(row.containers)
                 ]
-            chosen += [row for row in found if row not in chosen]
+            for row in found:
+                if row not in chosen:
+                    chosen.append(row)
         if any(row.key is None for row in chosen):
             raise MaintenanceError("Docker gave no creation time for one of these")
         if apply:

@@ -54,6 +54,17 @@ _HEREDOC = re.compile(
 )
 
 
+# Words that send Docker commands to another daemon than the usual local one.
+# An unusual socket counts too, since it can be a forwarded one.
+_LOCAL = r"unix://(?:/var)?/run/docker\.sock"
+_ELSEWHERE = re.compile(
+    rf"\bDOCKER_HOST=(?!(['\"]?)(?:{_LOCAL})?\1(?:[\s;&|)]|$))"
+    r"|\bDOCKER_CONTEXT=(?!(['\"]?)(?:default)?\2(?:[\s;&|)]|$))"
+    r"|\bDOCKER_CONFIG=|\bdocker-machine\b"
+    r"|\bcontext\s+use\s+(?!default(?:[\s;&|)]|$))"
+)
+
+
 @dataclass
 class Command:
     verb: str
@@ -70,6 +81,12 @@ class Command:
         if name:
             self.makes.setdefault(kind, set()).add(name)
             self.uses.add(name)
+
+    def happened_elsewhere(self) -> None:
+        """Another daemon ran it, so it shows nothing about who made what here."""
+        self.makes, self.tags = {}, set()
+        self.builds = self.compose = False
+        self.project = None
 
 
 @lru_cache(maxsize=4096)
@@ -171,19 +188,19 @@ def _build(command: Command, words: list[str]) -> None:
 def parse(words: list[str]) -> Command | None:
     """The arguments behind ``docker``; None when it makes and uses nothing."""
     index = skip_globals(words)
-    command = _parse(words[index:])
-    if command and _is_remote(words[:index]):
-        command.makes = {}  # On another host, so it made nothing here.
-    return command
+    return _parse(words[index:])
 
 
 def _is_remote(options: list[str]) -> bool:
+    """Whether the options behind ``docker`` select another daemon."""
     for index, option in enumerate(options):
         name, equals, value = option.partition("=")
         if name in {"-H", "--host", "-c", "--context"}:
             value = value if equals else (options[index + 1 : index + 2] or [""])[0]
-            if value != "default" and not value.startswith("unix://"):
+            if value != "default" and not re.fullmatch(_LOCAL, value):
                 return True
+        elif name == "--config":  # It may hold another current context.
+            return True
     return False
 
 
@@ -283,8 +300,16 @@ def _segments(text: str) -> list[list[str]]:
     return [words for words in found if words]
 
 
-def commands(text: str, depth: int = 0) -> list[Command]:
+def commands(text: str) -> list[Command]:
     """The Docker commands a shell text runs. What is unclear is left out."""
+    result = _commands(text, 0)
+    if _ELSEWHERE.search(text):
+        for command in result:
+            command.happened_elsewhere()
+    return result
+
+
+def _commands(text: str, depth: int) -> list[Command]:
     if depth > 3 or "docker" not in text:
         return []
     text = _HEREDOC.sub(r"\3\n", text).replace("\\\n", " ")
@@ -306,7 +331,7 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                     None,
                 )
                 if script:
-                    result += commands(words[script], depth + 1)
+                    result += _commands(words[script], depth + 1)
                 break
             if base in {"docker", "docker-compose"}:
                 rest = words[index + 1 :]
@@ -317,6 +342,8 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                     for name in words[:index]:
                         if name.startswith("COMPOSE_PROJECT_NAME="):
                             command.project = command.project or name.partition("=")[2]
+                    if _is_remote(rest[: skip_globals(rest)]):
+                        command.happened_elsewhere()
                     result.append(command)
                 break
             if not (
@@ -328,7 +355,7 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                 break
         for word in words:
             if "$(" in word:  # A command inside double quotes.
-                result += commands(
+                result += _commands(
                     word.partition("$(")[2].rpartition(")")[0], depth + 1
                 )
     return result

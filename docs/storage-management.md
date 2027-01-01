@@ -112,10 +112,26 @@ Dependencies must also be proven to match a committed, unmodified lockfile:
 
 `dist`, `build` and `out` can hold original work, so they are kept unless you
 list them in `workspaces.build_outputs`. Nested repositories, mounts, sockets, container
-mounts, files named like credentials or databases, links from other workspaces,
+mounts (read from this host's own Docker, whatever context is selected), files named like credentials or databases, links from other workspaces,
 exclusions and protected paths all block removal. Anything that cannot be read
 blocks it too. A failure that blocks every workspace, such as unreadable T3
 state, makes the monitor fail instead of passing as "protected".
+
+#### Main checkouts of projects
+
+Only T3's own `worktrees` and `scratch` folders are examined at first. With
+`workspaces.project_checkouts` the main folder of every T3 project is examined as
+well, under the same rules, and only when no unfinished task of the project may
+use it. To leave a project out, add its folder to `protected_paths`:
+
+```json
+"workspaces": { "project_checkouts": true },
+"protected_paths": ["/root/projects/keep-this-one"]
+```
+
+Do not link one workspace's `node_modules` to another's. The link keeps both for
+as long as it exists, and gives the wrong versions once the lockfiles differ.
+Install in each workspace; the download cache makes that quick.
 
 #### Comparing a tree with the registry
 
@@ -306,21 +322,53 @@ minutes. The next run finishes or undoes a removal that was cut short.
 
 `idle_used_gib`, `normal_used_gib` and `critical_used_gib` under `monitoring`
 classify the root filesystem by GiB used. Set all three or none. Use above
-`normal_used_gib` counts as pressure and recovery aims to get back under it. For
-a 25 GiB root intended to idle near 10 GiB:
+`normal_used_gib` counts as pressure and recovery aims to get back under it.
 
-```json
-"monitoring": {
-  "idle_used_gib": 10,
-  "normal_used_gib": 15,
-  "critical_used_gib": 20
-}
-```
+Derive them from what the host really keeps, not from what you would like. A
+level below the retained footprint is pressure that no cleanup can end, and so an
+alert that never ends. Add up what stays when nothing runs (system, T3 and its
+rollback version, history, caches within budget), and leave room above it:
+
+| Setting | Meaning | Example: 25 GiB root that retains about 12 GiB |
+| --- | --- | --- |
+| `idle_used_gib` | nothing is running, with some slack | 14 |
+| `normal_used_gib` | room for the usual work; above it, recovery starts | 19 |
+| `critical_used_gib` | little is left | 21 |
+| `goal_used_gib` | what you would like to reach one day | 10 |
+
+`goal_used_gib` is only shown, as `goal` in `status` and `audit`. It never
+starts a cleanup or an alert. Zero leaves it out.
+
+With `capacity_policy`, `status` and `audit` show the thresholds the monitor acts
+on (cleanup 85%, critical 90%, recovery to 82%). `cleanup_threshold`,
+`critical_threshold` and `target_threshold` apply to `cleanup` that you start
+yourself.
 
 Each allocation sample also divides used space into `essential_persistent`,
 `active_workload`, `reclaimable`, `protected_inactive`, `shared_caches` and
 `unattributed`. Growth of `unattributed` beyond `growth_alert_mib` raises
 `unexplained-growth`.
+
+### Limit /tmp
+
+On many distributions `/tmp` is a tmpfs of half the memory. In a container that
+can be half of the *host's* memory, more than the container has, so one large
+file can exhaust it. Give it a fixed size:
+
+```ini
+# /etc/systemd/system/tmp.mount.d/50-size.conf
+[Mount]
+Options=mode=1777,strictatime,nosuid,nodev,size=2G,nr_inodes=1m
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo mount -o remount,size=2G /tmp    # now, without losing files
+findmnt -no SIZE,AVAIL,OPTIONS /tmp
+```
+
+A program that fills it gets "No space left on device" and the host goes on.
+`/dev/shm` and `/run` have their own sizes. Put large files under `/var/tmp`.
 
 ## Compose, builds and Docker logging
 

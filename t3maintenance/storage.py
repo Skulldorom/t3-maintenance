@@ -103,6 +103,39 @@ def free_floor(item: dict, cfg: dict, *, recovery: bool = False) -> int:
     return trigger + min(GIB_KIB // 2, total // 50)
 
 
+def monitor_policy(cfg: dict) -> dict:
+    """The configuration with the thresholds that the monitor acts on.
+
+    Manual cleanup keeps the configured percentages. Automatic recovery needs a
+    target it can reach, with a gap between trigger and recovery.
+    """
+    if not cfg["monitoring"]["capacity_policy"]:
+        return cfg
+    return {
+        **cfg,
+        "cleanup_threshold": 85,
+        "critical_threshold": 90,
+        "target_threshold": 82,
+        "_capacity_policy": True,
+    }
+
+
+def goal_status(disk: dict, cfg: dict) -> dict | None:
+    """How far used space is from the optimisation goal. Never a reason to act."""
+    goal = cfg["monitoring"]["goal_used_gib"]
+    for item in disk.get("filesystems") or []:
+        if goal and item.get("path") == "/":
+            above = max(0, item["used_kib"] - goal * GIB_KIB)
+            return {
+                "goal_used_gib": goal,
+                "used_human": human_kib(item["used_kib"]),
+                "above_goal_human": human_kib(above),
+                "reached": not above,
+                "note": "for information; it causes no cleanup and no alert",
+            }
+    return None
+
+
 def used_level(disk: dict, cfg: dict) -> str | None:
     """Compare used space on the root filesystem with the configured levels."""
     policy = cfg.get("monitoring", {})

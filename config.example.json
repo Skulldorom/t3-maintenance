@@ -17,7 +17,8 @@
     "growth_alert_mib": 1024,
     "idle_used_gib": 0,
     "normal_used_gib": 0,
-    "critical_used_gib": 0
+    "critical_used_gib": 0,
+    "goal_used_gib": 0
   },
   "workspaces": {
     "settled_grace_minutes": 30,
