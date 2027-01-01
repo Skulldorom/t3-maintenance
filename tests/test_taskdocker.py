@@ -7,13 +7,14 @@ import os
 import subprocess
 import threading
 import time
+import unittest
 from datetime import timedelta
 from unittest import mock
 
 from test_maintenance import FakeRunner, proc
 from test_workspaces import WorkspaceCase
 
-from t3maintenance import engine, provenance, resources, taskdocker
+from t3maintenance import dockercli, engine, provenance, resources, taskdocker
 from t3maintenance.util import (
     MaintenanceError,
     atomic_write_json,
@@ -740,6 +741,116 @@ class WrapperTests(TaskDockerCase):
         self.assertEqual(len(taskdocker.load_state()["notes"]), 1)
 
 
+class RunningCommandTests(TaskDockerCase):
+    """Commands that overlap a pass, each other, or the end of their task."""
+
+    def setUp(self):
+        super().setUp()
+        self.thread("done", None)
+
+    def test_a_use_that_spans_a_pass_does_not_break_the_next(self):
+        self.stack("done")
+        for argv in (["exec", "other", "true"], ["compose", "-p", "x", "restart"]):
+            with mock.patch.object(provenance.subprocess, "run", side_effect=OSError):
+                provenance.announce(argv, {}, "docker", "done")
+        self.assertEqual(self.sweep()["errors"], [])
+        provenance.release_notes()
+        for _ in range(2):
+            self.assertEqual(self.sweep()["errors"], [])
+        rows = taskdocker.load_state()["notes"].values()
+        self.assertFalse([row for row in rows if row["live"] or "end" not in row])
+        self.forget_recent_use()
+        self.sweep()
+        self.assertEqual(self.left(), [0, 0, 0, 0])
+
+    def test_a_quick_command_alongside_does_not_hide_the_maker(self):
+        labels = {PROJECT: "shop", f"{PROJECT}.working_dir": "/task"}
+        image = f"sha256:{ident(1)}"
+        self.docker.add_image(image, tags=["shop-app:latest"], age_hours=48)
+        self.docker.add_container(ident(1), "app", labels=labels, image=image)
+        made = {"project": "shop", "directory": "/task", "timed": False}
+        made["makes"] = {"image": ["shop-app"]}
+        self.note("done", seconds=60, **made)
+        self.command("done", "docker compose up -d --build", seconds=60)
+        self.command("done", "ls", hours=48 + 29 / 3600, seconds=2)
+        self.sweep()
+        self.assertEqual(self.left(), [0, 0, 0, 0])
+
+    def test_a_client_left_running_does_not_keep_its_stack(self):
+        self.stack("done")
+        row = {"uses": ["app"], "at": iso(utcnow() - timedelta(hours=50))}
+        handle = taskdocker.note("done", row)
+        self.addCleanup(os.close, handle)
+        report = self.sweep()
+        self.assertEqual(self.left(), [0, 0, 0, 0], report)
+        # One that started after the task settled still counts.
+        self.stack("done")
+        self.addCleanup(os.close, taskdocker.note("done", {"uses": ["app"]}))
+        self.assertEqual(self.sweep()["removed"], [])
+
+    def test_a_client_that_ends_with_its_container_is_no_new_use(self):
+        self.stack("done")
+        row = {"uses": ["app"], "at": iso(utcnow() - timedelta(hours=50))}
+        handle = taskdocker.note("done", row)
+        self.docker.hooks.append(
+            lambda args: os.close(handle) if args[1] == "stop" else None
+        )
+        report = self.sweep()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(self.left(), [0, 0, 0, 0])
+
+    def test_many_notes_stay_cheap(self):
+        self.stack("done")
+        state = taskdocker.load_state()
+        for number in range(5000):
+            state["notes"][f"use-{number}"] = {
+                **{"task": "done", "live": False, "uses": [f"name-{number}:x", "y"]},
+                **{"at": iso(), "end": iso()},
+            }
+        atomic_write_json(taskdocker.state_path(), state)
+        start = time.process_time()
+        self.sweep(apply=False)
+        self.assertLess(time.process_time() - start, 3)
+
+
+class CommandLineTests(unittest.TestCase):
+    def one(self, text):
+        (command,) = dockercli.commands(text)
+        return command
+
+    def test_names_are_found_behind_any_option(self):
+        for text, kind, name in (
+            ("docker run --attach STDOUT --name web x", "container", "web"),
+            ("docker run -a stdin -a stdout --name=web x", "container", "web"),
+            ("docker run -itd -p 1:1 --name web x", "container", "web"),
+            ("docker network create --attachable net1", "network", "net1"),
+            ("sudo docker volume create --label a=b vol", "volume", "vol"),
+            ("X=1 /usr/bin/docker container create --name web x", "container", "web"),
+            ("bash -lc 'cd /x && docker build -qt web:1 .'", "image", "web:1"),
+        ):
+            with self.subTest(text):
+                self.assertIn(name, self.one(text).makes.get(kind, ()))
+
+    def test_text_and_other_hosts_make_nothing(self):
+        for text in (
+            "echo docker run --name web x",
+            "# docker run --name web x",
+            "git commit -m 'docker run --name web x'",
+            "docker ps && echo --name web",
+            "docker run --name 'web",
+        ):
+            with self.subTest(text):
+                made = [command.makes for command in dockercli.commands(text)]
+                self.assertEqual([found for found in made if found], [])
+        self.assertEqual(self.one("docker -H ssh://h run --name web x").makes, {})
+        local = self.one("docker --host unix:///x run --name web x")
+        self.assertIn("container", local.makes)
+
+    def test_addresses_are_never_kept(self):
+        found = self.one("docker import https://user:secret@host/x.tar img:1")
+        self.assertEqual((found.uses, found.copies), ({"img:1"}, {"img:1"}))
+
+
 class MakingIsNotUsingTests(TaskDockerCase):
     """Only proof that a task made something allows its removal."""
 
@@ -853,7 +964,8 @@ class MakingIsNotUsingTests(TaskDockerCase):
         self.docker.add_image(image, tags=["x:test", "mine:keep"], age_hours=48)
         self.note("done", builds=True, image=image, makes={"image": ["x:test"]})
         self.assertEqual(self.sweep()["removed"], [])
-        self.docker.images[0]["RepoTags"].remove("mine:keep")
+        # Unless the task itself gave it that name.
+        self.note("done", tags=["mine:keep"], uses=["x:test", "mine:keep"])
         self.sweep()
         self.assertEqual(self.docker.images, [])
 

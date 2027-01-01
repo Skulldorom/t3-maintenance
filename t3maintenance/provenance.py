@@ -540,6 +540,7 @@ def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[st
         "uses": sorted(filter(None, command.uses)),
         "makes": {kind: sorted(names) for kind, names in command.makes.items()},
         "copies": sorted(command.copies),
+        "tags": sorted(command.tags),
         "builds": command.builds,
         "project": command.project,
         "directory": directory,

@@ -53,6 +53,7 @@ PROJECT = "com.docker.compose.project"
 ITEMS = "orchestration_v2_projection_turn_items"
 KEPT_REMOVALS = 1000
 LONG_ID = re.compile(r"[0-9a-f]{64}")
+HEX = re.compile(r"(?:sha256:)?[0-9a-f]+")
 LOCK_SECONDS = 60
 
 WRAPPER_SECONDS = 10
@@ -169,6 +170,7 @@ def _absorb_notes(state: dict) -> list[Path]:
     notes, done = state["notes"], []
     for row in notes.values():
         row["live"] = False
+        row.setdefault("end", iso())
     for path in sorted(notes_dir().glob("*.json")):
         try:
             live = _is_running(path)
@@ -188,7 +190,6 @@ def _absorb_notes(state: dict) -> list[Path]:
         identity = path.stem
         if not live:
             row["end"] = iso()
-            state["active"][task] = max(row["end"], state["active"][task])
             image = path.with_suffix(".iid")
             if image.exists():
                 text = image.read_text("utf-8").strip()
@@ -204,6 +205,7 @@ def _absorb_notes(state: dict) -> list[Path]:
                 # Keep one entry for a command that is repeated.
                 text = json.dumps([task, sorted(row.get("uses") or [])])
                 identity = "use-" + hashlib.sha256(text.encode()).hexdigest()[:24]
+                notes.pop(path.stem, None)
         notes[identity] = row
     return done
 
@@ -273,6 +275,7 @@ class Resource:
     suspects: dict[str, str] = field(default_factory=dict)
     # Evidence that may still turn out wrong is not remembered.
     provisional: bool = False
+    spellings: set[str] = field(default_factory=set)
     size: int = 0
     status: str = ""
     reason: str = ""
@@ -394,6 +397,7 @@ def gather(cfg: dict, session, state: dict) -> View:
                 }
             )
     images = {row.identity: row for row in view.of("image")}
+    _leave_behind(view)
     _time_notes(view)
     for row in rows:
         _direct_owners(row, cfg, snapshot, state, images)
@@ -464,21 +468,24 @@ def _direct_owners(row: Resource, cfg: dict, snapshot, state: dict, images) -> N
 
 def _spelled(row: Resource, names) -> bool:
     """Whether one of these arguments of a command means this resource."""
-    bare = row.identity.removeprefix("sha256:")
+    if not row.spellings:
+        row.spellings = {*row.names}
+        if row.kind == "image":
+            row.spellings |= {dockercli.image_name(name) for name in row.names}
+            digests = [entry.rpartition("@")[2] for entry in row.item.repo_digests]
+            row.spellings |= {row.identity, *digests}
     for name in names:
-        if name in row.names or (
-            row.kind == "image"
-            and dockercli.image_name(name) in map(dockercli.image_name, row.names)
-        ):
+        if name in row.spellings:
             return True
         if row.kind == "volume":
             continue
         digest = name.rpartition("@")[2]
-        if row.kind == "image" and any(
-            entry.endswith(f"@{digest}") for entry in row.item.repo_digests
+        if row.kind == "image" and (
+            digest in row.spellings or dockercli.image_name(name) in row.spellings
         ):
             return True
-        if re.fullmatch(r"(?:sha256:)?[0-9a-f]+", digest):
+        if HEX.fullmatch(digest):
+            bare = row.identity.removeprefix("sha256:")
             if bare.startswith(digest.removeprefix("sha256:")):
                 return True
     return False
@@ -501,15 +508,19 @@ def _all_named(row: Resource, makes: dict) -> bool:
     return bool(row.names) and {dockercli.image_name(n) for n in row.names} <= made
 
 
+def _used(row: Resource, entry: dict) -> bool:
+    return bool(
+        (row.project and row.project == entry.get("project"))
+        or entry.get("image") == row.identity
+        or _spelled(row, entry.get("uses") or [])
+    )
+
+
 def _from_notes(row: Resource, state: dict) -> None:
     """What the wrapper noted about the command that made or used this."""
     for entry in state["notes"].values():
         task, at = entry["task"], entry.get("end") or iso()
-        if (
-            _spelled(row, entry.get("uses") or [])
-            or (row.project and row.project == entry.get("project"))
-            or entry.get("image") == row.identity
-        ):
+        if _used(row, entry):
             row.used_by(task, "its Docker command used this", at)
         if entry["live"]:
             if row.kind == "image" and entry.get("builds"):
@@ -521,7 +532,14 @@ def _from_notes(row: Resource, state: dict) -> None:
         # A build names its image, so its time does not matter. One without a
         # name is known by its id alone.
         if row.kind == "image" and entry.get("image") == row.identity:
-            if not row.names or _all_named(row, entry.get("makes") or {}):
+            tags = [
+                name
+                for other in state["notes"].values()
+                if other["task"] == task
+                for name in other.get("tags") or []
+            ]
+            made = [*(entry.get("makes") or {}).get("image", []), *tags]
+            if not row.names or _all_named(row, {"image": made}):
                 row.made_by(task, "built by this task")
             continue
         if not _within(
@@ -547,6 +565,22 @@ def _same_folder(row: Resource, directory: str | None) -> bool:
     )
 
 
+def _leave_behind(view: View) -> None:
+    """A client that outlives its settled task, such as ``compose up`` in the
+    foreground, no longer shows that somebody needs the stack."""
+    for row in view.state["notes"].values():
+        thread = view.snapshot.threads.get(row["task"])
+        if not row["live"] or thread is None:
+            continue
+        ended = thread.deleted_at or thread.settled_at or thread.archived_at
+        start = parse_timestamp(row["at"])
+        if ended is None or start > ended:
+            continue
+        if view.snapshot.workspace_released(row["task"], view.grace)[0]:
+            row["live"] = False
+            row["end"] = iso(min(ended, start + timedelta(hours=1)))
+
+
 def _time_notes(view: View) -> None:
     """Take the end of a noted command from T3, which knows it exactly.
 
@@ -565,9 +599,10 @@ def _time_notes(view: View) -> None:
     with _database() as conn:
         for row in waiting:
             start = parse_timestamp(row["at"])
-            found = conn.execute(
-                "SELECT MIN(json_extract(payload_json, '$.completedAt')) "
-                f"FROM {ITEMS} WHERE thread_id = ? AND type = 'command_execution' "
+            commands = conn.execute(
+                "SELECT json_extract(payload_json, '$.completedAt'), "
+                f"json_extract(payload_json, '$.input') LIKE '%docker%' FROM {ITEMS} "
+                "WHERE thread_id = ? AND type = 'command_execution' "
                 "AND updated_at >= ? "
                 "AND json_extract(payload_json, '$.startedAt') <= ? "
                 "AND json_extract(payload_json, '$.completedAt') >= ?",
@@ -577,7 +612,11 @@ def _time_notes(view: View) -> None:
                     iso(start + timedelta(seconds=1)),
                     iso(start),
                 ),
-            ).fetchone()[0]
+            ).fetchall()
+            # Agents run commands side by side. Those that mention Docker come
+            # first; the rest may be scripts that called it.
+            ends = [end for end, docker_ in commands if docker_]
+            found = max(ends or [end for end, _docker in commands], default=None)
             latest = min(parse_timestamp(row["end"]), start + timedelta(hours=1))
             if found and parse_timestamp(found):
                 row["end"] = iso(min(latest, parse_timestamp(found)))
@@ -695,7 +734,11 @@ def _judge(row: Resource, found: list[tuple[str, str]]) -> None:
     calls = [(task, text, dockercli.commands(text)) for task, text in found]
     if row.kind == "image":
         for task, _text_, commands in calls:
-            if any(_spelled(row, command.copies) for command in commands):
+            if any(
+                _spelled(row, command.copies)
+                or (not row.names and command.verb in {"commit", "import", "load"})
+                for command in commands
+            ):
                 row.suspects[task] = "made by hand, so nothing can build it again"
                 return
     for task, text, commands in calls:
@@ -1018,11 +1061,17 @@ def _continued(view: View, cfg: dict, rows: list[Resource], start: str) -> bool:
     view.snapshot = load_t3_snapshot(cfg=cfg)
     if not view.snapshot.verified:
         return True
+    # Stopping a container also ends the client that waits for it. So only
+    # commands that began meanwhile count as a new use.
+    active = dict(view.state["active"])
     _absorb_notes(view.state)
+    view.state["active"] = active
+    fresh = [note for note in view.state["notes"].values() if note["at"] >= start]
+    for note_ in fresh:
+        active[note_["task"]] = max(note_["at"], active.get(note_["task"], ""))
+    _leave_behind(view)
     for row in rows:
-        row.users = {}
-        _from_notes(row, view.state)
-        if any(at >= start for _evidence, at in row.users.values()):
+        if any(_used(row, entry) for entry in fresh):
             return True
         for task in row.owners:
             known = task in view.snapshot.threads

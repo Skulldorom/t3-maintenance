@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 GLOBAL_VALUES = {
     *("-c", "--config", "--context", "-H", "--host", "-l", "--log-level"),
@@ -37,9 +38,11 @@ SWITCHES = {
     *("privileged", "publish-all", "quiet", "read-only", "rm", "sig-proxy"),
     *("tty", "use-api-socket", "help", "disable-content-trust", "all-tags"),
     *("archive", "follow-link", "pause", "attach", "internal", "ingress"),
-    *("ipv6", "ipv4"),
+    *("ipv6", "ipv4", "attachable", "config-only", "internal"),
 }
-SHORT_SWITCHES = set("ditPqaL")
+SHORT_SWITCHES = "ditPqaL"
+# For these two commands, ``--attach`` and ``-a`` name a stream.
+RUN_SWITCHES, RUN_SHORT = SWITCHES - {"attach", "pause", "archive"}, "ditPq"
 _SHELLS = {"sh", "bash", "dash", "zsh"}
 _PREFIXES = {
     *("sudo", "env", "time", "timeout", "nohup", "exec", "command", "nice"),
@@ -58,6 +61,7 @@ class Command:
     uses: set[str] = field(default_factory=set)
     # Images that no Dockerfile or registry can bring back.
     copies: set[str] = field(default_factory=set)
+    tags: set[str] = field(default_factory=set)
     builds: bool = False
     compose: bool = False
     project: str | None = None
@@ -68,6 +72,7 @@ class Command:
             self.uses.add(name)
 
 
+@lru_cache(maxsize=4096)
 def image_name(name: str) -> str:
     """One spelling for the names Docker treats as the same."""
     name = name.partition("@")[0]
@@ -83,7 +88,9 @@ def skip_globals(words: list[str], values: set[str] = GLOBAL_VALUES) -> int:
     return index
 
 
-def _options(words: list[str], *, stop: bool) -> tuple[list, list[str]]:
+def _options(
+    words: list[str], *, stop: bool, switches=SWITCHES, short=SHORT_SWITCHES
+) -> tuple[list, list[str]]:
     """Pairs of option and value, and the other arguments.
 
     With ``stop``, everything behind the first argument belongs to the program
@@ -102,13 +109,13 @@ def _options(words: list[str], *, stop: bool) -> tuple[list, list[str]]:
                 break
         elif word.startswith("--"):
             name, equals, value = word[2:].partition("=")
-            if not equals and name not in SWITCHES:
+            if not equals and name not in switches:
                 value = words[index] if index < len(words) else ""
                 index += 1
             options.append((name, value))
         else:
             letters = word[1:]
-            while letters and letters[0] in SHORT_SWITCHES:
+            while letters and letters[0] in short:
                 letters = letters[1:]
             if letters:
                 value = letters[1:].removeprefix("=")
@@ -134,7 +141,7 @@ def _volume(name: str, value: str) -> str | None:
 
 
 def _run(command: Command, words: list[str]) -> None:
-    options, rest = _options(words, stop=True)
+    options, rest = _options(words, stop=True, switches=RUN_SWITCHES, short=RUN_SHORT)
     for name, value in options:
         if name == "name":
             command.make("container", value)
@@ -163,7 +170,24 @@ def _build(command: Command, words: list[str]) -> None:
 
 def parse(words: list[str]) -> Command | None:
     """The arguments behind ``docker``; None when it makes and uses nothing."""
-    words = words[skip_globals(words) :]
+    index = skip_globals(words)
+    command = _parse(words[index:])
+    if command and _is_remote(words[:index]):
+        command.makes = {}  # On another host, so it made nothing here.
+    return command
+
+
+def _is_remote(options: list[str]) -> bool:
+    for index, option in enumerate(options):
+        name, equals, value = option.partition("=")
+        if name in {"-H", "--host", "-c", "--context"}:
+            value = value if equals else (options[index + 1 : index + 2] or [""])[0]
+            if value != "default" and not value.startswith("unix://"):
+                return True
+    return False
+
+
+def _parse(words: list[str]) -> Command | None:
     if not words:
         return None
     if words[0] == "compose":
@@ -196,14 +220,20 @@ def parse(words: list[str]) -> Command | None:
     else:
         rest = _options(words, stop=False)[1]
         # ``cp`` takes CONTAINER:PATH; an image name keeps its tag.
+        # ``import`` and ``load`` read a file or an address, which can hold a login.
+        named = rest[1:] if verb in {"import", "load"} else rest
         command.uses.update(
-            word.partition(":")[0] if verb == "cp" else word for word in rest
+            word.partition(":")[0] if verb == "cp" else word
+            for word in named
+            if "://" not in word
         )
         if verb == "pull":
             for name in rest:
                 command.make("image", name)
-        elif verb in {"commit", "import", "tag"}:
+        elif verb in {"commit", "import"}:
             command.copies.update(rest[1:2])
+        elif verb == "tag":
+            command.tags.update(rest[1:2])
     command.uses.discard("")
     return command
 

@@ -256,7 +256,8 @@ and removes no image while a build runs.
 A removal handles one stack at a time and reads Docker, T3 and the notes again for
 each. After stopping containers it looks once more. If the task continued or
 somebody used the stack, the containers are started again, and a failure to do so
-is reported. A container started with `--rm` cannot come back. A run that was
+is reported. A client that outlives its settled task, such as `compose up` in the
+foreground, does not keep the stack. A container started with `--rm` cannot come back. A run that was
 interrupted is put right by the next one.
 
 A new command waits up to 10 seconds for a removal at work, then runs anyway. In

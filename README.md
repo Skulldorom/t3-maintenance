@@ -42,7 +42,8 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
 - **`t3-maintenance docker`** shows whose each resource is. `--keep` marks one
   persistent, `--approve` lets go of one whose task is not certain. It replaces
   `t3-maintenance images`, which was never released.
-- **The Docker wrapper** also notes the task of Compose projects and builds.
+- **The Docker wrapper** also notes the names that a command makes and uses, and
+  whether it still runs.
 
 ## What changed in 0.6.0
 

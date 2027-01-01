@@ -949,6 +949,43 @@ volumes:
         self.assertFalse(self._volume_exists("cache"), report)
         self.assertTrue(self._image_exists("saved:1"))
 
+    def test_a_forgotten_foreground_stack_goes_with_its_task(self):
+        self._create_thread("done")
+        self._settle("done", settled=False)
+        command = [str(self.agent_bin / "docker"), "compose", "-p", "shop", "up"]
+        child = subprocess.Popen(
+            [*command, "--build"],
+            env=self._wrapper_env("done", None),
+            cwd=self.context,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(150):
+                if self._docker_ok("container", "inspect", "shop-app-1"):
+                    break
+                time.sleep(0.2)
+            time.sleep(1)
+            self.assertEqual(self._removed(), [])
+            # The agent's task settles, and its client keeps running.
+            with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+                conn.execute(
+                    "UPDATE orchestration_v2_projection_threads SET updated_at = ?, "
+                    "payload_json = json_set(payload_json, '$.settledOverride', "
+                    "'settled', '$.settledAt', ?) WHERE thread_id = 'done'",
+                    (iso(), iso()),
+                )
+            conn.close()
+            time.sleep(1)
+            report = self._sweep()
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(self._everything()[:3], [0, 0, 0], report)
+            child.wait(30)
+        finally:
+            child.kill()
+            child.wait(30)
+        self.assertEqual(self._sweep()["errors"], [])
+
     def test_a_running_command_protects_and_then_releases(self):
         self._create_thread("done")
         self._settle("done")
