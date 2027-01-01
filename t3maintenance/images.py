@@ -133,6 +133,8 @@ def report(cfg: dict, runner=None, *, snapshot: T3Snapshot | None = None) -> dic
             _protection(row, cfg) or _obstacle(row) or _others(row, snapshot, grace)
         )
         row["retirable"] = row["reason"] is None
+        # Labels can hold credentials.
+        del row["labels"]
     return {
         "images": sorted(rows, key=lambda row: -(row["size_bytes"] or 0)),
         "note": "sizes include layers shared with other images",

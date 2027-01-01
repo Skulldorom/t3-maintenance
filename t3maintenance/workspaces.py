@@ -843,6 +843,10 @@ def _compare(cfg: dict, report: dict, batches: dict) -> None:
     ]
     report["deferred"] = []
     if not cfg["workspaces"]["compare_with_registry"]:
+        if waiting and cfg.get("_comparison_paused"):
+            report["deferred"].append(
+                f"{len(waiting)} installs wait to be compared until disk pressure ends"
+            )
         return
     due = content.next_trees([Path(row["path"]) for row in waiting], CHECKS_PER_PASS)
     for row in [row for row in waiting if Path(row["path"]) in due]:
@@ -860,7 +864,7 @@ def _compare(cfg: dict, report: dict, batches: dict) -> None:
                 content.note_attempt(path)
                 content.check(path, dependency_inputs(path)[-1])
                 reason, size = inspect_tree(path)
-        except (MaintenanceError, OSError) as exc:
+        except Exception as exc:
             # Being offline is not a fault of this host. Try again later.
             reason = str(exc)
             report["deferred"].append(f"{path}: {reason}")
@@ -1017,13 +1021,9 @@ def _restore_one(artifact: Path, row: dict, runner, apply: bool) -> dict:
     item["commands"] = commands
     if not apply:
         return {**item, "result": "planned"}
-    for number, command in enumerate(commands):
+    for command in commands:
         proc = _install(runner, command, artifact.parent)
         if proc.returncode != 0:
-            if tool == "pip" and number:
-                # "uv venv" refuses an existing folder, so this one is ours.
-                # Left empty, it would look like an environment.
-                _discard(artifact)
             return {**item, "result": "failed", "error": failure(proc)}
     missing = _missing(artifact, row)
     if missing and tool == "uv":
@@ -1036,15 +1036,6 @@ def _restore_one(artifact: Path, row: dict, runner, apply: bool) -> dict:
         return {**item, "result": "failed", "error": missing}
     _forget(str(artifact))
     return {**item, "result": "restored"}
-
-
-def _discard(artifact: Path) -> None:
-    """Remove an environment this run created, unless something uses it."""
-    scan = host.path_activity(
-        [artifact], proc_root=host.PROC_ROOT, exclude_pids={os.getpid()}
-    )
-    if scan["known"] and not scan["active"]:
-        shutil.rmtree(artifact, ignore_errors=True)
 
 
 def _environment_commands(
@@ -1147,10 +1138,11 @@ def _restore_aside(artifact: Path, row: dict, runner) -> dict:
     tool = installs.manager(inputs[-1])
     if tool == "uv":
         return _restore_one(artifact, row, runner, True)
-    manifest = json.loads(inputs[0].read_text("utf-8"))
-    lock = json.loads(inputs[-1].read_text("utf-8")) if tool == "npm" else {}
+    npm = tool == "npm"
+    manifest = json.loads(inputs[0].read_text("utf-8")) if npm else {}
+    lock = json.loads(inputs[-1].read_text("utf-8")) if npm else {}
     if (
-        tool != "npm"
+        not npm
         or manifest.get("workspaces")
         or INSTALL_SCRIPTS & set(manifest.get("scripts") or {})
         or any(

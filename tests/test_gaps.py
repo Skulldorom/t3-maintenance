@@ -261,18 +261,38 @@ class ContentProofTests(ProofCase):
             vite / "deps",
             {"_metadata.json": json.dumps(index), "a.js": "x", "a.js.map": "x"},
         )
-        write(
-            self.modules / ".results",
-            {"CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n", "a": "x"},
-        )
+        index.update(hash="1", browserHash="2")
+        (vite / "deps/_metadata.json").write_text(json.dumps(index))
+        vitest = self.modules / ".vitest-cache"
+        tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        write(vitest, {"CACHEDIR.TAG": tag, "a" * 40: "x", "_metadata.json": "{}"})
         self.assertIsNone(self.check())
-        for path, text in ((vite / "deps/mine.js", "work"), (vite / "notes.md", "x")):
+        for path in (vite / "deps/mine.js", vite / "notes.md", vitest / "notes.md"):
             with self.subTest(path.name):
-                path.write_text(text)
-                self.assertIn(".vite-mine", self.check())
+                path.write_text("work")
+                self.assertIn(path.relative_to(self.modules).parts[0], self.check())
                 path.unlink()
-        (self.modules / ".results/CACHEDIR.TAG").write_text("mine")
-        self.assertIn(".results", self.check())
+        # uv puts this tag in every environment. It says nothing about the rest.
+        for name in (".venv", ".work"):
+            write(self.modules / name, {"CACHEDIR.TAG": tag, "app.py": "work"})
+            self.assertIn(name, self.check())
+            shutil.rmtree(self.modules / name)
+        (vitest / "CACHEDIR.TAG").unlink()
+        (vitest / "CACHEDIR.TAG").symlink_to("_metadata.json")
+        self.assertIn(".vitest-cache", self.check())
+
+    def test_damaged_files_stop_neither_the_comparison_nor_other_trees(self):
+        for path in (content.proofs_path(), content.attempts_path()):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("[broken")
+        other = self.checkout(self.root / "repo" / "other")
+        self.thread("b", other)
+        deep = "[" * 200000
+        for text in ('{"packages": []}', deep):
+            (self.modules / ".package-lock.json").write_text(text)
+            report = self.sweep()
+            self.assertTrue(self.modules.exists(), report)
+        self.assertFalse((other / "node_modules").exists())
 
     def test_private_names_are_never_sent(self):
         lock = self.path / "package-lock.json"
@@ -287,6 +307,10 @@ class ContentProofTests(ProofCase):
             ),
             "private record": lambda: self.record(
                 "@scope/tool", dep={"resolved": "https://npm.example.com/dep"}
+            ),
+            "private tarball": lambda: lock.write_text(
+                "  dep@1.0.0:\n    resolution: {integrity: x, tarball: "
+                "https://npm.pkg.github.com/download/dep/1.0.0/abc}"
             ),
             "git package": lambda: self.record(
                 "@scope/tool", dep={"resolved": "git+ssh://git@example.com/dep"}
@@ -525,21 +549,12 @@ class RequirementsTests(WorkspaceCase):
             handle.write("include-system-site-packages = true\n")
         self.assertKept(self.venv, "system's packages")
 
-    def test_failed_restore_leaves_no_empty_environment(self):
+    def test_environments_are_not_restored_automatically(self):
         self.sweep()
-
-        def broken(args, timeout=60, env=None, cwd=None):
-            if args[:2] == ["uv", "venv"]:
-                write(Path(args[2]), {"pyvenv.cfg": "home = /x\n"})
-                return proc(args, 0)
-            return proc(args, 1, "", "no network")
-
-        report = workspaces.restore(self.path, broken, apply=True)
-        self.assertFalse(report["ok"])
-        self.assertFalse(self.venv.exists())
         self.cfg["workspaces"]["restore_on_resume"] = True
         self.resume("a")
-        workspaces.resume(self.cfg, broken)
+        report = workspaces.resume(self.cfg, self.run_command)
+        self.assertIn("own files", report["errors"][0])
         self.assertFalse(self.venv.exists())
 
     def test_environment_stays_when_its_versions_cannot_be_recorded(self):
@@ -1082,10 +1097,11 @@ class ResourceTests(BaseCase):
             lifecycle_dry_run=False,
             automatic_stages={"workspace-artifacts": True},
             workspaces={"compare_with_registry": True, "restore_on_resume": True},
+            monitoring={"capacity_policy": True},
         )
         nothing = {"restored": [], "deferred": [], "errors": []}
-        for percent, resumed, compared in ((95, 0, False), (40, 1, True)):
-            self.runner.set_disk(percent, 8 * 1024 * 1024 if percent < 50 else 1024)
+        for percent, resumed, compared in ((95, 0, False), (80, 1, True)):
+            self.runner.set_disk(percent, 8 * 1024 * 1024 if percent < 90 else 1024)
             with (
                 self.subTest(percent),
                 mock.patch.object(engine.telemetry, "load_state", return_value={}),

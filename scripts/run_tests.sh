@@ -4,7 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 limit_mib=${T3_TEST_MEMORY_MIB:-3072}
-jobs=${T3_TEST_JOBS:-3}
+cores=$(nproc)
+# Half the cores stay free for the agents that share this host.
+jobs=${T3_TEST_JOBS:-$((cores > 4 ? cores / 2 : 2))}
 
 free_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
 if [ "$free_mib" -lt "$((limit_mib + 1024))" ]; then

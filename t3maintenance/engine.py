@@ -3695,7 +3695,7 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
             if apply:
                 resources.check_stop()
             result = passes[stage](apply)
-        except (MaintenanceError, OSError, ValueError) as exc:
+        except Exception as exc:  # one broken stage must not stop the others
             report["errors"].append(f"{stage}: {exc}")
             continue
         report["stages"][stage] = {"enabled": cfg["automatic_stages"][stage], **result}
@@ -3762,6 +3762,17 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     if not disk.get("complete"):
         errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
 
+    if policy["capacity_policy"]:
+        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
+        # an achievable target while retaining a gap between trigger and recovery.
+        cfg = {
+            **cfg,
+            "cleanup_threshold": 85,
+            "critical_threshold": 90,
+            "target_threshold": 82,
+            "_capacity_policy": True,
+        }
+
     memory = resources.report(cfg)
 
     swept = None
@@ -3783,19 +3794,8 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         if storage.pressure_status(disk, cfg)["active"]:
             # Free what is known to be safe first. Downloads can wait.
             calm = {**cfg["workspaces"], "compare_with_registry": False}
-            sweep_cfg = {**cfg, "workspaces": calm}
+            sweep_cfg = {**cfg, "workspaces": calm, "_comparison_paused": True}
         swept, disk = _run_lifecycle(sweep_cfg, runner, disk, errors)
-
-    if policy["capacity_policy"]:
-        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
-        # an achievable target while retaining a gap between trigger and recovery.
-        cfg = {
-            **cfg,
-            "cleanup_threshold": 85,
-            "critical_threshold": 90,
-            "target_threshold": 82,
-            "_capacity_policy": True,
-        }
 
     pressure = storage.pressure_status(disk, cfg)
     previous_attempt = state.get("attempt") or {}

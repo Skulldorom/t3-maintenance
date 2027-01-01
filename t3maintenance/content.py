@@ -85,6 +85,15 @@ def proofs_path() -> Path:
     return config.state_dir() / "content-proofs.json"
 
 
+def _state(path: Path) -> dict:
+    """These files only save work. A damaged one is as good as none."""
+    try:
+        value = load_json(path, missing_ok=True)
+    except MaintenanceError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def fingerprint(tree: Path) -> str:
     """Identify the exact state of everything below ``tree``."""
     digest = hashlib.sha256()
@@ -105,8 +114,8 @@ def fingerprint(tree: Path) -> str:
 
 def recorded(tree: Path) -> tuple[bool, str | None]:
     """Whether this exact tree was checked, and what the check found."""
-    proofs = load_json(proofs_path(), missing_ok=True)
-    if not isinstance(proofs, dict) or not proofs:
+    proofs = _state(proofs_path())
+    if not proofs:
         return False, None
     row = proofs.get(fingerprint(tree))
     if not isinstance(row, dict) or "problem" not in row:
@@ -127,14 +136,15 @@ def check(tree: Path, lock: Path, fetch=None) -> str | None:
         prove(tree, fetch or download, lock)
     except Unproven as exc:
         problem = str(exc)
-    except (OSError, ValueError, tarfile.TarError) as exc:
+    except Exception as exc:
         raise MaintenanceError(f"contents could not be checked: {exc}") from exc
     if fingerprint(tree) != before:
         raise MaintenanceError("contents changed while they were checked")
-    proofs = load_json(proofs_path(), missing_ok=True)
-    proofs = proofs if isinstance(proofs, dict) else {}
+    proofs = _state(proofs_path())
     proofs[before] = {"problem": problem, "at": iso()}
-    newest = sorted(proofs.items(), key=lambda item: str(item[1].get("at")))
+    newest = sorted(
+        proofs.items(), key=lambda item: str(item[1]["at"] if "at" in item[1] else "")
+    )
     atomic_write_json(proofs_path(), dict(newest[-KEPT_PROOFS:]))
     return problem
 
@@ -145,24 +155,26 @@ def attempts_path() -> Path:
 
 def next_trees(trees: list[Path], count: int) -> list[Path]:
     """The trees to compare now: those not tried lately, oldest attempt first."""
-    tried = load_json(attempts_path(), missing_ok=True)
-    tried = tried if isinstance(tried, dict) else {}
+    tried = _state(attempts_path())
     now = time.time()
     due = [
         (last, str(tree))
         for tree in trees
-        for last in [float(tried.get(str(tree)) or 0)]
+        for last in [_number(tried.get(str(tree)))]
         if now - last >= RETRY_SECONDS or last > now
     ]
     return [Path(name) for _last, name in sorted(due)[:count]]
 
 
+def _number(value) -> float:
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
 def note_attempt(tree: Path) -> None:
     """Written before the work, so a run that dies cannot repeat it forever."""
-    tried = load_json(attempts_path(), missing_ok=True)
-    tried = tried if isinstance(tried, dict) else {}
+    tried = _state(attempts_path())
     tried[str(tree)] = int(time.time())
-    newest = sorted(tried.items(), key=lambda item: item[1])[-KEPT_PROOFS:]
+    newest = sorted(tried.items(), key=lambda item: _number(item[1]))[-KEPT_PROOFS:]
     atomic_write_json(attempts_path(), dict(newest))
 
 
@@ -177,6 +189,12 @@ OTHER_SETTINGS = re.compile(
     re.IGNORECASE,
 )
 SETTINGS = (".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml")
+
+
+LOCKED_HOST = re.compile(
+    r"""(?:tarball|resolved)["']?:?\s*["']?https?://([^/\s"']+)"""
+    r"""|https?://([^/\s"']+)/\S*?\.tgz"""
+)
 
 
 def _only_public(tree: Path, lock: Path) -> None:
@@ -194,7 +212,7 @@ def _only_public(tree: Path, lock: Path) -> None:
     if any(OTHER_SETTINGS.match(key) for key in os.environ):
         raise Unproven("the environment names another package registry")
     text = lock.read_text("utf-8", "replace")
-    for host in re.findall(r"https?://([^/\s\"']+)/\S*?\.tgz", text):
+    for host in {one or two for one, two in LOCKED_HOST.findall(text)}:
         if host not in {"registry.npmjs.org", "registry.yarnpkg.com"}:
             raise Unproven("the lockfile names another package registry")
 

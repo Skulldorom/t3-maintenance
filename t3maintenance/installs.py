@@ -27,6 +27,9 @@ SCAFFOLD_SLACK_SECONDS = 2
 NPM_RUN_SECONDS = 900
 NPM_CACHES = re.compile(r"^\.(bin|cache|vite|vite-temp|vitest|prisma)$")
 CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
+VITEST_FILE = re.compile(
+    r"[0-9a-f]{40}|CACHEDIR\.TAG|_metadata\.json|_manifest-[\w.-]+-[0-9a-f]{8}\.json"
+)
 UNHASHED = {
     "RECORD",
     "INSTALLER",
@@ -46,35 +49,48 @@ LOCKED = re.compile(
 
 
 def is_cache(folder: Path) -> bool:
-    """Whether a tool wrote this folder and can write it again.
+    """Whether a tool wrote everything in this folder and can write it again.
 
-    A project may choose its own cache folder. Its name proves nothing, so the
-    folder must carry the standard cache tag, or hold exactly the files that
-    Vite's own index lists.
+    A project may give Vite or Vitest another cache folder. A name or a cache
+    tag proves nothing about the other files, so the folder must have exactly
+    the layout of one of those tools.
     """
-    if not folder.name.startswith("."):
-        return False
     if NPM_CACHES.match(folder.name):
         return True
     try:
-        with (folder / "CACHEDIR.TAG").open("rb") as handle:
-            return handle.read(len(CACHE_TAG)) == CACHE_TAG
-    except OSError:
-        pass
-    if [item.name for item in folder.iterdir()] != ["deps"]:
+        if folder.name.startswith(".vitest-"):
+            return _vitest_cache(folder)
+        return folder.name.startswith(".vite-") and _vite_cache(folder)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return False
+
+
+def _vitest_cache(folder: Path) -> bool:
+    tag = folder / "CACHEDIR.TAG"
+    return (
+        not tag.is_symlink()
+        and tag.read_bytes()[: len(CACHE_TAG)] == CACHE_TAG
+        and all(
+            VITEST_FILE.fullmatch(item.name)
+            and item.is_file()
+            and not item.is_symlink()
+            for item in folder.iterdir()
+        )
+    )
+
+
+def _vite_cache(folder: Path) -> bool:
     deps = folder / "deps"
-    try:
-        index = json.loads((deps / "_metadata.json").read_text("utf-8"))
-        names = {
-            row["file"]
-            for key in ("optimized", "chunks")
-            for row in index[key].values()
-        }
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    if [item.name for item in folder.iterdir()] != ["deps"] or deps.is_symlink():
         return False
+    index = json.loads((deps / "_metadata.json").read_text("utf-8"))
+    if not {"hash", "browserHash"} <= set(index):
+        return False
+    names = {
+        row["file"] for key in ("optimized", "chunks") for row in index[key].values()
+    }
     names |= {f"{name}.map" for name in names} | {"_metadata.json", "package.json"}
-    return not deps.is_symlink() and all(
+    return all(
         item.name in names and item.is_file() and not item.is_symlink()
         for item in deps.iterdir()
     )
@@ -141,7 +157,14 @@ def npm_problem(artifact: Path, lock: Path) -> str | None:
             return "packages were installed at different times"
     except FileNotFoundError:
         return "no completed npm installation was recorded"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+    ) as exc:
         return f"the npm installation could not be verified: {exc}"
     return None
 
@@ -293,7 +316,7 @@ def uv_problem(environment: Path, lock: Path) -> str | None:
         changed = _changed(scaffold, SCAFFOLD_SLACK_SECONDS)
         if changed:
             return f"{changed} was changed after the environment was created"
-    except (OSError, ValueError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, AttributeError, RecursionError) as exc:
         return f"the uv environment could not be verified: {exc}"
     return None
 
