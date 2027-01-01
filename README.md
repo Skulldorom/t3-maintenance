@@ -32,6 +32,18 @@ pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
 
+## What changed in 0.7.0
+
+- **Finished tasks leave nothing in Docker.** The `task-docker` stage removes the
+  containers, networks, volumes, images and build cache of settled tasks, whatever
+  the disk usage. Off by default. Earlier versions needed disk pressure and an
+  explicit disposable mark, and did not know whose Compose projects and images
+  were, so those stayed for good.
+- **`t3-maintenance docker`** shows whose each resource is. `--keep` marks one
+  persistent, `--approve` lets go of one whose task is not certain. It replaces
+  `t3-maintenance images`, which was never released.
+- **The Docker wrapper** also notes the task of Compose projects and builds.
+
 ## What changed in 0.6.0
 
 - **The utility can no longer strain its host.** The service and every command
@@ -47,8 +59,6 @@ Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-mainte
 - **`redundant-tools`** removes agent program builds nothing starts, and lists uv
   Pythons with their users. Duplicates come back with tool updates, so it is a
   stage. Off by default.
-- **`t3-maintenance images`** shows which task made each Docker image, and
-  retires one by tag after its tasks finish.
 - **`package-caches`** now empties the uv cache of downloadable wheels when it is
   over budget. Before, it only removed unused entries.
 
@@ -497,8 +507,9 @@ and check `command -v docker` and `t3-maintenance attribution`. The wrapper take
 `T3CODE_THREAD_ID`, or a unique read-only mapping of `OPENCODE_SESSION_ID`,
 `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` from T3 state. Unqualified local `docker run/create`, `container run/create`,
 `network create` and `volume create` can receive task and provenance labels after
-allowlist and native Unix peer verification. Explicit contexts, custom CLI
-configs, remote and uncertain endpoints, label files, Compose and image builds
+allowlist and native Unix peer verification. Compose projects and image builds are
+noted instead of labelled. Explicit contexts, custom CLI
+configs, remote and uncertain endpoints and label files
 pass through. Named volumes are never pre-created or relabelled.
 
 For a test-only invocation in dedicated mode, set `T3_MAINT_DISPOSABLE_TASK`

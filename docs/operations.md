@@ -87,6 +87,24 @@ are inventory/report-only even when requested. Defaults: cleanup 70%, critical
 85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
 volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
 
+## Upgrading a dedicated host to 0.7.0
+
+Install as before, then:
+
+```sh
+sudo t3-maintenance docker                                # whose is what
+sudo t3-maintenance docker --keep KIND:NAME --reason WHY --apply
+sudo t3-maintenance stages --enable task-docker --apply
+```
+
+Mark what must survive **before** you enable the stage. Images and stopped
+containers without volumes go on the first run if their tasks are finished.
+Volumes and running containers from before that moment wait for `--approve`.
+
+Before a rollback to an older version, disable the stage and remove
+`docker.settled_grace_minutes` and `task-docker` from `config.json`, or let
+`rollback.sh` restore the older file.
+
 ## Upgrading a dedicated host to 0.6.0
 
 Install as for 0.5.0, then preview and enable the new stage. Two settings stay

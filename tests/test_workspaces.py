@@ -1072,7 +1072,7 @@ class LifecycleMonitorTests(WorkspaceCase):
             {
                 "automatic_stages": {
                     **self.cfg["automatic_stages"],
-                    engine.LIFECYCLE_STAGES[0]: False,
+                    workspaces.STAGE: False,
                 }
             },
         ):

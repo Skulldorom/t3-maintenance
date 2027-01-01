@@ -34,10 +34,11 @@ does not inherit your labels and outlives a plain `docker rm`. Remove it yoursel
 - leave Testcontainers' Ryuk enabled;
 - prefer `--tmpfs` for test databases that need no persistence.
 
-Put data that must survive in a **named** volume. On dedicated hosts with the
-`anonymous-volumes` stage enabled, any anonymous volume that no container has
-referenced for an hour (15 minutes under critical disk pressure) is removed,
-whichever task created it. Named volumes are never removed for being unused.
+On dedicated hosts with the `task-docker` stage enabled, everything you leave in
+Docker is removed an hour after your conversation settles: containers, networks,
+named and anonymous volumes, and images. Nothing is removed while you work. Label
+what must survive with `io.t3code.persistent=true` and say why in your answer.
+After a resume, run your usual `docker compose up` again.
 
 ## Adopt when you create it; release only for early cleanup
 

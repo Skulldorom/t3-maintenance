@@ -41,6 +41,7 @@ from t3maintenance import (  # noqa: E402
     engine,
     event_history,
     provenance,
+    taskdocker,
 )
 from t3maintenance import (  # noqa: E402
     docker as docker_module,
@@ -752,6 +753,158 @@ class _DockerIntegrationBase(unittest.TestCase):
                 "docker", args, opencode_session=opencode, check=True
             )
         return self._run_wrapper("docker", args, task_id=task_id, check=True)
+
+
+class TaskLifecycleIntegrationTests(_DockerIntegrationBase):
+    """The whole path with real Docker, Compose, BuildKit and the wrapper."""
+
+    COMPOSE = """
+services:
+  app:
+    build: .
+    command: redis-server --port 7001
+    volumes: [data:/data]
+    depends_on: [db]
+  db:
+    image: redis:7-alpine
+volumes:
+  data:
+"""
+
+    def setUp(self):
+        super().setUp()
+        self._require_image(REDIS)
+        with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+            conn.execute(
+                f"CREATE TABLE {taskdocker.ITEMS} (thread_id TEXT, type TEXT, "
+                "updated_at TEXT, payload_json TEXT)"
+            )
+        conn.close()
+        self.cfg = self._write_config(capabilities={"buildkit": True})
+        self.cfg["exclusions"]["images"] = []
+        self.cfg["docker"]["settled_grace_minutes"] = 0
+        # Docker gives volume times in whole seconds, so start the policy earlier.
+        with taskdocker.lock():
+            state = {
+                **taskdocker.load_state(),
+                "since": iso(utcnow() - timedelta(days=1)),
+            }
+            taskdocker._save(state)
+        self.context = self.tmp / "shop"
+        self.context.mkdir()
+        (self.context / "Dockerfile").write_text(f"FROM {REDIS}\nCOPY . /built\n")
+        (self.context / "docker-compose.yml").write_text(self.COMPOSE)
+
+    def _sweep(self):
+        return taskdocker.sweep(self.cfg, run, apply=True)
+
+    def _removed(self):
+        """BuildKit lets go of the last few KiB of its cache a run later."""
+        rows = self._sweep()["removed"]
+        return [row["path"] for row in rows if row["kind"] != "build-cache"]
+
+    def _settle(self, task, settled=True):
+        """What T3 stores when a task settles or continues."""
+        stamp = iso(utcnow() - timedelta(hours=2 if settled else 0))
+        with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+            conn.execute(
+                "UPDATE orchestration_v2_projection_threads SET updated_at = ?, "
+                "payload_json = json_set(payload_json, '$.settledOverride', ?, "
+                "'$.settledAt', ?) WHERE thread_id = ?",
+                (
+                    stamp,
+                    "settled" if settled else "active",
+                    stamp if settled else None,
+                    task,
+                ),
+            )
+        conn.close()
+        if settled:
+            # The commands of this test ran seconds ago. Let the grace pass.
+            with taskdocker.lock():
+                state = taskdocker.load_state()
+                taskdocker._absorb_notes(state)
+                state["active"].pop(task, None)
+                taskdocker._save(state)
+
+    def _wrapped(self, *args, task, **options):
+        return self._run_wrapper("docker", list(args), task_id=task, **options)
+
+    def _everything(self):
+        lists = (
+            ("ps", "-aq"),
+            ("volume", "ls", "-q"),
+            ("network", "ls", "-q", "--filter", "type=custom"),
+            ("image", "ls", "-aq"),
+        )
+        return [len(set(self._docker(*args).stdout.split())) for args in lists]
+
+    def test_a_stack_follows_its_task_through_settling_and_resuming(self):
+        self._create_thread("shop")
+        self._settle("shop", settled=False)
+        up = ("compose", "-p", "shop", "up", "-d", "--build")
+        self._wrapped(*up, task="shop", cwd=self.context)
+        full = self._everything()
+        # The redis image declares a volume of its own.
+        self.assertEqual(full, [2, 2, 1, 2])
+        self.assertEqual(self._removed(), [])
+        self.assertEqual(self._everything(), full)
+
+        self._settle("shop")
+        report = self._sweep()
+        self.assertEqual(report["errors"], [])
+        # Docker is as empty as before the task, build cache included.
+        self.assertEqual(self._everything(), [0, 0, 0, 0], report)
+        self.assertEqual(self._removed(), [])
+        usage = docker_module.disk_usage(taskdocker.connect(self.cfg))
+        self.assertEqual(usage["build_cache_bytes"], 0)
+
+        # The task continues and brings its own stack back with one command.
+        self._settle("shop", settled=False)
+        self._docker("image", "load", "-i", str(self._image_tars[REDIS]))
+        self._wrapped(*up, task="shop", cwd=self.context)
+        self.assertEqual(self._everything(), full)
+        self.assertTrue(self._container_running("shop-app-1"))
+        self.assertEqual(self._removed(), [])
+        self._settle("shop")
+        self._sweep()
+        self.assertEqual(self._everything(), [0, 0, 0, 0])
+
+    def test_only_what_finished_tasks_own_alone_is_removed(self):
+        for task in ("done", "open"):
+            self._create_thread(task)
+        self._settle("open", settled=False)
+        server = ("redis-server", "--save", "")
+        # Anonymous volume, started and already stopped.
+        self._wrapped("run", "-d", "--name", "d1", REDIS, *server, task="done")
+        self._wrapped("run", "--name", "d2", REDIS, "true", task="done")
+        self._wrapped("run", "-d", "--name", "o1", REDIS, *server, task="open")
+        self._wrapped("volume", "create", "scratch", task="done")
+        keep = "io.t3code.persistent=true"
+        self._wrapped("volume", "create", "--label", keep, "precious", task="done")
+        self._docker("run", "-d", "--name", "foreign", REDIS, *server)
+        built = self._wrapped("build", "-q", str(self.context), task="done")
+        image = built.stdout.strip()
+        self.assertTrue(self._image_exists(image))
+        self._settle("done")
+
+        report = self._sweep()
+        self.assertEqual(report["errors"], [])
+        for name, exists in (("d1", 0), ("d2", 0), ("o1", 1), ("foreign", 1)):
+            self.assertEqual(self._container_exists(name), bool(exists), (name, report))
+        self.assertFalse(self._volume_exists("scratch"))
+        self.assertTrue(self._volume_exists("precious"))
+        # One volume each for o1 and foreign, and the precious one.
+        self.assertEqual(self._everything()[1], 3)
+        self.assertFalse(self._image_exists(image))
+        self.assertTrue(self._image_exists(REDIS))
+        waiting = {row["path"] for row in report["needs_approval"]}
+        self.assertIn("container:foreign", waiting)
+
+        self._settle("open")
+        self._sweep()
+        self.assertFalse(self._container_exists("o1"))
+        self.assertTrue(self._container_exists("foreign"))
 
 
 class DockerIncidentIntegrationTests(_DockerIntegrationBase):

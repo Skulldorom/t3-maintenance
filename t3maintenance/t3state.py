@@ -67,6 +67,8 @@ class ThreadState:
     created_at: object = None
     archived_at: object = None
     project_id: str | None = None
+    # The task this one works for, when it is a subagent.
+    parent_id: str | None = None
     # T3 state that gives a settled thread's folder a future use.
     workspace_hold: str | None = None
 
@@ -436,7 +438,10 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             "json_extract(payload_json, '$.settledAt') AS settled_at, "
             "json_extract(payload_json, '$.settledOverride') AS settled_override, "
             "json_extract(payload_json, '$.unsettledAt') AS unsettled_at, "
-            "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until "
+            "json_extract(payload_json, '$.snoozedUntil') AS snoozed_until, "
+            "CASE json_extract(payload_json, '$.lineage.relationshipToParent') "
+            "WHEN 'subagent' THEN "
+            "json_extract(payload_json, '$.lineage.parentThreadId') END AS parent_id "
             "FROM orchestration_v2_projection_threads"
         ):
             updated = parse_timestamp(row["updated_at"])
@@ -478,6 +483,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 created_at=parse_timestamp(row["created_at"]),
                 archived_at=archived_column,
                 project_id=row["project_id"],
+                parent_id=row["parent_id"],
             )
         run_columns = _table_columns(conn, "orchestration_v2_projection_runs")
         completed_expr = "completed_at" if "completed_at" in run_columns else "NULL"

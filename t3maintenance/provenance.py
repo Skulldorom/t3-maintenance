@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -445,6 +446,89 @@ def build_wrapped_command(
     return plan
 
 
+# Commands that make or use something. The others need no note.
+ACTIVE_VERBS = {
+    *("run", "create", "start", "restart", "unpause", "exec", "build", "pull"),
+    *("tag", "load", "import", "commit", "compose", "bake", "cp"),
+}
+GROUPS = {"container", "image", "volume", "network", "builder", "buildx"}
+COMPOSE_ACTIVE = ACTIVE_VERBS | {"up", "watch", "scale", "unpause"}
+COMPOSE_VALUE_OPTIONS = {
+    *("-f", "--file", "-p", "--project-name", "--profile", "--env-file"),
+    *("--project-directory", "--parallel", "--ansi", "--progress"),
+}
+
+
+def _compose_call(words: list[str]) -> tuple[list[str], str | None]:
+    """Split the arguments of ``compose`` into its own options and the verb."""
+    index = 0
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in COMPOSE_VALUE_OPTIONS else 1
+    return words[:index], words[index] if index < len(words) else None
+
+
+def _compose_project(
+    real: str, before: list[str], options: list[str], env
+) -> str | None:
+    """The project name, asked from Compose itself unless it is given."""
+    for index, option in enumerate(options):
+        if option in {"-p", "--project-name"}:
+            return options[index + 1] if index + 1 < len(options) else None
+        if option.startswith("--project-name="):
+            return option.partition("=")[2]
+    if env.get("COMPOSE_PROJECT_NAME"):
+        return env["COMPOSE_PROJECT_NAME"]
+    if "-" in options:
+        return None  # The file comes from standard input, which is not ours.
+    proc = subprocess.run(
+        [real, *before, "compose", *options, "config", "--format", "json"],
+        env=env,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=15,
+    )
+    name = json.loads(proc.stdout).get("name") if proc.returncode == 0 else None
+    return name if isinstance(name, str) else None
+
+
+def announce(argv: list[str], env: dict, real: str, task: str | None) -> list[str]:
+    """Note whose command this is, and wait while a cleanup is at work.
+
+    Returns extra arguments for a build, which make Docker write down the id of
+    the new image. Nothing else about the command changes.
+    """
+    from . import taskdocker
+
+    index = _docker_command_index(argv)
+    if index is None or not task:
+        return []
+    words = argv[index:]
+    project = build = None
+    if words[0] == "compose":
+        options, verb = _compose_call(words[1:])
+        if verb not in COMPOSE_ACTIVE:
+            return []
+        try:
+            project = _compose_project(real, argv[:index], options, env)
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            project = None  # T3's history and the worktree still name the task.
+    else:
+        verb = words[1] if words[0] in GROUPS and len(words) > 1 else words[0]
+        if verb not in ACTIVE_VERBS:
+            return []
+        if verb == "build" and not any(
+            word.startswith(("--iidfile", "--help", "--check", "--call", "--print"))
+            for word in words
+        ):
+            build = uuid.uuid4().hex
+    with taskdocker.lock(shared=True, seconds=300):
+        if build:
+            ensure_private_dir(taskdocker.builds_dir())
+        taskdocker.note(task, project=project, build=build)
+    return ["--iidfile", str(taskdocker.builds_dir() / build)] if build else []
+
+
 def run_wrapped(
     argv: list[str],
     *,
@@ -468,7 +552,20 @@ def run_wrapped(
                 plan["session"].assert_daemon_identity()
             except (MaintenanceError, OSError, ValueError, subprocess.SubprocessError):
                 plan["command"], plan["env"] = plan["original"], plan["original_env"]
-        os.execvpe(plan["command"][0], plan["command"], plan["env"])
+        command = plan["command"]
+        try:
+            task = (
+                _safe_task_id(task_id) or plan.get("task_id") or resolve_task_id(env)[0]
+            )
+            extra = announce(plan["argv"], plan["original_env"], command[0], task)
+        except (MaintenanceError, OSError, ValueError, sqlite3.Error):
+            extra = []  # A note is never worth failing the command for.
+        if extra:
+            words = _docker_command_index(plan["argv"])
+            at = len(command) - len(plan["argv"]) + words + 1
+            at += plan["argv"][words] in GROUPS
+            command = [*command[:at], *extra, *command[at:]]
+        os.execvpe(command[0], command, plan["env"])
     except (MaintenanceError, OSError) as exc:
         print(f"t3-docker: {exc}", file=sys.stderr)
         return 127
@@ -834,7 +931,7 @@ def provenance_summary(prefix: str = DEFAULT_PREFIX) -> dict:
     wrappers["files"] = wrapper_state
     wrappers["path"] = path_state
     return {
-        "primary_mechanism": "Attribution labels on supported local Docker create commands; Compose and builds pass through",
+        "primary_mechanism": "Labels on supported local Docker create commands; a note of the task for Compose projects and builds",
         "task_environment": [
             "T3CODE_THREAD_ID",
             *(f"{name}->T3 provider thread" for name in PROVIDER_SESSION_VARIABLES),
