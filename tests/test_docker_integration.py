@@ -60,6 +60,18 @@ POSTGRES = "postgres:16-alpine"
 BASE_IMAGES = (REDIS, POSTGRES)
 
 
+# These tests store whole images and run daemons. On tmpfs that is memory.
+DISK = "/var/tmp"
+MEMORY_NEEDED = 2 * 1024**3
+
+
+def available_memory() -> int:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
 class _DockerIntegrationBase(unittest.TestCase):
     @staticmethod
     def unavailable(reason):
@@ -80,7 +92,9 @@ class _DockerIntegrationBase(unittest.TestCase):
             cls.unavailable(
                 "Docker, containerd or network namespace tools are unavailable"
             )
-        cls._image_dir = Path(tempfile.mkdtemp(prefix="t3m-docker-images-"))
+        if available_memory() < MEMORY_NEEDED:
+            cls.unavailable("real isolated Docker tests need 2 GiB of free memory")
+        cls._image_dir = Path(tempfile.mkdtemp(prefix="t3m-docker-images-", dir=DISK))
         cls.addClassCleanup(shutil.rmtree, cls._image_dir, True)
         cls._image_tars = {}
         for image in BASE_IMAGES:
@@ -106,7 +120,7 @@ class _DockerIntegrationBase(unittest.TestCase):
 
     def setUp(self):
         self._old_environ = os.environ.copy()
-        self.tmp = Path(tempfile.mkdtemp(prefix="t3m-docker-int-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="t3m-docker-int-", dir=DISK))
         self.base = self.tmp / "opt" / "t3-maintenance"
         self.state = self.base / "state"
         self.project = self.tmp / "project"

@@ -639,7 +639,7 @@ class HostActivityTests(_DedicatedHelpers, BaseCase):
         )
         self.assertEqual(
             command_action["command"],
-            ["uv", "cache", "prune", "--cache-dir", str(uv_cache)],
+            ["uv", "cache", "prune", "--ci", "--cache-dir", str(uv_cache)],
         )
         tampered = dict(command_action, command=["sh", "-c", "rm -rf /"])
         ctx = self.ctx(cfg, snapshot=self.make_snapshot())

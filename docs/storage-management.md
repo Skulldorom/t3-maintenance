@@ -75,14 +75,15 @@ volumes, workspace directories, and application databases were left in place.
 T3 removes the worktrees it created after their thread settles. It does not
 remove a worktree with uncommitted changes, a worktree an agent made with
 `git worktree add`, or a scratch folder that holds a repository. Dependencies
-installed there stayed until the disk filled. Three stages close this gap.
+installed there stayed until the disk filled. Four stages close this gap.
 They run every `monitoring.lifecycle_interval_minutes` whatever the disk usage,
 need `host_mode: "dedicated"`, and are off by default.
 
 | Stage | Removes | Keeps |
 | --- | --- | --- |
-| `workspace-artifacts` | npm `node_modules`, uv `.venv`, tool caches and tool output (`.next`, `.turbo`, `.vite`, `test-results`, `playwright-report`) in finished workspaces | Source, Git data, uncommitted and untracked files, the worktree itself |
+| `workspace-artifacts` | `node_modules`, `.venv`, `venv`, tool caches and tool output (`.next`, `.turbo`, `.vite`, `test-results`, `playwright-report`) in finished workspaces | Source, Git data, uncommitted and untracked files, the worktree itself |
 | `runtime-versions` | T3 runtimes that are not running, launched by `t3`, or the newest rollback | Those three |
+| `redundant-tools` | Builds of an npm-installed program that its command does not use, second copies of a large program (replaced by a hard link), and uv Pythons | The build in use, the newest Python, and every Python that an environment, `.python-version` file or process uses |
 | `browser-caches` | Playwright browsers after the last registered package has been gone for `workspaces.browser_unreferenced_hours` | Every browser while any registered package exists. Playwright collects its own old revisions. |
 
 A workspace is finished only when **every** thread whose folder overlaps it is
@@ -100,19 +101,38 @@ Dependencies must also be proven to match a committed, unmodified lockfile:
 
 - **npm**: every installed package, version, source and hash is the one in
   `package-lock.json`, nothing else lies in any `node_modules`, and one `npm`
-  run wrote the whole tree. npm records no file hashes, so a tree changed by a
-  later `npm install` is kept.
+  run wrote the whole tree.
 - **uv**: every distribution is in `uv.lock` and can be fetched again, and every
   file matches the hash its package recorded.
+- **`requirements.txt`**: the same file hashes, no local build and no other
+  package index. The exact installed versions are recorded before removal, and
+  `restore` installs those. An environment whose record cannot be written stays.
+- **pnpm, Yarn, and npm trees that fail the npm check**: see the next section.
 
-Other package managers, `requirements.txt` and environments not named `.venv`
-are kept, because their contents cannot be proven. `dist`, `build` and `out` can
-hold original work, so they are kept unless you list them in
-`workspaces.build_outputs`. Nested repositories, mounts, sockets, container
+`dist`, `build` and `out` can hold original work, so they are kept unless you
+list them in `workspaces.build_outputs`. Nested repositories, mounts, sockets, container
 mounts, files named like credentials or databases, links from other workspaces,
 exclusions and protected paths all block removal. Anything that cannot be read
 blocks it too. A failure that blocks every workspace, such as unreadable T3
 state, makes the monitor fail instead of passing as "protected".
+
+#### Comparing a tree with the registry
+
+Lockfiles and timestamps cannot vouch for a tree that several installs wrote.
+Its content can. Every file in every package must be byte for byte what
+`registry.npmjs.org` publishes for that name and version. A patched, added or
+private file, a hand-made link, or a package that is not published keeps the
+tree. Package names and versions are sent to the registry, as `npm install`
+does; nothing else is.
+
+Only a tree that passes every other check is compared, at most two per run, with
+eight downloads at a time. The answer is stored under a fingerprint of the tree
+that includes every file's change time, so any later edit needs a new comparison.
+While the registry is unreachable the tree stays and no alert is raised.
+`restore` then installs what the lockfile says, which can differ from a tree that
+was out of date.
+
+#### Removal
 
 Removal has two phases because T3 offers no lock:
 
@@ -135,14 +155,63 @@ t3-maintenance restore WORKSPACE          # show what would be installed
 t3-maintenance restore WORKSPACE --apply  # run them
 ```
 
-Dependencies are not reinstalled automatically on resume. An install started
-behind an agent's back could collide with the agent's own. The agent, a T3
-project setup script, or `restore` reinstalls them. `restore` never changes an installation that exists. It
-checks its own result and reports a failure when packages are still missing.
+When a settled task continues, the next timer run reinstalls what was removed
+from its folder. T3 has no resume hook, so this can take one timer interval plus
+the install. An npm tree is built aside and renamed into place only if nothing is
+there, so an agent that installs first wins and never sees half a tree. uv holds
+its own lock. Projects with install scripts, workspaces or local packages, and
+pnpm and Yarn projects, need their own files to install; those are reported once
+and left to the agent or to `restore`. Folders that no thread owns are never
+restored automatically. `restore` never changes an installation that exists, and
+reports a failure when packages are still missing.
 
 Before upgrading, check `automatic_stages`. Earlier versions accepted
 `runtime-versions` and `browser-caches` but only reported. They now remove
 files.
+
+### Docker images
+
+An image built here exists nowhere else, and Docker does not record who built it.
+`t3-maintenance images` finds the tasks whose recorded commands built or tagged
+each image, and says whether they are finished and which containers use it. It
+prints task ids, never commands. `images --retire TAG --apply` removes one image
+when every such task is finished and no container uses it, and records it in
+`state/retired-images.json`. Check first that the source is still available: no
+tool can prove that a build would succeed again. For that reason there is no
+stage for it.
+
+### Conversation history and agent logs
+
+`conversation_history` in the breakdown of used space counts T3, Claude Code,
+Codex and OpenCode state. It is never removed, and its growth is expected.
+No supported way to shrink it without loss was found:
+
+- Claude Code keeps plain transcripts, and its only setting deletes old ones.
+- Codex can compress old sessions, but 0.180.0 marks that feature as under
+  development and leaves it off.
+- OpenCode and T3 keep SQLite databases without free pages to return. T3 rotates
+  its own trace and provider logs.
+
+### Host safeguards
+
+`safeguards` bounds the utility and everything it starts:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `memory_high_mib`, `memory_max_mib` | 1024, 1536 | Slowed above the first, stopped at the second. No swap. |
+| `cpu_quota_percent`, `tasks_max` | 200, 512 | At most two cores. |
+| `min_available_memory_mib`, `min_free_disk_mib` | 1536, 1024 | Comparisons and reinstalls wait below this. |
+| `max_memory_pressure_percent`, `max_io_pressure_percent` | 10, 40 | They also wait above this, over one minute. |
+| `tmpfs_alert_percent` | 25 | Alert when files on tmpfs hold more of the memory. |
+
+The service gets these as systemd settings when you run the installer, so run it
+again after changing them. Commands you type restart themselves in a systemd
+scope with the same limits. Removing files needs little memory and does not wait.
+Downloads go to the state directory on disk, never to `/tmp`, which is often
+tmpfs and then occupies memory. One lock allows one maintenance run at a time.
+
+`systemctl stop t3-maintenance.service` ends a run between steps, within two
+minutes. The next run finishes or undoes a removal that was cut short.
 
 ### Used-space targets
 

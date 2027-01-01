@@ -87,6 +87,21 @@ are inventory/report-only even when requested. Defaults: cleanup 70%, critical
 85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
 volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
 
+## Upgrading a dedicated host to 0.6.0
+
+Install as for 0.5.0. Check that `workspaces.restore_on_resume` suits you, then
+preview and enable the new stage:
+
+```sh
+sudo ./install.sh
+sudo t3-maintenance lifecycle
+sudo t3-maintenance stages --enable redundant-tools --apply
+```
+
+Before a rollback to 0.5.0, run `stages --disable redundant-tools --apply` and
+remove `safeguards`, `restore_on_resume` and `redundant-tools` from `config.json`
+if you keep the newer file; `rollback.sh` restores the older one itself.
+
 ## Upgrading a dedicated host to 0.5.0
 
 The installer merges new settings with their defaults and takes a backup. It

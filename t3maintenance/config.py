@@ -41,6 +41,22 @@ DEFAULT_CONFIG = {
         "project_checkouts": False,
         "build_outputs": [],
         "browser_unreferenced_hours": 72,
+        # Reinstall what was removed when its task continues.
+        "restore_on_resume": True,
+    },
+    # Limits on the utility itself and everything it starts.
+    "safeguards": {
+        "memory_high_mib": 1024,
+        "memory_max_mib": 1536,
+        "cpu_quota_percent": 200,
+        "tasks_max": 512,
+        # Optional heavy work waits while the host has less to spare than this.
+        "min_available_memory_mib": 1536,
+        "min_free_disk_mib": 1024,
+        "max_memory_pressure_percent": 10,
+        "max_io_pressure_percent": 40,
+        # Files on tmpfs occupy memory. Alert above this share of it.
+        "tmpfs_alert_percent": 25,
     },
     "automatic_cleanup": False,
     "lifecycle_dry_run": True,
@@ -64,6 +80,8 @@ DEFAULT_CONFIG = {
         "logs": False,
         "runtime-versions": False,
         "browser-caches": False,
+        # Builds of agent tools that nothing starts, and unused uv Pythons.
+        "redundant-tools": False,
     },
     "allow_host_buildkit_prune": False,
     "retention_hours": {
@@ -446,7 +464,8 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         _require_object(cfg["workspaces"], "workspaces"),
         "workspaces",
     )
-    _require_bool(workspaces["project_checkouts"], "workspaces.project_checkouts")
+    for key in ("project_checkouts", "restore_on_resume"):
+        _require_bool(workspaces[key], f"workspaces.{key}")
     for key in (
         "settled_grace_minutes",
         "orphan_idle_hours",
@@ -461,6 +480,20 @@ def validate_config(raw) -> tuple[dict, list[str]]:
     }:
         raise MaintenanceError("workspaces.build_outputs may list dist, build and out")
     cfg["workspaces"] = workspaces
+
+    limits = _merge_nested(
+        DEFAULT_CONFIG["safeguards"],
+        _require_object(cfg["safeguards"], "safeguards"),
+        "safeguards",
+    )
+    for key, value in limits.items():
+        # Lower values could not finish a sweep; zero would mean no limit.
+        low = {"memory_high_mib": 256, "memory_max_mib": 256, "tasks_max": 64}
+        high = 100 if key.startswith("max_") or key.startswith("tmpfs") else 1000000
+        _require_int(value, f"safeguards.{key}", low.get(key, 1), high)
+    if limits["memory_high_mib"] > limits["memory_max_mib"]:
+        raise MaintenanceError("safeguards.memory_high_mib must not exceed the maximum")
+    cfg["safeguards"] = limits
 
     stages = _require_object(cfg["automatic_stages"], "automatic_stages")
     unknown_stages = set(stages) - set(AUTOMATIC_STAGE_KEYS)

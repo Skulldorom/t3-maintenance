@@ -1,8 +1,9 @@
-"""Prove that an installed dependency directory matches its lockfile.
+"""Check an installed dependency directory against its lockfile.
 
 A lockfile beside ``node_modules`` or ``.venv`` does not show that the
 directory holds nothing else. People patch packages, drop files in and install
-extras. Only npm and uv installs can be checked well enough to remove.
+extras. npm and uv trees are checked here. ``content`` covers the trees whose
+lockfile and timestamps prove too little: pnpm, Yarn and mixed npm installs.
 """
 
 from __future__ import annotations
@@ -147,6 +148,26 @@ def _raise(error: OSError) -> None:
     raise error
 
 
+def manager(lock: Path) -> str:
+    """The package manager a lockfile belongs to."""
+    return {
+        "pnpm-lock.yaml": "pnpm",
+        "yarn.lock": "yarn",
+        "uv.lock": "uv",
+        "requirements.txt": "pip",
+    }.get(lock.name, "npm")
+
+
+def completed(artifact: Path, tool: str) -> bool:
+    """Whether this package manager finished installing this tree."""
+    markers = {
+        "npm": (".package-lock.json",),
+        "pnpm": (".modules.yaml",),
+        "yarn": (".yarn-integrity", ".yarn-state.yml"),
+    }[tool]
+    return any((artifact / name).is_file() for name in markers)
+
+
 def _normal(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -160,10 +181,25 @@ def uv_packages(environment: Path) -> dict[str, str]:
     return found
 
 
+# Options that fetch packages from somewhere a plain reinstall would not look.
+OTHER_SOURCE = re.compile(
+    r"^\s*(-i|-f|-e|--index-url|--extra-index-url|--find-links|--editable"
+    r"|--trusted-host)\b",
+    re.MULTILINE,
+)
+
+
 def uv_problem(environment: Path, lock: Path) -> str | None:
-    """Why ``uv sync`` might not recreate this environment."""
+    """Why ``uv`` might not recreate this environment.
+
+    Without a ``uv.lock`` the installed versions are recorded before removal
+    and installed again exactly, so only their origin matters.
+    """
     try:
         text = lock.read_text("utf-8")
+        pinned = lock.name == "uv.lock"
+        if not pinned and OTHER_SOURCE.search(text):
+            return "the requirements name another package source"
         locked: dict[str, set] = {}
         for name, version in LOCKED.findall(text):
             locked.setdefault(_normal(name), set()).add(version)
@@ -175,9 +211,12 @@ def uv_problem(environment: Path, lock: Path) -> str | None:
             name, _, version = info.name[: -len(".dist-info")].partition("-")
             versions = locked.get(_normal(name))
             # A package built from the project itself may have no fixed version.
-            if versions is None or not versions & {version, ""}:
+            if not pinned:
+                if "+" in version:
+                    return f"{name} {version} is a local build"
+            elif versions is None or not versions & {version, ""}:
                 return f"{name} {version} is installed but not in the lockfile"
-            origin = _local_origin(info, text)
+            origin = _local_origin(info, text if pinned else "")
             if origin:
                 return f"{name} was installed from {origin}"
             site = info.parent

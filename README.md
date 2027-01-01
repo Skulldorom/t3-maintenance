@@ -32,6 +32,27 @@ pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
 
+## What changed in 0.6.0
+
+- **The utility can no longer strain its host.** The service and every command
+  you type run under memory, CPU, I/O and process limits. Heavy optional work
+  waits while the host is short of memory or disk. SIGTERM ends a run between
+  steps. Files on tmpfs are reported as the memory they occupy.
+- **More installs can be reclaimed.** pnpm and Yarn trees, npm trees changed by
+  later installs and `requirements.txt` environments qualify once their contents
+  are proven to be published packages. This check contacts `registry.npmjs.org`.
+- **Dependencies return by themselves** when a settled task continues
+  (`workspaces.restore_on_resume`).
+- **`redundant-tools`** removes duplicate agent programs and uv Pythons nothing
+  uses. They come back with tool updates, so it is a stage. Off by default.
+- **`t3-maintenance images`** shows which task made each Docker image, and
+  retires one by tag after its tasks finish.
+- **`package-caches`** now empties the uv cache of downloadable wheels when it is
+  over budget. Before, it only removed unused entries.
+
+See [storage management](docs/storage-management.md) and
+[host safeguards](docs/storage-management.md#host-safeguards).
+
 ## What changed in 0.5.0
 
 Storage is managed through the whole task lifecycle, not only when the disk is
@@ -300,7 +321,8 @@ wrong types and unsafe paths are rejected.
     "package-caches": false,
     "logs": false,
     "runtime-versions": false,
-    "browser-caches": false
+    "browser-caches": false,
+    "redundant-tools": false
   },
   "allow_host_buildkit_prune": false,
   "retention_hours": {

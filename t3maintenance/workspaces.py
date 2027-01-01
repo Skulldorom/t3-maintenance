@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, host, installs
+from . import caches, config, content, host, installs, resources
 from .inventory import path_excluded
 from .t3state import T3Snapshot, load_t3_snapshot
 from .util import (
@@ -43,13 +43,13 @@ from .util import (
 )
 
 STAGE = "workspace-artifacts"
-DEPENDENCIES = {"node_modules", ".venv"}
+DEPENDENCIES = {"node_modules", ".venv", "venv"}
 TOOL_CACHES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 # Written by one tool, which recreates them. Names such as "build" and "out" are
 # also used for original work, so they need an explicit setting.
 TOOL_OUTPUTS = {".next", ".turbo", ".vite", "test-results", "playwright-report"}
 BUILD_OUTPUTS = {"dist", "build", "out"}
-ARTIFACT_NAMES = {*DEPENDENCIES, "venv", *TOOL_CACHES, *TOOL_OUTPUTS, *BUILD_OUTPUTS}
+ARTIFACT_NAMES = {*DEPENDENCIES, *TOOL_CACHES, *TOOL_OUTPUTS, *BUILD_OUTPUTS}
 VALUABLE = re.compile(
     r"^\.env|\.(pem|key|p12|pfx|kdbx|sqlite3?|db|bak|dump|sql)$|credential|secret",
     re.IGNORECASE,
@@ -66,6 +66,10 @@ GIT = [
     "core.hooksPath=/dev/null",
 ]
 PENDING, COMMITTED = "p.", "c."
+# Ends the reason for a tree that a registry comparison could still clear.
+UNCHECKED = "not yet compared with the package registry"
+# Each comparison downloads a project's packages, so a pass does only a few.
+CHECKS_PER_PASS = 2
 
 
 @dataclass
@@ -349,9 +353,9 @@ class Evidence:
         if name in DEPENDENCIES:
             inputs = dependency_inputs(artifact)
             if not inputs:
-                return "no npm or uv lockfile describes these dependencies"
-        elif name == "venv":
-            return "uv recreates only an environment named .venv"
+                return "no lockfile or requirements describe these dependencies"
+            if install_command(inputs[-1], self.runner) is None:
+                return f"{installs.manager(inputs[-1])} is not available to restore it"
         elif name in BUILD_OUTPUTS:
             if name not in self.cfg["workspaces"]["build_outputs"]:
                 return "may hold original work; not listed in workspaces.build_outputs"
@@ -411,15 +415,37 @@ class Evidence:
 def dependency_inputs(artifact: Path) -> list[Path]:
     """The manifest and lockfile that can recreate a dependency directory."""
     parent = artifact.parent
-    manifest, locks = (
-        ("package.json", installs.NPM_LOCKS)
-        if artifact.name == "node_modules"
-        else ("pyproject.toml", ("uv.lock",))
-    )
-    for name in locks:
-        if (parent / name).is_file() and (parent / manifest).is_file():
-            return [parent / manifest, parent / name]
+    if artifact.name == "node_modules":
+        locks = (*installs.NPM_LOCKS, "pnpm-lock.yaml", "yarn.lock")
+        choices = [("package.json", lock) for lock in locks]
+    else:
+        # uv keeps a project's environment in .venv and nowhere else.
+        choices = [("pyproject.toml", "uv.lock")] if artifact.name == ".venv" else []
+        choices.append(("requirements.txt",))
+    for names in choices:
+        if all((parent / name).is_file() for name in names):
+            return [parent / name for name in names]
     return []
+
+
+def install_command(lock: Path, runner=None) -> list[str] | None:
+    """The command that recreates a directory exactly as its lockfile says."""
+    tool = installs.manager(lock)
+    if tool in {"uv", "pip"}:
+        uv = caches.resolve_tool("uv")
+        return uv and [uv, "sync", "--frozen"]
+    found = caches.resolve_tool(tool)
+    command = [found] if found else None
+    if command is None and tool != "npm":
+        corepack = caches.resolve_tool("corepack")
+        command = corepack and [corepack, tool]
+    if not command:
+        return None
+    if tool == "npm":
+        return [*command, "ci"]
+    if tool == "yarn" and "__metadata:" in lock.read_text("utf-8", "replace")[:4096]:
+        return [*command, "install", "--immutable"]
+    return [*command, "install", "--frozen-lockfile"]
 
 
 def describe_install(artifact: Path) -> dict:
@@ -432,7 +458,8 @@ def describe_install(artifact: Path) -> dict:
         key, _, value = line.partition("=")
         if key.strip() in {"version", "version_info"}:
             version = ".".join(value.strip().split(".")[:2])
-    return {"python": version, "packages": sorted(installs.uv_packages(artifact))}
+    packages = installs.uv_packages(artifact)
+    return {"python": version, "packages": sorted(packages), "versions": packages}
 
 
 def inspect_tree(artifact: Path, origin: Path | None = None) -> tuple[str | None, int]:
@@ -484,16 +511,30 @@ def inspect_tree(artifact: Path, origin: Path | None = None) -> tuple[str | None
     if dependency:
         inputs = dependency_inputs(origin)
         if not inputs:
-            return "no npm or uv lockfile describes these dependencies", 0
-        verify = (
-            installs.npm_problem
-            if origin.name == "node_modules"
-            else installs.uv_problem
-        )
-        problem = verify(artifact, inputs[-1])
+            return "no lockfile or requirements describe these dependencies", 0
+        problem = _install_problem(artifact, inputs[-1])
         if problem:
             return problem, 0
     return None, freed + top.st_blocks * 512
+
+
+def _install_problem(artifact: Path, lock: Path) -> str | None:
+    tool = installs.manager(lock)
+    if tool in {"uv", "pip"}:
+        return installs.uv_problem(artifact, lock)
+    if not installs.completed(artifact, tool):
+        return f"no completed {tool} installation was recorded"
+    problem = installs.npm_problem(artifact, lock) if tool == "npm" else UNCHECKED
+    if problem is None:
+        return None
+    try:
+        checked, difference = content.recorded(artifact)
+    except (OSError, MaintenanceError) as exc:
+        return f"{problem}; earlier checks could not be read: {exc}"
+    if checked and difference is None:
+        return None
+    detail = difference if checked else UNCHECKED
+    return detail if problem == UNCHECKED else f"{problem}; {detail}"
 
 
 def assess(
@@ -763,10 +804,60 @@ def _record(rows: list[dict]) -> str | None:
         previous = load_json(records_path(), missing_ok=True) or []
         if not isinstance(previous, list):
             previous = []
-        atomic_write_json(records_path(), (previous + rows)[-500:])
+        replaced = {row["path"] for row in rows}
+        kept = [row for row in previous if row.get("path") not in replaced]
+        atomic_write_json(records_path(), (kept + rows)[-500:])
     except (MaintenanceError, OSError) as exc:
         return f"could not record evictions: {exc}"
     return None
+
+
+def _forget(path: str) -> None:
+    """Drop a record whose directory is in place again."""
+    try:
+        rows = load_json(records_path(), missing_ok=True) or []
+        atomic_write_json(
+            records_path(), [row for row in rows if row.get("path") != path]
+        )
+    except (MaintenanceError, OSError, AttributeError):
+        # A stale record only makes restore look at a directory that exists.
+        pass
+
+
+def _needs_record(artifact: Path) -> bool:
+    inputs = dependency_inputs(artifact) if artifact.name in DEPENDENCIES else []
+    return bool(inputs) and installs.manager(inputs[-1]) == "pip"
+
+
+def _compare(cfg: dict, report: dict, batches: dict) -> None:
+    """Compare a few unproven installs with the registry, then reclaim them."""
+    waiting = [
+        row
+        for row in report["protected"]
+        if row["state"] == "protected" and str(row["reason"]).endswith(UNCHECKED)
+    ]
+    report["deferred"] = []
+    for row in waiting[:CHECKS_PER_PASS]:
+        resources.check_stop()
+        path = Path(row["path"])
+        reason = resources.shortage(cfg, disk_path=config.state_dir())
+        try:
+            if reason is not None:
+                report["deferred"].append(f"{path}: {reason}")
+            else:
+                content.check(path)
+                reason, size = inspect_tree(path)
+        except (MaintenanceError, OSError) as exc:
+            # Being offline is not a fault of this host. Try again later.
+            reason = str(exc)
+            report["deferred"].append(f"{path}: {reason}")
+        if reason is None:
+            report["protected"].remove(row)
+            row = {**row, "eligible": True, "state": "eligible", "reason": None}
+            row["reclaimable_bytes"] = size
+            batches.setdefault(row["workspace"], []).append(row)
+        else:
+            row["reason"] = reason
 
 
 def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
@@ -795,8 +886,10 @@ def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
             report["eligible"].append(row)
         else:
             batches.setdefault(row["workspace"], []).append(row)
-    records = []
+    if apply:
+        _compare(cfg, report, batches)
     for name, rows in batches.items():
+        resources.check_stop()
         details = {}
         for row in rows:
             path = Path(row["path"])
@@ -805,6 +898,16 @@ def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
                     details[row["path"]] = describe_install(path)
             except OSError as exc:
                 report["errors"].append(f"{path} could not be described: {exc}")
+        # Written first. A requirements file alone does not say which versions
+        # were installed, so that environment stays without its record.
+        records = [
+            {**row, **details[row["path"]], "at": iso()}
+            for row in rows
+            if row["path"] in details
+        ]
+        if records and (error := _record(records)):
+            report["errors"].append(error)
+            rows = [row for row in rows if not _needs_record(Path(row["path"]))]
         outcomes = evict(cfg, spaces[name], [Path(row["path"]) for row in rows], runner)
         for row in rows:
             result, reason = outcomes.get(
@@ -814,14 +917,12 @@ def sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
             if result == "removed":
                 report["removed"].append(row)
                 report["removed_bytes_estimate"] += row["reclaimable_bytes"]
-                if row["path"] in details:
-                    records.append({**row, **details[row["path"]], "at": iso()})
                 continue
+            if row["path"] in details and os.path.lexists(row["path"]):
+                _forget(row["path"])
             report["protected"].append({**row, "eligible": False})
             if result == "failed":
                 report["errors"].append(f"{row['path']}: {reason}")
-    if records and (error := _record(records)):
-        report["errors"].append(error)
     report["eligible_bytes"] = sum(
         row["reclaimable_bytes"] for row in report["eligible"]
     )
@@ -843,8 +944,10 @@ def restore(workspace: Path, runner=None, *, apply: bool) -> dict:
         and is_within(Path(row["path"]), workspace)
     }
     for base, directories, _files in os.walk(workspace):
-        for name in DEPENDENCIES:
-            if dependency_inputs(Path(base) / name):
+        for name in ("node_modules", ".venv"):
+            inputs = dependency_inputs(Path(base) / name)
+            # Only a record says that requirements belonged to an environment.
+            if inputs and installs.manager(inputs[-1]) != "pip":
                 wanted.setdefault(os.path.join(base, name), {})
         directories[:] = [
             name for name in directories if name not in {*ARTIFACT_NAMES, ".git"}
@@ -881,34 +984,171 @@ def _restore_one(artifact: Path, row: dict, runner, apply: bool) -> dict:
             "result": "failed",
             "error": f"exists but is incomplete ({missing}); remove it to restore",
         }
-    if not dependency_inputs(artifact):
+    inputs = dependency_inputs(artifact)
+    if not inputs:
         return {**item, "result": "unavailable", "error": "the lockfile is gone"}
+    install = install_command(inputs[-1], runner)
+    tool = installs.manager(inputs[-1])
+    if install is None:
+        return {**item, "result": "unavailable", "error": f"{tool} is not installed"}
     if exists:
         commands = browsers
     elif artifact.name == "node_modules":
-        commands = [["npm", "ci"], *(browsers if row.get("browsers") else [])]
+        commands = [install, *(browsers if row.get("browsers") else [])]
+    elif tool == "pip":
+        commands = _environment_commands(install[0], artifact, row, inputs[-1])
     else:
-        sync = ["uv", "sync", "--frozen"]
         if row.get("python"):
-            sync += ["--python", row["python"]]
-        commands = [sync]
+            install += ["--python", row["python"]]
+        commands = [install]
     item["commands"] = commands
     if not apply:
         return {**item, "result": "planned"}
     for command in commands:
-        proc = runner(command, timeout=1800, cwd=str(artifact.parent))
+        proc = _install(runner, command, artifact.parent)
         if proc.returncode != 0:
             return {**item, "result": "failed", "error": failure(proc)}
     missing = _missing(artifact, row)
-    if missing and artifact.name == ".venv":
+    if missing and tool == "uv":
         # The default groups did not cover what was installed.
         command = [*commands[0], "--all-extras", "--all-groups"]
         commands.append(command)
-        proc = runner(command, timeout=1800, cwd=str(artifact.parent))
+        proc = _install(runner, command, artifact.parent)
         missing = failure(proc) if proc.returncode else _missing(artifact, row)
     if missing:
         return {**item, "result": "failed", "error": missing}
+    _forget(str(artifact))
     return {**item, "result": "restored"}
+
+
+def _environment_commands(
+    uv: str, artifact: Path, row: dict, requirements: Path
+) -> list[list[str]]:
+    """Recreate an environment with the exact versions it had."""
+    create = [uv, "venv", str(artifact)]
+    if row.get("python"):
+        create += ["--python", row["python"]]
+    install = [uv, "pip", "install", "--python", str(artifact / "bin" / "python")]
+    versions = row.get("versions")
+    if not versions:
+        return [create, [*install, "-r", str(requirements)]]
+    pins = [f"{name}=={version}" for name, version in sorted(versions.items())]
+    return [create, [*install, "--no-deps", *pins]]
+
+
+INSTALL_SECONDS = 1800
+
+
+def _install(runner, command: list[str], folder: Path):
+    resources.check_stop()
+    env = {**os.environ, "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0", "CI": "1"}
+    # The service has a short PATH; install scripts look for node there.
+    tools = os.path.dirname(command[0])
+    if tools and tools not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = os.pathsep.join([env.get("PATH", caches.SYSTEM_TOOL_PATH), tools])
+    return runner(command, timeout=INSTALL_SECONDS, cwd=str(folder), env=env)
+
+
+def resume(cfg: dict, runner=None) -> dict:
+    """Reinstall what a task lost when it is taken up again.
+
+    T3 has no hook that runs when a settled task continues, so each monitor
+    pass looks for it. An agent may install the packages itself at the same
+    moment. An npm tree is therefore built aside and renamed into place only
+    if nothing is there yet; uv holds its own lock on an environment.
+    """
+    report = {"restored": [], "deferred": [], "errors": []}
+    rows = load_json(records_path(), missing_ok=True) or []
+    rows = [
+        row
+        for row in rows
+        if isinstance(row, dict) and row.get("owners") and not row.get("gave_up")
+    ]
+    if not rows or not cfg["workspaces"]["restore_on_resume"]:
+        return report
+    snapshot = load_t3_snapshot(cfg=cfg)
+    if not snapshot.verified:
+        return report
+    for row in rows:
+        if not any(_resumed(snapshot.threads.get(owner)) for owner in row["owners"]):
+            continue
+        artifact = Path(row["path"])
+        if os.path.lexists(artifact) or not dependency_inputs(artifact):
+            _forget(row["path"])
+            continue
+        resources.check_stop()
+        reason = resources.shortage(cfg, disk_path=config.state_dir())
+        if reason:
+            report["deferred"].append(f"{artifact}: {reason}")
+            continue
+        try:
+            result = _restore_aside(artifact, row, runner or run)
+        except (OSError, MaintenanceError, ValueError) as exc:
+            result = {"result": "failed", "error": str(exc)}
+        if result["result"] in {"restored", "already present"}:
+            _forget(row["path"])
+            report["restored"].append(row["path"])
+        else:
+            # Say so once. The agent or `restore` can still install it.
+            _record([{**row, "gave_up": iso()}])
+            report["errors"].append(f"{artifact}: {result.get('error')}")
+    return report
+
+
+def _resumed(thread) -> bool:
+    if thread is None or thread.deleted_at is not None or thread.archived:
+        return False
+    return (
+        thread.live_activity
+        or thread.settled_override != "settled"
+        or thread.settled_at is None
+        or (thread.unsettled_at is not None and thread.unsettled_at > thread.settled_at)
+    )
+
+
+INSTALL_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublish"}
+
+
+def _restore_aside(artifact: Path, row: dict, runner) -> dict:
+    inputs = dependency_inputs(artifact)
+    tool = installs.manager(inputs[-1])
+    if tool in {"uv", "pip"}:
+        return _restore_one(artifact, row, runner, True)
+    manifest = json.loads(inputs[0].read_text("utf-8"))
+    lock = json.loads(inputs[-1].read_text("utf-8")) if tool == "npm" else {}
+    if (
+        tool != "npm"
+        or manifest.get("workspaces")
+        or INSTALL_SCRIPTS & set(manifest.get("scripts") or {})
+        or any(
+            item.get("link") or str(item.get("resolved")).startswith("file:")
+            for item in lock.get("packages", {}).values()
+        )
+    ):
+        return {
+            "result": "failed",
+            "error": "this project installs from its own files; run "
+            f"`t3-maintenance restore {artifact.parent} --apply`",
+        }
+    staging = ensure_private_dir(config.state_dir() / "staging") / "install"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    try:
+        for item in (*inputs, artifact.parent / ".npmrc"):
+            if item.is_file():
+                shutil.copyfile(item, staging / item.name)
+        result = _restore_one(staging / artifact.name, row, runner, True)
+        if result["result"] != "restored":
+            return result
+        try:
+            _move(staging / artifact.name, artifact)
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                raise
+            return {"result": "already present"}
+        return result
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 BROWSER = re.compile(r"^(chromium|firefox|webkit)")
@@ -918,7 +1158,9 @@ NO_BROWSER = "no Playwright browser is installed"
 def _missing(artifact: Path, row: dict) -> str | None:
     """What is absent from an installation, or None when it is complete."""
     if artifact.name == "node_modules":
-        if not (artifact / ".package-lock.json").is_file():
+        if not any(
+            installs.completed(artifact, tool) for tool in ("npm", "pnpm", "yarn")
+        ):
             return "the installation did not complete"
         cache = Path.home() / ".cache" / "ms-playwright"
         if row.get("browsers") and not any(

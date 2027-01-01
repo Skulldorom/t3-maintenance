@@ -176,8 +176,14 @@ def storage_classes(sample: dict, rows: list[dict], used_bytes: int) -> dict:
     categories = sample["category_bytes"]
     shared = categories.get("download-caches", 0) + categories.get("browser-cache", 0)
     attributed = sum(categories.values())
+    history = sum(
+        categories.get(name, 0)
+        for name in ("t3-state", "claude", "codex", "opencode", "other-agents")
+    )
     return {
-        "essential_persistent": attributed - shared - sum(sizes.values()),
+        "essential_persistent": attributed - shared - history - sum(sizes.values()),
+        # Conversations and agent logs. Kept in full; growth is expected.
+        "conversation_history": history,
         "active_workload": split["active"],
         "reclaimable": split["eligible"],
         "protected_inactive": split["protected"],
