@@ -6,6 +6,26 @@
   "target_threshold": 60,
   "min_free_gib": 3.0,
   "maintenance_interval_minutes": 5,
+  "monitoring": {
+    "capacity_policy": true,
+    "sample_interval_minutes": 180,
+    "lifecycle_interval_minutes": 15,
+    "retry_initial_minutes": 30,
+    "retry_max_minutes": 240,
+    "workspace_artifacts_mib": 3072,
+    "download_caches_mib": 1536,
+    "growth_alert_mib": 1024,
+    "idle_used_gib": 0,
+    "normal_used_gib": 0,
+    "critical_used_gib": 0
+  },
+  "workspaces": {
+    "settled_grace_minutes": 30,
+    "orphan_idle_hours": 24,
+    "project_checkouts": false,
+    "build_outputs": [],
+    "browser_unreferenced_hours": 72
+  },
   "automatic_cleanup": false,
   "lifecycle_dry_run": true,
   "automatic_stages": {
@@ -20,6 +40,7 @@
     "disposable-volumes": false,
     "anonymous-volumes": false,
     "package-caches": false,
+    "workspace-artifacts": false,
     "logs": false,
     "runtime-versions": false,
     "browser-caches": false
@@ -97,6 +118,7 @@
     "paths": []
   },
   "docker": {
+    "recovery_registries": [],
     "allowed_endpoints": [
       "unix:///var/run/docker.sock",
       "unix:///run/docker.sock"

@@ -49,6 +49,8 @@ def failure(proc, limit: int = 600) -> str:
 
 
 def human_kib(kib: float) -> str:
+    if kib < 0:
+        return "-" + human_kib(-kib)
     value = float(kib)
     for unit in ("KiB", "MiB", "GiB", "TiB"):
         if value < 1024 or unit == "TiB":
@@ -271,3 +273,19 @@ def is_within(path: Path, root: Path) -> bool:
     except (OSError, RuntimeError):
         return False
     return candidate == base or base in candidate.parents
+
+
+def process_exited(entry: Path) -> bool:
+    """Whether a ``/proc/<pid>`` entry is a zombie that holds nothing.
+
+    Linux refuses to list a zombie's descriptors, even to root, until its
+    parent reaps it. A zombie leader whose other threads still run can share
+    open files with them, so only a process with no other thread qualifies.
+    """
+    try:
+        state = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+        return state in {b"Z", b"X"} and len(os.listdir(entry / "task")) <= 1
+    except FileNotFoundError:
+        return not entry.exists()
+    except (OSError, IndexError):
+        return False

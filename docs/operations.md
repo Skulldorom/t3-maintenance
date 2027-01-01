@@ -87,6 +87,40 @@ are inventory/report-only even when requested. Defaults: cleanup 70%, critical
 85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
 volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
 
+## Upgrading a dedicated host to 0.5.0
+
+The installer merges new settings with their defaults and takes a backup. It
+enables nothing.
+
+1. Check that `runtime-versions` and `browser-caches` are `false`, unless you
+   want them to remove files now.
+2. Install, then read the preview. It changes nothing and gives a reason for
+   every directory it keeps.
+
+   ```sh
+   sudo ./install.sh
+   t3-maintenance version          # 0.5.0
+   sudo t3-maintenance lifecycle
+   ```
+
+3. Enable one stage, run it once by hand, and check a finished workspace.
+
+   ```sh
+   sudo t3-maintenance stages --enable workspace-artifacts --apply
+   sudo t3-maintenance lifecycle --apply
+   ```
+
+4. Resume a finished task and let its agent reinstall, or run
+   `t3-maintenance restore WORKSPACE --apply`.
+5. Set the used-space levels described in
+   [storage management](storage-management.md#used-space-targets).
+
+To stop, run `stages --disable workspace-artifacts --apply`. The next timer run
+returns any directory whose removal was interrupted. To go back to 0.4.0, run
+`sudo /opt/t3-maintenance/rollback.sh`. First make sure
+`/opt/t3-maintenance/state/evicting` is empty, because 0.4.0 does not know that
+directory. Removed dependencies come back only by reinstalling them.
+
 ## Upgrading a dedicated host to 0.4.0
 
 No reinstall is needed. The installer keeps `config.json`, the ownership registry

@@ -90,10 +90,42 @@ def min_free_kib(cfg: dict) -> int:
     return int(round(float(cfg["min_free_gib"]) * GIB_KIB))
 
 
+def free_floor(item: dict, cfg: dict, *, recovery: bool = False) -> int:
+    minimum = min_free_kib(cfg)
+    if not cfg.get("_capacity_policy"):
+        return minimum
+    total = item.get("total_kib", 0)
+    if not total:
+        return minimum
+    trigger = min(minimum, total // 5)
+    if not recovery:
+        return trigger
+    return trigger + min(GIB_KIB // 2, total // 50)
+
+
+def used_level(disk: dict, cfg: dict) -> str | None:
+    """Compare used space on the root filesystem with the configured levels."""
+    policy = cfg.get("monitoring", {})
+    if not policy.get("normal_used_gib"):
+        return None
+    for item in disk.get("filesystems") or []:
+        if item.get("path") == "/":
+            used = item["used_kib"] / GIB_KIB
+            if used > policy["critical_used_gib"]:
+                return "critical"
+            if used > policy["normal_used_gib"]:
+                return "elevated"
+            return "normal" if used > policy["idle_used_gib"] else "idle"
+    return None
+
+
 def target_status(disk: dict, cfg: dict) -> dict:
     """Percent and minimum-free requirements must both be met, and measured."""
     items = disk.get("filesystems") or []
-    required = min_free_kib(cfg)
+    required = max(
+        (free_floor(item, cfg, recovery=True) for item in items),
+        default=min_free_kib(cfg),
+    )
     percent_failures = [
         f"{item.get('path') or item.get('filesystem')} at {item.get('percent')}%"
         for item in items
@@ -102,8 +134,11 @@ def target_status(disk: dict, cfg: dict) -> dict:
     free_failures = [
         f"{item.get('path') or item.get('filesystem')} has {item.get('available_human')}"
         for item in items
-        if item.get("available_kib", 0) < required
+        if item.get("available_kib", 0) < free_floor(item, cfg, recovery=True)
     ]
+    level = used_level(disk, cfg) if cfg.get("_capacity_policy") else None
+    if level in {"elevated", "critical"}:
+        percent_failures.append(f"used space is {level}")
     complete = bool(disk.get("complete", True)) and bool(items)
     return {
         "reached": complete and not percent_failures and not free_failures,
@@ -123,7 +158,6 @@ def recovery_deficit(disk: dict, cfg: dict) -> dict:
     Matches ``df``: capacity is used / (used + available), rounded up, so space
     reserved for root never counts as reclaimable.
     """
-    required = min_free_kib(cfg)
     rows = []
     for item in disk.get("filesystems") or []:
         used = item.get("used_kib")
@@ -132,7 +166,14 @@ def recovery_deficit(disk: dict, cfg: dict) -> dict:
             continue
         allowed = (used + available) * cfg["target_threshold"] // 100
         for_percent = max(0, used - allowed)
-        for_free = max(0, required - available)
+        if (
+            item.get("path") == "/"
+            and cfg.get("_capacity_policy")
+            and cfg.get("monitoring", {}).get("normal_used_gib")
+        ):
+            normal = cfg["monitoring"]["normal_used_gib"] * GIB_KIB
+            for_percent = max(for_percent, used - normal)
+        for_free = max(0, free_floor(item, cfg, recovery=True) - available)
         rows.append(
             {
                 "path": item.get("path"),
@@ -152,11 +193,12 @@ def recovery_deficit(disk: dict, cfg: dict) -> dict:
 
 def pressure_status(disk: dict, cfg: dict) -> dict:
     items = disk.get("filesystems") or []
-    required = min_free_kib(cfg)
     percent_pressure = [
         item for item in items if item.get("percent", 0) >= cfg["cleanup_threshold"]
     ]
-    free_pressure = [item for item in items if item.get("available_kib", 0) < required]
+    free_pressure = [
+        item for item in items if item.get("available_kib", 0) < free_floor(item, cfg)
+    ]
     complete = bool(disk.get("complete", True)) and bool(items)
     reasons = []
     for item in percent_pressure:
@@ -167,16 +209,31 @@ def pressure_status(disk: dict, cfg: dict) -> dict:
     for item in free_pressure:
         reasons.append(
             f"{item.get('path')} has {item.get('available_human')}, below the "
-            f"{human_kib(required)} minimum free space"
+            f"{human_kib(free_floor(item, cfg))} minimum free space"
         )
+    level = used_level(disk, cfg) if cfg.get("_capacity_policy") else None
+    if level in {"elevated", "critical"}:
+        reasons.append(f"used space is {level}")
     return {
         "active": complete and bool(reasons),
         "complete": complete,
         "reasons": reasons,
         "percent_pressure": bool(percent_pressure),
         "min_free_pressure": bool(free_pressure),
+        "level": level,
         "critical": complete
-        and any(item.get("percent", 0) >= cfg["critical_threshold"] for item in items),
+        and (
+            level == "critical"
+            or any(
+                item.get("percent", 0) >= cfg["critical_threshold"]
+                or (
+                    cfg.get("_capacity_policy")
+                    and item.get("available_kib", 0)
+                    < min(2 * GIB_KIB, free_floor(item, cfg) // 2)
+                )
+                for item in items
+            )
+        ),
     }
 
 
@@ -189,13 +246,18 @@ def filesystem_available(state: dict) -> dict:
     }
 
 
-def reclaimed_kib(before: dict, after: dict) -> int:
+def available_deltas(before: dict, after: dict) -> dict[str, int]:
     before_fs = filesystem_available(before)
     after_fs = filesystem_available(after)
-    return sum(
-        max(0, after_fs[filesystem] - before_fs[filesystem])
-        for filesystem in set(before_fs) & set(after_fs)
-    )
+    return {
+        filesystem: after_fs[filesystem] - before_fs[filesystem]
+        for filesystem in sorted(set(before_fs) & set(after_fs))
+    }
+
+
+def reclaimed_kib(before: dict, after: dict) -> int:
+    """Signed change across matching filesystems, inclusive of other writers."""
+    return sum(available_deltas(before, after).values())
 
 
 def summary(disk: dict) -> dict:

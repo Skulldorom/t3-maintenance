@@ -52,6 +52,12 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
+      - name: Workspace lifecycle tests as root
+        run: >-
+          sudo env T3_MAINT_REQUIRE_PROCESS_TABLE=1 "PATH=$PATH"
+          PYTHONPATH=tests:. PYTHONDONTWRITEBYTECODE=1
+          "$(command -v python)" -m unittest -v test_workspaces
+
       - name: Lint
         run: ruff check .
 

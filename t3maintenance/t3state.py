@@ -64,6 +64,11 @@ class ThreadState:
     pending_request: bool = False
     pending_background: bool = False
     latest_run_completed_at: object = None
+    created_at: object = None
+    archived_at: object = None
+    project_id: str | None = None
+    # T3 state that gives a settled thread's folder a future use.
+    workspace_hold: str | None = None
 
     @property
     def provider_active(self) -> bool:
@@ -97,6 +102,8 @@ class T3Snapshot:
     worktree_threads: dict[str, list[str]] = field(default_factory=dict)
     active_thread_ids: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
+    # project_id -> workspace root, for projects that are not deleted.
+    projects: dict[str, str] = field(default_factory=dict)
     recent_protection_hours: int = 24
     retired_task_grace_hours: int = 24
 
@@ -174,6 +181,50 @@ class T3Snapshot:
         if now - thread.settled_at < timedelta(hours=self.retired_task_grace_hours):
             return False, "task was settled too recently"
         return True, "task is settled with no live activity"
+
+    def workspace_released(
+        self, task_id: str, grace_minutes: int, now=None
+    ) -> tuple[bool, str]:
+        """Prove T3 is finished with a thread's folder for now.
+
+        Only T3's own settled, archived or deleted state counts. Inactivity
+        and a finished run never do. The thread stays resumable, so this
+        authorises removal of reproducible files and nothing else.
+        """
+        if not self.verified:
+            return False, "T3 state is unavailable or incomplete"
+        thread = self.threads.get(task_id)
+        if thread is None:
+            return False, "task is not present in T3 state"
+        now = now or utcnow()
+        if thread.live_activity:
+            return False, "task still has live activity"
+        if thread.workspace_hold:
+            return False, thread.workspace_hold
+        moments = [thread.updated_at, thread.latest_run_completed_at]
+        if thread.deleted_at is not None:
+            moments.append(thread.deleted_at)
+        elif thread.archived:
+            pass
+        else:
+            if thread.settled_override != "settled" or thread.settled_at is None:
+                return False, "task is not settled in T3"
+            if (
+                thread.unsettled_at is not None
+                and thread.unsettled_at > thread.settled_at
+            ):
+                return False, "task was unsettled after its settlement time"
+            if thread.snoozed_until is not None and thread.snoozed_until > now:
+                return False, "task is snoozed and can resume"
+            moments.append(thread.settled_at)
+        if thread.updated_at is None:
+            return False, "task has no verified update time"
+        latest = max(moment for moment in moments if moment is not None)
+        if latest > now + timedelta(minutes=5):
+            return False, "task has a timestamp in the future"
+        if now - latest < timedelta(minutes=grace_minutes):
+            return False, "task settled too recently"
+        return True, "task is settled, archived or deleted with no live activity"
 
     def task_completed(self, task_id: str, since=None) -> tuple[bool, str]:
         """Prove a task finished while preserving its thread history.
@@ -309,6 +360,31 @@ class T3Snapshot:
         }
 
 
+def _load_workspace_context(conn: sqlite3.Connection, threads: dict) -> dict:
+    """Read optional tables that older T3 versions do not have."""
+    if {"thread_id", "settled_at"} <= _table_columns(conn, "pending_settle_scripts"):
+        for row in conn.execute("SELECT thread_id FROM pending_settle_scripts"):
+            if row["thread_id"] in threads:
+                threads[row["thread_id"]].workspace_hold = "a settle script is queued"
+    if {"thread_id", "enabled"} <= _table_columns(conn, "scheduled_tasks"):
+        for row in conn.execute(
+            "SELECT thread_id FROM scheduled_tasks "
+            "WHERE enabled != 0 AND thread_id IS NOT NULL"
+        ):
+            if row["thread_id"] in threads:
+                threads[row["thread_id"]].workspace_hold = "task has a scheduled run"
+    projects = {}
+    if {"project_id", "workspace_root", "deleted_at"} <= _table_columns(
+        conn, "projection_projects"
+    ):
+        for row in conn.execute(
+            "SELECT project_id, workspace_root FROM projection_projects "
+            "WHERE deleted_at IS NULL"
+        ):
+            projects[row["project_id"]] = row["workspace_root"]
+    return projects
+
+
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
@@ -344,8 +420,16 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                     + ", ".join(sorted(missing))
                 )
         threads = {}
+        project_expr = (
+            "project_id"
+            if "project_id"
+            in _table_columns(conn, "orchestration_v2_projection_threads")
+            else "NULL"
+        )
         for row in conn.execute(
-            "SELECT thread_id, updated_at, archived_at, deleted_at, "
+            f"SELECT thread_id, {project_expr} AS project_id, "
+            "updated_at, archived_at, deleted_at, "
+            "json_extract(payload_json, '$.createdAt') AS created_at, "
             "json_extract(payload_json, '$.worktreePath') AS worktree_path, "
             "json_extract(payload_json, '$.archivedAt') AS payload_archived, "
             "json_extract(payload_json, '$.deletedAt') AS payload_deleted, "
@@ -391,6 +475,9 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 unsettled_at=parse_timestamp(row["unsettled_at"]),
                 snoozed_until=parse_timestamp(row["snoozed_until"]),
                 worktree_path=worktree_path or None,
+                created_at=parse_timestamp(row["created_at"]),
+                archived_at=archived_column,
+                project_id=row["project_id"],
             )
         run_columns = _table_columns(conn, "orchestration_v2_projection_runs")
         completed_expr = "completed_at" if "completed_at" in run_columns else "NULL"
@@ -425,17 +512,34 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
                 threads[thread_id].latest_run_completed_at = parse_timestamp(
                     completed_at
                 )
+        session_columns = _table_columns(
+            conn, "orchestration_v2_projection_provider_sessions"
+        )
+        session_updated = "updated_at" if "updated_at" in session_columns else "NULL"
         for row in conn.execute(
-            "SELECT thread_id, status FROM orchestration_v2_projection_provider_sessions"
+            f"SELECT thread_id, status, {session_updated} AS updated_at "
+            "FROM orchestration_v2_projection_provider_sessions"
         ):
             thread = threads.get(row["thread_id"])
-            if thread is not None and str(row["status"] or "").lower() not in {
-                "stopped",
-                "error",
-                "errored",
-                "failed",
-            }:
-                thread.session_running = True
+            status = str(row["status"] or "").lower()
+            if thread is None or status in {"stopped", "error", "errored", "failed"}:
+                continue
+            # T3 leaves a released session's row at "ready" and trusts only its
+            # in-memory state. A ready row that predates the settlement is that
+            # leftover: resuming a thread clears its settlement first.
+            touched = parse_timestamp(row["updated_at"])
+            ended = [
+                thread.settled_at if thread.settled_override == "settled" else None,
+                thread.archived_at,
+                thread.deleted_at,
+            ]
+            if (
+                status == "ready"
+                and touched is not None
+                and any(moment is not None and touched <= moment for moment in ended)
+            ):
+                continue
+            thread.session_running = True
         for row in conn.execute(
             "SELECT thread_id, status, "
             "json_type(payload_json, '$.pendingBackgroundTasks') AS bg_type, "
@@ -468,6 +572,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
             thread = threads.get(row["thread_id"])
             if thread is not None:
                 thread.pending_request = True
+        projects = _load_workspace_context(conn, threads)
     except (sqlite3.Error, KeyError, TypeError, ValueError) as exc:
         snapshot.warnings.append(f"could not read complete T3 state: {exc}")
         return snapshot
@@ -477,6 +582,7 @@ def load_t3_snapshot(path: Path | None = None, cfg: dict | None = None) -> T3Sna
     snapshot.available = True
     snapshot.complete = True
     snapshot.threads = threads
+    snapshot.projects = projects
     for thread in threads.values():
         if snapshot.is_active(thread):
             snapshot.active_thread_ids.add(thread.id)
