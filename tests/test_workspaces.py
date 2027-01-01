@@ -59,9 +59,18 @@ def add_distribution(environment, name, version, files):
     return site
 
 
+# The utility runs as root. Without root another user's process is unreadable,
+# and every removal is refused, as it should be.
+PROCESSES_READABLE = host._ActivityScanner(host.PROC_ROOT).known
+
+
 class WorkspaceCase(BaseCase):
     def setUp(self):
         super().setUp()
+        if not PROCESSES_READABLE:
+            if os.environ.get("T3_MAINT_REQUIRE_PROCESS_TABLE") == "1":
+                self.fail("the process table is not readable")
+            self.skipTest("needs a readable process table; run as root")
         self.mounts = []
         self.docker_ok = True
         self.hook = None
