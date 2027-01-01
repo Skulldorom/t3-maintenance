@@ -220,7 +220,7 @@ def _fold(notes: dict, name: str, row: dict) -> None:
     used += [row.get(key) for key in ("project", "builds") if row.get(key)]
     identity = "use-" + hashlib.sha256(json.dumps(used).encode()).hexdigest()[:24]
     if identity not in notes or notes[identity]["end"] <= row["end"]:
-        notes[identity] = {k: v for k, v in row.items() if k != "elsewhere"}
+        notes[identity] = row
 
 
 def _older(value, **span) -> bool:
@@ -561,13 +561,14 @@ def _from_notes(row: Resource, state: dict) -> None:
             row, parse_timestamp(entry["at"]), parse_timestamp(entry["end"])
         ):
             continue
-        named = _all_named(row, entry.get("makes") or {})
+        makes = entry.get("makes") or {}
+        named, made = _all_named(row, makes), makes.get(row.kind) or []
         if row.project and row.kind != "image":
             named = row.project == entry.get("project")
             if row.kind == "container":
                 named = named and _same_folder(row, entry.get("directory"))
             else:
-                named = named and row.names[0] in (entry["makes"].get(row.kind) or [])
+                named = named and row.names[0] in made
         if named:
             row.made_by(task, "its Docker command made this")
             row.provisional |= not entry.get("timed")

@@ -750,7 +750,32 @@ class WrapperTests(TaskDockerCase):
         self.note("done", hours=1, elsewhere=True, uses=["web"])
         rows = self.notes()
         self.assertEqual(len(rows), 2)
-        self.assertEqual(sum(bool(row.get("elsewhere")) for row in rows), 1)
+        self.assertTrue(all(row["elsewhere"] for row in rows))
+
+    def compose_project(self):
+        labels = {PROJECT: "shop", f"{PROJECT}.working_dir": "/srv/shop"}
+        self.docker.add_container(ident(1), "shop-web-1", labels=labels)
+        self.docker.add_network(
+            ident(2), "shop_default", age_hours=48, labels={PROJECT: "shop"}
+        )
+
+    def test_a_folded_note_about_another_daemon_still_makes_nothing(self):
+        self.thread("done", None)
+        self.compose_project()
+        self.note("done", elsewhere=True, project="shop", directory="/srv/shop")
+        for _ in range(2):
+            self.assertEqual(self.sweep()["errors"], [])
+            (name,) = taskdocker.load_state()["notes"]
+            self.assertTrue(name.startswith("use-"))
+        self.assertEqual(self.left()[:2], [1, 1])
+
+    def test_a_project_whose_names_are_unknown_does_not_stop_the_stage(self):
+        """Compose read its file from standard input, which is not ours."""
+        self.thread("done", None)
+        self.compose_project()
+        self.note("done", project="shop")
+        self.assertEqual(self.sweep()["errors"], [])
+        self.assertEqual(self.left()[:2], [1, 1])
 
     def test_a_build_in_another_builder_makes_no_image_here(self):
         home = self.tmp / "docker-home"
