@@ -98,3 +98,15 @@ sudo t3-maintenance cleanup --dry-run
 
 A dry run is read-only and is not evidence that deletion works. Positive
 deletion evidence comes from the controlled integration tests in the repository.
+
+## Heavy work on this host
+
+Agents, T3 Code and your tests share one machine. A test run that takes all its
+memory stops everyone's work.
+
+- Run this repository's tests with `scripts/run_tests.sh`. It caps memory and
+  CPU, runs test classes in parallel, and refuses to start when memory is short.
+- Put large test data under `/var/tmp`. `/tmp` is often tmpfs, so files there
+  use memory. Remove the data when you finish.
+- Cap other heavy commands the same way:
+  `systemd-run --scope -p MemoryMax=2G -p MemorySwapMax=0 -p CPUWeight=20 COMMAND`.

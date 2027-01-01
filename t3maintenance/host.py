@@ -1617,6 +1617,7 @@ def plan_cache_actions(
                     cfg,
                     tool=entry.get("tool"),
                     npx_keys=entry.get("npx_keys"),
+                    deep=over,
                 )
             except MaintenanceError as exc:
                 message = f"could not plan native cleanup for {key}: {exc}"
@@ -1639,6 +1640,7 @@ def plan_cache_actions(
                     "tool": command[0],
                     "tool_identity": caches.executable_identity(Path(command[0])),
                     "npx_keys": entry.get("npx_keys"),
+                    "deep": over,
                     "budget_mib": entry.get("budget_mib"),
                     "method": CACHE_METHODS[key],
                     "instance_token": entry.get("instance_token"),
@@ -1677,7 +1679,9 @@ def _cache_estimate(key: str, size_kib: int, budget_kib: int) -> int | None:
     return size_kib * KIB
 
 
-def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[str]:
+def _native_arguments(
+    key: str, path: Path, tool: str | None, npx_keys, deep: bool = False
+) -> list[str]:
     if key == "apt":
         if path != caches.APT_CACHE_PATH:
             raise MaintenanceError("APT cache is not at the system location")
@@ -1707,7 +1711,10 @@ def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[
         raise MaintenanceError(f"untrusted {key} executable: {tool}")
     tool = executable_path
     if key == "uv":
-        return [tool, "cache", "prune", "--cache-dir", str(path)]
+        # Over budget, drop every wheel that can be downloaded again and keep
+        # those built here. Installed environments hold their own links.
+        extra = ["--ci"] if deep else []
+        return [tool, "cache", "prune", *extra, "--cache-dir", str(path)]
     if key == "pip":
         return [tool, "cache", "purge", "--cache-dir", str(path)]
     if key == "pnpm":
@@ -1726,7 +1733,13 @@ def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[
 
 
 def native_cache_command(
-    key: str, path: Path, cfg: dict, *, tool: str | None = None, npx_keys=None
+    key: str,
+    path: Path,
+    cfg: dict,
+    *,
+    tool: str | None = None,
+    npx_keys=None,
+    deep: bool = False,
 ) -> list[str]:
     if key not in CACHE_METHODS or not path.is_absolute():
         raise MaintenanceError("native cache target is not verified")
@@ -1747,7 +1760,7 @@ def native_cache_command(
             or is_within(candidate, path)
         ):
             raise MaintenanceError(f"native cache overlaps excluded path rule {rule!r}")
-    return _native_arguments(key, path, tool, npx_keys)
+    return _native_arguments(key, path, tool, npx_keys, deep)
 
 
 def expected_cache_command(action: dict, cfg: dict) -> list[str]:
@@ -1758,6 +1771,7 @@ def expected_cache_command(action: dict, cfg: dict) -> list[str]:
         cfg,
         tool=action.get("tool"),
         npx_keys=action.get("npx_keys"),
+        deep=action.get("deep") is True,
     )
 
 

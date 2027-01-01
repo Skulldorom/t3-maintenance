@@ -22,6 +22,7 @@ from t3maintenance import (  # noqa: E402
     config,
     provenance,
     reporting,
+    resources,
 )
 from t3maintenance.util import (  # noqa: E402
     MaintenanceError,
@@ -425,6 +426,10 @@ def _launcher() -> str:
 
 def _service_units(cfg: dict | None = None) -> tuple[str, str]:
     timer_interval = interval(cfg)
+    limits = "".join(
+        f"{name}={value}\n"
+        for name, value in resources.unit_limits(cfg or _default_config())
+    )
     service = f"""[Unit]
 Description=T3 Code resource lifecycle maintenance
 
@@ -436,7 +441,8 @@ RuntimeDirectoryPreserve=yes
 ExecStart={install_bin() / "t3-maintenance"} monitor
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=45min
+{limits}TimeoutStartSec=45min
+TimeoutStopSec=2min
 StandardOutput=journal
 StandardError=journal
 """

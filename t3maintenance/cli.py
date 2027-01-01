@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -12,8 +13,10 @@ from . import (
     adoption,
     config,
     engine,
+    images,
     provenance,
     reporting,
+    resources,
     workspaces,
 )
 from .docker import DockerSession
@@ -49,6 +52,15 @@ def _parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("workspace")
     restore_parser.add_argument(
         "--apply", action="store_true", help="run the commands; default is a preview"
+    )
+    images_parser = sub.add_parser(
+        "images", help="show which task made each Docker image"
+    )
+    images_parser.add_argument(
+        "--retire", metavar="TAG", help="remove one image of finished tasks"
+    )
+    images_parser.add_argument(
+        "--apply", action="store_true", help="remove it; default is a preview"
     )
     stages_parser = sub.add_parser(
         "stages", help="show or change which stages run automatically"
@@ -109,6 +121,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+# These can read or write a lot. They run under the limits the service has.
+CONFINED_COMMANDS = {"audit", "cleanup", "images", "lifecycle", "monitor", "restore"}
+
+
 def _locked_release(args, cfg) -> dict:
     with reporting.maintenance_lock():
         registry = Registry.load()
@@ -160,6 +176,21 @@ def main(argv=None) -> int:
             _print(provenance.provenance_summary(prefix))
             return 0
         cfg = config.load_config()
+        if args.command in CONFINED_COMMANDS and argv is None:
+            resources.confine(
+                cfg, [sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]]
+            )
+            resources.handle_stop_signals()
+        if args.command == "images":
+            if args.apply and not args.retire:
+                raise MaintenanceError("--apply needs --retire TAG")
+            with reporting.maintenance_lock():
+                _print(
+                    images.retire(cfg, args.retire, apply=args.apply)
+                    if args.retire
+                    else images.report(cfg)
+                )
+            return 0
         if args.command == "status":
             with reporting.maintenance_lock():
                 _print(engine.status_report(cfg))
@@ -203,6 +234,8 @@ def main(argv=None) -> int:
             return 1 if report["errors"] else 0
         if args.command == "restore":
             with reporting.maintenance_lock():
+                if args.apply and (reason := resources.shortage(cfg)):
+                    raise MaintenanceError(f"restore must wait: {reason}")
                 report = workspaces.restore(Path(args.workspace), apply=args.apply)
             _print(report)
             return 0 if report["ok"] else 1

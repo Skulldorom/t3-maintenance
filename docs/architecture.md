@@ -36,6 +36,11 @@ measurement or daemon locality.
 | `t3maintenance/provenance.py` | Transparent Docker/Compose attribution wrappers, label/Compose override generation, optional sanitized event ledger and status. |
 | `t3maintenance/reporting.py` | Private state, atomic reports, lock, alert cooldown, maintenance state and service health. |
 | `t3maintenance/workspaces.py` | Reclaims reproducible files of finished workspaces and restores them. |
+| `t3maintenance/installs.py` | Checks npm and uv installs against their lockfile. |
+| `t3maintenance/content.py` | Compares an installed package tree with the public npm registry. |
+| `t3maintenance/duplicates.py` | Removes unused builds and copies of agent tools; lists uv Pythons. |
+| `t3maintenance/images.py` | Traces Docker images to the tasks that made them. |
+| `t3maintenance/resources.py` | Limits, load checks and orderly stopping. |
 | `t3maintenance/retirement.py` | Retires unused T3 runtimes and Playwright browsers under their installers' locks. |
 | `t3maintenance/engine.py` | Status, audit, planning, validation, staged execution, concurrency rechecks, reporting and monitoring. |
 | `t3maintenance/cli.py` | Command-line surface, including `attribution`. |

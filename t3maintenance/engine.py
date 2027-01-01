@@ -11,10 +11,12 @@ from pathlib import Path
 
 from . import (
     caches,
+    duplicates,
     host,
     lifecycle,
     provenance,
     reporting,
+    resources,
     retirement,
     storage,
     telemetry,
@@ -2029,6 +2031,7 @@ def status_report(cfg: dict, runner=None) -> dict:
             "min_free_gib": cfg["min_free_gib"],
         },
         "disk": _summary(disk),
+        "resources": resources.report(cfg),
         "pressure": storage.pressure_status(disk, cfg),
         "target": storage.target_status(disk, cfg),
         "docker": {
@@ -2925,6 +2928,10 @@ def cleanup(
         for action in list(report["planned"]):
             if action.get("status") != "planned":
                 continue
+            if resources.stopping():
+                action["status"] = "skipped"
+                action["reasons"] = ["stopped on request; the next run continues"]
+                continue
             stage = action["stage"]
             if pressure_mode and target["reached"]:
                 action["status"] = "skipped"
@@ -3663,7 +3670,12 @@ def monitor(cfg: dict, runner=None, use_lock: bool = True) -> int:
 
 
 LIFECYCLE_NOTE = "handled by the lifecycle sweep; see `t3-maintenance lifecycle`"
-LIFECYCLE_STAGES = ("workspace-artifacts", "runtime-versions", "browser-caches")
+LIFECYCLE_STAGES = (
+    "workspace-artifacts",
+    "runtime-versions",
+    "redundant-tools",
+    "browser-caches",
+)
 
 
 def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
@@ -3672,6 +3684,7 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
     passes = {
         "workspace-artifacts": lambda on: workspaces.sweep(cfg, runner, apply=on),
         "runtime-versions": lambda on: retirement.runtimes(cfg, apply=on),
+        "redundant-tools": lambda on: duplicates.sweep(cfg, runner, apply=on),
         # Last, because evicting workspaces can remove the last browser user.
         "browser-caches": lambda on: retirement.browsers(cfg, apply=on),
     }
@@ -3679,8 +3692,10 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
         if apply and not cfg["automatic_stages"][stage]:
             continue
         try:
+            if apply:
+                resources.check_stop()
             result = passes[stage](apply)
-        except (MaintenanceError, OSError, ValueError) as exc:
+        except Exception as exc:  # one broken stage must not stop the others
             report["errors"].append(f"{stage}: {exc}")
             continue
         report["stages"][stage] = {"enabled": cfg["automatic_stages"][stage], **result}
@@ -3747,6 +3762,19 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     if not disk.get("complete"):
         errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
 
+    if policy["capacity_policy"]:
+        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
+        # an achievable target while retaining a gap between trigger and recovery.
+        cfg = {
+            **cfg,
+            "cleanup_threshold": 85,
+            "critical_threshold": 90,
+            "target_threshold": 82,
+            "_capacity_policy": True,
+        }
+
+    memory = resources.report(cfg)
+
     swept = None
     if not lock_error and not (
         lifecycle_enabled(cfg) and cfg["automatic_stages"][workspaces.STAGE]
@@ -3762,18 +3790,12 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         >= state.get("last_lifecycle", 0) + policy["lifecycle_interval_minutes"] * 60
     ):
         state["last_lifecycle"] = now
-        swept, disk = _run_lifecycle(cfg, runner, disk, errors)
-
-    if policy["capacity_policy"]:
-        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
-        # an achievable target while retaining a gap between trigger and recovery.
-        cfg = {
-            **cfg,
-            "cleanup_threshold": 85,
-            "critical_threshold": 90,
-            "target_threshold": 82,
-            "_capacity_policy": True,
-        }
+        sweep_cfg = cfg
+        if storage.pressure_status(disk, cfg)["active"]:
+            # Free what is known to be safe first. Downloads can wait.
+            calm = {**cfg["workspaces"], "compare_with_registry": False}
+            sweep_cfg = {**cfg, "workspaces": calm, "_comparison_paused": True}
+        swept, disk = _run_lifecycle(sweep_cfg, runner, disk, errors)
 
     pressure = storage.pressure_status(disk, cfg)
     previous_attempt = state.get("attempt") or {}
@@ -3933,6 +3955,21 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
 
     pressure = storage.pressure_status(disk, cfg)
     recovery_pending = bool(recovery_pending or pressure["active"])
+    # Last, and only with space to spare: freeing space must never wait for it.
+    resumed = None
+    if (
+        not lock_error
+        and not pressure["active"]
+        and not resources.stopping()
+        and lifecycle_enabled(cfg)
+        and cfg["automatic_stages"][workspaces.STAGE]
+    ):
+        try:
+            resumed = workspaces.resume(cfg, runner)
+        except (MaintenanceError, OSError, ValueError) as exc:
+            errors.append(f"resumed tasks could not be checked: {exc}")
+        else:
+            errors.extend(resumed["errors"][:4])
     available = storage.filesystem_available(disk)
     # Compare the same worst filesystem over consecutive samples.
     filesystem = min(available, key=available.get) if available else None
@@ -3967,6 +4004,8 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         conditions.append("unexplained-growth")
     if any(budget["over_budget"] for budget in budgets.values()):
         conditions.append("storage-budget-exceeded")
+    if memory.get("tmpfs_high"):
+        conditions.append("memory-held-by-tmpfs")
     if errors:
         conditions.append("maintenance-error")
     alert = state.get("alert") or {}
@@ -3997,6 +4036,7 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         "sweep": reason,
         "level": pressure.get("level"),
         "lifecycle": swept,
+        "resumed": resumed["restored"] if resumed else [],
         "net_available_delta_kib": result.get("reclaimed_kib") if result else None,
         "budgets_over": [
             name for name, budget in budgets.items() if budget["over_budget"]
@@ -4032,10 +4072,12 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
             except (MaintenanceError, OSError) as alert_exc:
                 errors.append(str(alert_exc))
 
-    reclaimed = bool(swept and swept["removed"])
+    reclaimed = bool(swept and swept["removed"] or resumed and resumed["restored"])
     if transition or reminder or reclaimed or reason == "attempted" or errors:
         event["errors"] = [str(error)[:240] for error in errors[:4]]
         print(json.dumps(event, separators=(",", ":")), flush=True)
+    if resources.stopping():
+        errors.append("stopped on request")
     return (
         1 if errors or execution in {"blocked", "measurement-failed", "failed"} else 0
     )

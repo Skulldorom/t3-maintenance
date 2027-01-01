@@ -19,10 +19,13 @@ from unittest import mock
 from test_maintenance import BaseCase, make_disk, proc
 
 from t3maintenance import (
+    caches,
     config,
+    content,
     engine,
     host,
     installs,
+    resources,
     retirement,
     telemetry,
     workspaces,
@@ -71,6 +74,15 @@ class WorkspaceCase(BaseCase):
             if os.environ.get("T3_MAINT_REQUIRE_PROCESS_TABLE") == "1":
                 self.fail("the process table is not readable")
             self.skipTest("needs a readable process table; run as root")
+        # Nothing here may reach the network or depend on the host's load.
+        for target, name, value in (
+            (content, "download", mock.Mock(side_effect=OSError("offline"))),
+            (resources, "shortage", mock.Mock(return_value=None)),
+            (caches, "resolve_tool", lambda name: name),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.mounts = []
         self.docker_ok = True
         self.hook = None
@@ -375,7 +387,7 @@ class ReproducibilityTests(WorkspaceCase):
 
     def test_missing_lockfile(self):
         (self.path / "package-lock.json").unlink()
-        self.assertKept(self.modules, "no npm or uv lockfile")
+        self.assertKept(self.modules, "no lockfile or requirements")
 
     def test_uncommitted_lockfile_or_manifest(self):
         (self.path / "package.json").write_text('{"dependencies": {"new": "1"}}')
@@ -594,7 +606,7 @@ class ReproducibilityTests(WorkspaceCase):
         other.mkdir()
         (self.path / ".gitignore").write_text("venv\nnode_modules\n")
         self.cfg["exclusions"]["paths"] = [str(self.modules)]
-        self.assertKept(other, "only an environment named .venv")
+        self.assertKept(other, "no lockfile or requirements")
 
     def test_original_work_in_an_ignored_build_directory(self):
         self.cfg["exclusions"]["paths"] = [str(self.modules)]
