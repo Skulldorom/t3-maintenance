@@ -32,6 +32,19 @@ pruning stays off unless explicitly configured.
 
 Version 1 is preserved as tag [`v0.1.0`](https://github.com/Skulldorom/t3-maintenance/tree/v0.1.0).
 
+## What changed in 0.8.0
+
+- **Commands for another Docker host** are recognised. The wrapper asks Docker
+  where `--host`, `--context`, `DOCKER_HOST`, `DOCKER_CONTEXT` or the current
+  context lead, and notices forwarded sockets and other Buildx builders. Such
+  commands run unchanged and prove nothing about who made local resources.
+  Cleanup already ran only on the verified local daemon. The check for container
+  mounts now does too.
+- **Health and goals are separate.** `status` and `audit` show the thresholds the
+  monitor acts on. `monitoring.goal_used_gib` reports the distance to an
+  optimisation goal and never raises an alert.
+- An approval lists each resource once.
+
 ## What changed in 0.7.0
 
 - **Finished tasks leave nothing in Docker.** The `task-docker` stage removes the

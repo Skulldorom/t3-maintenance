@@ -171,6 +171,10 @@ def _absorb_notes(state: dict) -> list[Path]:
     for row in notes.values():
         row["live"] = False
         row.setdefault("end", iso())
+    for name, row in list(notes.items()):
+        # By then, every resource of that time has been looked up in the history.
+        if row.get("elsewhere") and _older(row["end"], days=1):
+            _fold(notes, name, row)
     for path in sorted(notes_dir().glob("*.json")):
         try:
             live = _is_running(path)
@@ -201,13 +205,22 @@ def _absorb_notes(state: dict) -> list[Path]:
                 not row.get("makes")
                 and not row.get("project")
                 and not row.get("builds")
+                and not row.get("elsewhere")
             ):
-                # Keep one entry for a command that is repeated.
-                text = json.dumps([task, sorted(row.get("uses") or [])])
-                identity = "use-" + hashlib.sha256(text.encode()).hexdigest()[:24]
-                notes.pop(path.stem, None)
+                _fold(notes, identity, row)
+                continue
         notes[identity] = row
     return done
+
+
+def _fold(notes: dict, name: str, row: dict) -> None:
+    """Keep one entry, the latest, for a command that only uses and is repeated."""
+    notes.pop(name, None)
+    used = [row["task"], sorted(row.get("uses") or [])]
+    used += [row.get(key) for key in ("project", "builds") if row.get(key)]
+    identity = "use-" + hashlib.sha256(json.dumps(used).encode()).hexdigest()[:24]
+    if identity not in notes or notes[identity]["end"] <= row["end"]:
+        notes[identity] = row
 
 
 def _older(value, **span) -> bool:
@@ -529,6 +542,8 @@ def _from_notes(row: Resource, state: dict) -> None:
         if _spelled(row, entry.get("copies") or []) and row.kind == "image":
             row.suspects[task] = "made by hand, so nothing can build it again"
             continue
+        if entry.get("elsewhere"):
+            continue  # It made nothing here, or that could not be shown.
         # A build names its image, so its time does not matter. One without a
         # name is known by its id alone.
         if row.kind == "image" and entry.get("image") == row.identity:
@@ -546,13 +561,14 @@ def _from_notes(row: Resource, state: dict) -> None:
             row, parse_timestamp(entry["at"]), parse_timestamp(entry["end"])
         ):
             continue
-        named = _all_named(row, entry.get("makes") or {})
+        makes = entry.get("makes") or {}
+        named, made = _all_named(row, makes), makes.get(row.kind) or []
         if row.project and row.kind != "image":
             named = row.project == entry.get("project")
             if row.kind == "container":
                 named = named and _same_folder(row, entry.get("directory"))
             else:
-                named = named and row.names[0] in (entry["makes"].get(row.kind) or [])
+                named = named and row.names[0] in made
         if named:
             row.made_by(task, "its Docker command made this")
             row.provisional |= not entry.get("timed")
@@ -593,6 +609,7 @@ def _time_notes(view: View) -> None:
         if not row["live"]
         and not row.get("timed")
         and (row.get("makes") or row.get("project"))
+        and not row.get("elsewhere")
     ]
     if not waiting:
         return
@@ -726,12 +743,27 @@ def _ask_history(view: View) -> None:
                 "AND COALESCE(json_extract(payload_json, '$.completedAt'), '9') >= ?",
                 (end, start, end),
             ).fetchall()
-            _judge(row, [(task, _text(text)) for task, text in found])
+            elsewhere = {
+                note["task"]
+                for note in view.state["notes"].values()
+                if note.get("elsewhere")
+                and parse_timestamp(note["at"]) <= row.created + slack
+                and row.created <= (parse_timestamp(note.get("end")) or utcnow())
+            }
+            _judge(row, [(task, _text(text)) for task, text in found], elsewhere)
 
 
-def _judge(row: Resource, found: list[tuple[str, str]]) -> None:
-    """Sort the tasks that ran something when this resource appeared."""
+def _judge(row: Resource, found: list[tuple[str, str]], elsewhere=()) -> None:
+    """Sort the tasks that ran something when this resource appeared.
+
+    Tasks in ``elsewhere`` were working on another daemon at the time, which
+    the text of their commands does not always show.
+    """
     calls = [(task, text, dockercli.commands(text)) for task, text in found]
+    for task, _text_, commands in calls:
+        if task in elsewhere:
+            for command in commands:
+                command.happened_elsewhere()
     if row.kind == "image":
         for task, _text_, commands in calls:
             if any(
@@ -1350,7 +1382,9 @@ def choose(
                     for row in view.of("volume")
                     if row.status == "approve" and users & set(row.containers)
                 ]
-            chosen += [row for row in found if row not in chosen]
+            for row in found:
+                if row not in chosen:
+                    chosen.append(row)
         if any(row.key is None for row in chosen):
             raise MaintenanceError("Docker gave no creation time for one of these")
         if apply:

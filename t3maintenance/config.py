@@ -33,6 +33,8 @@ DEFAULT_CONFIG = {
         "idle_used_gib": 0,
         "normal_used_gib": 0,
         "critical_used_gib": 0,
+        # An optimisation goal, only ever reported. Zero leaves it out.
+        "goal_used_gib": 0,
     },
     # Reproducible files of finished work, reclaimed whatever the disk usage.
     "workspaces": {
@@ -448,7 +450,8 @@ def validate_config(raw) -> tuple[dict, list[str]]:
     )
     _require_bool(monitor["capacity_policy"], "monitoring.capacity_policy")
     used_keys = ("idle_used_gib", "normal_used_gib", "critical_used_gib")
-    for key in set(monitor) - {"capacity_policy", *used_keys}:
+    _require_int(monitor["goal_used_gib"], "monitoring.goal_used_gib", 0, 1000000)
+    for key in set(monitor) - {"capacity_policy", "goal_used_gib", *used_keys}:
         _require_int(monitor[key], f"monitoring.{key}", 1, 1000000)
     used = [
         _require_int(monitor[key], f"monitoring.{key}", 0, 1000000) for key in used_keys

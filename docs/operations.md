@@ -87,6 +87,46 @@ are inventory/report-only even when requested. Defaults: cleanup 70%, critical
 85%, target 60%, min free 3 GiB, interval 5m, grace 30m, stopped containers,
 volumes and networks 1h, images 24h, BuildKit 2 GiB (normal retention 24h).
 
+## Upgrading a dedicated host to 0.8.0
+
+Install as before. Nothing new has to be enabled. Look at two things:
+
+- `status` and `audit` now show the thresholds the monitor acts on, and with
+  `monitoring.goal_used_gib` the distance to an optimisation goal. Set the
+  [used-space levels](storage-management.md#used-space-targets) to what the host
+  really retains.
+- Commands for another Docker host no longer count as evidence, see
+  [safety](safety.md#commands-for-another-docker-host).
+
+Before a rollback to 0.7.0, remove `monitoring.goal_used_gib` from `config.json`,
+or let `rollback.sh` restore the older file.
+
+## Resetting Docker's storage
+
+Docker can keep a few hundred MiB in `/var/lib/docker` and `/var/lib/containerd`
+after every container, image and volume is gone: databases that never shrink, and
+layers whose lease a crashed or foreign daemon left behind. This is not garbage of
+tasks, so T3 Maintenance reports it and never removes it. `sudo ctr -n moby leases
+ls` shows what holds layers. Integration tests must start their own containerd, as
+the ones in this repository do, or they leave such leases on the host.
+
+Stopping Docker and letting it start with empty folders is the supported way to
+take the space back. It deletes **everything** in Docker, so do it only when
+`docker ps -a`, `docker images -a` and `docker volume ls` are empty and no task
+uses Docker. `/var/lib/containerd` can also serve other programs, such as
+Kubernetes: `sudo ctr namespaces ls` must list only `moby` and `moby_history`.
+
+1. Stop `t3-maintenance.timer`. Hold both locks for as long as it takes, so that
+   neither a cleanup nor a wrapped Docker command starts in between, with
+   `cd /opt/t3-maintenance` and then
+   `flock maintenance.lock flock state/task-docker.lock sh reset.sh`.
+   A wrapped command waits ten seconds and then fails, as Docker is down.
+2. Stop `docker.socket`, `docker` and `containerd`.
+3. Move both folders aside on the same disk. Create `/var/lib/docker` again (mode
+   710) and copy `engine-id` into it, so that records about this daemon stay valid.
+4. Start `containerd` and `docker`, then run, build and remove something.
+5. Delete the old folders only now, and start the timer.
+
 ## Upgrading a dedicated host to 0.7.0
 
 Install as before, then:

@@ -725,7 +725,11 @@ def warnings_for(ctx: Context, disk: dict) -> list[str]:
     cfg = ctx.cfg
     warnings = []
     pressure = storage.pressure_status(disk, cfg)
-    if pressure["critical"]:
+    if pressure["level"] == "critical":
+        warnings.append(
+            f"CRITICAL: more than {cfg['monitoring']['critical_used_gib']} GiB is used"
+        )
+    elif pressure["critical"]:
         warnings.append(
             f"CRITICAL: disk usage {disk.get('percent')}% is at or above the "
             f"{cfg['critical_threshold']}% critical threshold"
@@ -2008,6 +2012,7 @@ def _mark_record_absent(store, action: dict) -> None:
 
 
 def status_report(cfg: dict, runner=None) -> dict:
+    cfg = storage.monitor_policy(cfg)
     ctx = Context.build(cfg, runner)
     disk = ctx.measure()
     store, scan = _scan_and_observe(
@@ -2035,6 +2040,7 @@ def status_report(cfg: dict, runner=None) -> dict:
         "resources": resources.report(cfg),
         "pressure": storage.pressure_status(disk, cfg),
         "target": storage.target_status(disk, cfg),
+        "goal": storage.goal_status(disk, cfg),
         "docker": {
             "ok": inv.ok if inv else False,
             "error": inv.error if inv else "; ".join(ctx.session.errors),
@@ -2093,6 +2099,7 @@ def status_report(cfg: dict, runner=None) -> dict:
 
 
 def audit_report(cfg: dict, runner=None) -> dict:
+    cfg = storage.monitor_policy(cfg)
     ctx = Context.build(cfg, runner)
     disk = ctx.measure()
     store, scan = _scan_and_observe(
@@ -2130,6 +2137,7 @@ def audit_report(cfg: dict, runner=None) -> dict:
         "disk": _summary(disk),
         "pressure": storage.pressure_status(disk, cfg),
         "target": storage.target_status(disk, cfg),
+        "goal": storage.goal_status(disk, cfg),
         "docker": {
             "endpoint": ctx.session.status(),
             "inventory": inv.to_dict() if inv else None,
@@ -3778,17 +3786,7 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
     if not disk.get("complete"):
         errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
 
-    if policy["capacity_policy"]:
-        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
-        # an achievable target while retaining a gap between trigger and recovery.
-        cfg = {
-            **cfg,
-            "cleanup_threshold": 85,
-            "critical_threshold": 90,
-            "target_threshold": 82,
-            "_capacity_policy": True,
-        }
-
+    cfg = storage.monitor_policy(cfg)
     memory = resources.report(cfg)
 
     swept = None

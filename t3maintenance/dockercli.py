@@ -54,6 +54,21 @@ _HEREDOC = re.compile(
 )
 
 
+# Words that send Docker commands to another daemon than the usual local one.
+# An unusual socket counts too, since it can be a forwarded one. So does every
+# mention of these variables that neither reads them nor sets them to a default.
+_LOCAL = r"unix://(?:/var)?/run/docker\.sock"
+_END = r"(?:[\s;&|)]|$)"
+_ELSEWHERE = re.compile(
+    rf"(?<![$\w{{])DOCKER_HOST\b(?!=(['\"]?)(?:{_LOCAL})?\1{_END})"
+    rf"|(?<![$\w{{])DOCKER_CONTEXT\b(?!=(['\"]?)(?:default)?\2{_END})"
+    rf"|(?<![$\w{{])BUILDX_BUILDER\b(?!=(['\"]?)(?:default)?\3{_END})"
+    r"|(?<![$\w{])DOCKER_CONFIG\b|\bdocker-machine\b"
+    rf"|\b(?:context|buildx)\s+use\s+(?!default{_END})"
+    rf"|\bbuildx\s+create\b|\s--builder[=\s]\s*(?!default{_END})"
+)
+
+
 @dataclass
 class Command:
     verb: str
@@ -71,6 +86,12 @@ class Command:
             self.makes.setdefault(kind, set()).add(name)
             self.uses.add(name)
 
+    def happened_elsewhere(self) -> None:
+        """Another daemon ran it, so it shows nothing about who made what here."""
+        self.makes, self.tags = {}, set()
+        self.builds = self.compose = False
+        self.project = None
+
 
 @lru_cache(maxsize=4096)
 def image_name(name: str) -> str:
@@ -81,11 +102,36 @@ def image_name(name: str) -> str:
     return name if ":" in name.rpartition("/")[2] else f"{name}:latest"
 
 
-def skip_globals(words: list[str], values: set[str] = GLOBAL_VALUES) -> int:
-    index = 0
+def global_options(
+    words: list[str], values: set[str] = GLOBAL_VALUES
+) -> tuple[int, list[tuple[str, str]]]:
+    """Where the command begins, and the options with a value before it.
+
+    Reads what Docker accepts: ``-H x``, ``-Hx``, ``-H=x``, ``-DHx``, ``--host=x``.
+    """
+    index, found = 0, []
     while index < len(words) and words[index].startswith("-"):
-        index += 2 if words[index] in values else 1
-    return index
+        word = words[index]
+        index += 1
+        if word.startswith("--"):
+            name, attached, value = word.partition("=")
+            if name not in values:
+                continue
+        else:
+            at = next((i for i in range(1, len(word)) if f"-{word[i]}" in values), 0)
+            if not at:
+                continue
+            name, attached = f"-{word[at]}", word[at + 1 :]
+            value = attached.removeprefix("=")
+        if not attached:
+            value = words[index] if index < len(words) else ""
+            index += 1
+        found.append((name, value))
+    return index, found
+
+
+def skip_globals(words: list[str], values: set[str] = GLOBAL_VALUES) -> int:
+    return global_options(words, values)[0]
 
 
 def _options(
@@ -171,19 +217,18 @@ def _build(command: Command, words: list[str]) -> None:
 def parse(words: list[str]) -> Command | None:
     """The arguments behind ``docker``; None when it makes and uses nothing."""
     index = skip_globals(words)
-    command = _parse(words[index:])
-    if command and _is_remote(words[:index]):
-        command.makes = {}  # On another host, so it made nothing here.
-    return command
+    return _parse(words[index:])
 
 
-def _is_remote(options: list[str]) -> bool:
-    for index, option in enumerate(options):
-        name, equals, value = option.partition("=")
-        if name in {"-H", "--host", "-c", "--context"}:
-            value = value if equals else (options[index + 1 : index + 2] or [""])[0]
-            if value != "default" and not value.startswith("unix://"):
-                return True
+def _is_remote(words: list[str]) -> bool:
+    """Whether the options behind ``docker`` select another daemon."""
+    for name, value in global_options(words)[1]:
+        if name in {"-H", "--host"} and not re.fullmatch(_LOCAL, value):
+            return True
+        if name in {"-c", "--context"} and value != "default":
+            return True
+        if name == "--config":  # It may hold another current context.
+            return True
     return False
 
 
@@ -251,11 +296,9 @@ def _compose(words: list[str]) -> Command | None:
 
 
 def compose_project(options: list[str]) -> str | None:
-    for index, option in enumerate(options):
-        if option in {"-p", "--project-name"} and index + 1 < len(options):
-            return options[index + 1]
-        if option.startswith("--project-name="):
-            return option.partition("=")[2]
+    for name, value in global_options(options, COMPOSE_VALUES)[1]:
+        if name in {"-p", "--project-name"}:
+            return value
     return None
 
 
@@ -283,8 +326,16 @@ def _segments(text: str) -> list[list[str]]:
     return [words for words in found if words]
 
 
-def commands(text: str, depth: int = 0) -> list[Command]:
+def commands(text: str) -> list[Command]:
     """The Docker commands a shell text runs. What is unclear is left out."""
+    result = _commands(text, 0)
+    if _ELSEWHERE.search(text):
+        for command in result:
+            command.happened_elsewhere()
+    return result
+
+
+def _commands(text: str, depth: int) -> list[Command]:
     if depth > 3 or "docker" not in text:
         return []
     text = _HEREDOC.sub(r"\3\n", text).replace("\\\n", " ")
@@ -306,7 +357,7 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                     None,
                 )
                 if script:
-                    result += commands(words[script], depth + 1)
+                    result += _commands(words[script], depth + 1)
                 break
             if base in {"docker", "docker-compose"}:
                 rest = words[index + 1 :]
@@ -317,6 +368,8 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                     for name in words[:index]:
                         if name.startswith("COMPOSE_PROJECT_NAME="):
                             command.project = command.project or name.partition("=")[2]
+                    if _is_remote(rest):
+                        command.happened_elsewhere()
                     result.append(command)
                 break
             if not (
@@ -328,7 +381,7 @@ def commands(text: str, depth: int = 0) -> list[Command]:
                 break
         for word in words:
             if "$(" in word:  # A command inside double quotes.
-                result += commands(
+                result += _commands(
                     word.partition("$(")[2].rpartition(")")[0], depth + 1
                 )
     return result
