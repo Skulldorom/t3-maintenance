@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from pathlib import Path
 
 from .util import MaintenanceError, atomic_write_json, load_json, utcnow
@@ -18,6 +19,15 @@ DEFAULT_CONFIG = {
     "target_threshold": 60,
     "min_free_gib": 3.0,
     "maintenance_interval_minutes": 5,
+    "monitoring": {
+        "capacity_policy": True,
+        "sample_interval_minutes": 180,
+        "retry_initial_minutes": 30,
+        "retry_max_minutes": 240,
+        "workspace_artifacts_mib": 3072,
+        "download_caches_mib": 1536,
+        "growth_alert_mib": 1024,
+    },
     "automatic_cleanup": False,
     "lifecycle_dry_run": True,
     "automatic_stages": {
@@ -112,6 +122,7 @@ DEFAULT_CONFIG = {
         "paths": [],
     },
     "docker": {
+        "recovery_registries": [],
         "allowed_endpoints": [
             "unix:///var/run/docker.sock",
             "unix:///run/docker.sock",
@@ -389,6 +400,16 @@ def validate_config(raw) -> tuple[dict, list[str]]:
     _require_int(cfg["recent_protection_hours"], "recent_protection_hours", 0, 8760)
     _require_int(cfg["retired_task_grace_hours"], "retired_task_grace_hours", 0, 8760)
 
+    monitor = _merge_nested(
+        DEFAULT_CONFIG["monitoring"], cfg["monitoring"], "monitoring"
+    )
+    _require_bool(monitor["capacity_policy"], "monitoring.capacity_policy")
+    for key in set(monitor) - {"capacity_policy"}:
+        _require_int(monitor[key], f"monitoring.{key}", 1, 1000000)
+    if monitor["retry_initial_minutes"] > monitor["retry_max_minutes"]:
+        raise MaintenanceError("monitoring initial retry must not exceed the maximum")
+    cfg["monitoring"] = monitor
+
     stages = _require_object(cfg["automatic_stages"], "automatic_stages")
     unknown_stages = set(stages) - set(AUTOMATIC_STAGE_KEYS)
     if unknown_stages:
@@ -521,6 +542,17 @@ def validate_config(raw) -> tuple[dict, list[str]]:
                 "docker.allowed_endpoints contains unsafe characters"
             )
         normalized.append(endpoint)
+    registries = _validate_string_list(
+        docker["recovery_registries"], "docker.recovery_registries"
+    )
+    if any(
+        not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[.][a-z0-9.-]+(?::[0-9]{1,5})?", name)
+        for name in registries
+    ):
+        raise MaintenanceError(
+            "docker.recovery_registries requires explicit registry hostnames"
+        )
+    docker["recovery_registries"] = registries
     docker["allowed_endpoints"] = normalized
     cfg["docker"] = docker
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config
+from . import config, telemetry
 from .util import (
     MaintenanceError,
     assert_no_symlink_ancestors,
@@ -29,6 +30,38 @@ def report_path(kind: str) -> Path:
 def write_report(kind: str, payload: dict) -> Path:
     target = report_path(kind)
     ensure_private_dir(target.parent)
+    # Two fixed files, at most 4 MiB each. Keep the outcome and counters even
+    # when individual resource details exceed the on-disk budget.
+    if len(json.dumps(payload, indent=2, sort_keys=True).encode()) >= 4 * 1024**2:
+        essentials = (
+            "generated_at",
+            "result",
+            "command_result",
+            "recovery_result",
+            "disk_before",
+            "disk_after",
+            "reclaimed_kib",
+            "target_reached",
+            "available_delta_by_filesystem_kib",
+        )
+        payload = {
+            **{key: payload[key] for key in essentials if key in payload},
+            "details_truncated": True,
+            "counts": {
+                key: len(payload.get(key) or [])
+                for key in (
+                    "actions",
+                    "planned",
+                    "executed",
+                    "failed",
+                    "skipped",
+                    "failures",
+                )
+            },
+            "failures": [
+                str(error)[:512] for error in payload.get("failures", [])[:16]
+            ],
+        }
     atomic_write_json(target, payload, mode=0o600)
     return target
 
@@ -113,8 +146,11 @@ def critical_warning_due(cfg: dict) -> bool:
         try:
             ensure_private_dir(path.parent)
             atomic_write_json(path, {"last_critical_at": iso(now)}, mode=0o600)
-        except MaintenanceError:
-            pass
+        except (MaintenanceError, OSError) as exc:
+            print(
+                f"t3-maintenance: could not persist critical cooldown: {exc}",
+                file=__import__("sys").stderr,
+            )
         return True
     return False
 
@@ -148,7 +184,7 @@ def record_maintenance_result(payload: dict, *, successful: bool | None = None) 
         existing = read_maintenance_state()
         now = iso(utcnow())
         if not existing.get("ok", True):
-            existing = {}
+            raise MaintenanceError(existing["error"])
         record = {
             "schema": 1,
             "last_attempt": {
@@ -165,22 +201,24 @@ def record_maintenance_result(payload: dict, *, successful: bool | None = None) 
             record["last_success"] = existing["last_success"]
         is_success = successful
         if is_success is None:
-            is_success = payload.get("result") in {
-                "ok",
-                "skipped",
-                "disabled",
-                "dry-run",
-            } and not payload.get("failures")
+            is_success = (
+                payload.get("recovery_result") == "target-met"
+                and payload.get("result") == "ok"
+                and not payload.get("failures")
+            )
         if is_success:
             record["last_success"] = {
                 "at": now,
                 "result": payload.get("result"),
+                "recovery_result": payload.get("recovery_result"),
                 "reclaimed_kib": payload.get("reclaimed_kib", 0),
                 "host_mode": payload.get("host_mode"),
             }
         atomic_write_json(maintenance_state_path(), record, mode=0o600)
-    except MaintenanceError:
-        pass
+    except (MaintenanceError, OSError) as exc:
+        payload.setdefault("reporting_errors", []).append(
+            f"could not persist maintenance result: {exc}"
+        )
 
 
 def service_health() -> dict:
@@ -218,7 +256,42 @@ def service_health() -> dict:
         result[key] = value[-1].strip() if value else None
         if proc.returncode not in (0, 3):  # systemd is-active returns 3 when inactive
             result["errors"].append(f"{key}: {failure(proc)}")
-    result["healthy"] = result.get("timer_active") == "active" and result.get(
+    result["scheduler_healthy"] = result.get("timer_active") == "active" and result.get(
         "timer_enabled"
     ) in {"enabled", "static"}
+    try:
+        monitor = telemetry.load_state()
+        heartbeat = monitor.get("heartbeat_at")
+        state = read_maintenance_state()
+        recovery = state.get("last_success") or {}
+        result.update(
+            heartbeat_at=heartbeat,
+            execution=monitor.get("execution"),
+            last_sweep_execution=(monitor.get("attempt") or {}).get("execution"),
+            recovery=monitor.get("recovery"),
+            pressure_unresolved=monitor.get("recovery_pending"),
+            automatic_policy=monitor.get("policy"),
+            allocation=monitor.get("allocation"),
+            aggregate_budgets=monitor.get("budgets"),
+            last_recovery=recovery
+            if recovery.get("recovery_result") == "target-met"
+            else None,
+            stalled=(
+                int(utcnow().timestamp()) - heartbeat > 15 * 60
+                if type(heartbeat) is int
+                else None
+            ),
+        )
+        if not state.get("ok", True):
+            result["errors"].append(state["error"])
+    except (MaintenanceError, OSError, ValueError) as exc:
+        result["errors"].append(f"monitor health unavailable: {exc}")
+    result["healthy"] = (
+        result["scheduler_healthy"]
+        and result["service_active"] != "failed"
+        and result.get("execution") not in {"failed", "blocked", "measurement-failed"}
+        and result.get("last_sweep_execution") not in {"failed", "in-progress"}
+        and result.get("stalled") is False
+        and not result["errors"]
+    )
     return result

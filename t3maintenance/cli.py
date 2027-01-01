@@ -187,7 +187,12 @@ def main(argv=None) -> int:
                 force=args.force,
             )
             _print(report)
-            if report.get("result") in {"ok", "dry-run", "skipped", "disabled"}:
+            if not report.get("reporting_errors") and report.get("result") in {
+                "ok",
+                "dry-run",
+                "skipped",
+                "disabled",
+            }:
                 return 0
             return 1
         if args.command == "adopt":

@@ -430,6 +430,9 @@ Description=T3 Code resource lifecycle maintenance
 
 [Service]
 Type=oneshot
+RuntimeDirectory=t3-maintenance
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart={install_bin() / "t3-maintenance"} monitor
 Nice=10
 IOSchedulingClass=idle

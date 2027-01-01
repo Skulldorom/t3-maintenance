@@ -1296,6 +1296,13 @@ def _decide_cache(
     """Set the enforcement class, eligibility and reasons on one cache entry."""
     key = entry.get("key")
     method = CACHE_METHODS.get(key)
+    aggregate_apt = bool(
+        key == "apt"
+        and cfg.get("_aggregate_cache_pressure")
+        and (entry.get("size_kib") or 0) > 16 * 1024
+    )
+    if aggregate_apt:
+        entry["over_budget"] = True
     over = entry["over_budget"]
     entry["cleanup_eligible"] = False
     entry["cleanup_reasons"] = reasons = []
@@ -1563,7 +1570,13 @@ def _entries_cleanup_plan(
 
 
 def plan_cache_actions(
-    cache_data: dict, cfg: dict, runner=None, *, critical: bool = False, now=None
+    cache_data: dict,
+    cfg: dict,
+    runner=None,
+    *,
+    critical: bool = False,
+    now=None,
+    errors: list[str] | None = None,
 ) -> list[dict]:
     now_ts = (now or utcnow()).timestamp()
     actions = []
@@ -1590,7 +1603,11 @@ def plan_cache_actions(
                     tool=entry.get("tool"),
                     npx_keys=entry.get("npx_keys"),
                 )
-            except MaintenanceError:
+            except MaintenanceError as exc:
+                message = f"could not plan native cleanup for {key}: {exc}"
+                if errors is None:
+                    raise MaintenanceError(message) from exc
+                errors.append(message)
                 continue
             actions.append(
                 {
@@ -1653,7 +1670,20 @@ def _native_arguments(key: str, path: Path, tool: str | None, npx_keys) -> list[
         executable = caches.resolve_tool(tool)
         if not executable or Path(tool).name != "apt-get":
             raise MaintenanceError("untrusted apt-get executable")
-        return [executable, "clean"]
+        return [
+            executable,
+            "-o",
+            f"Dir::Cache::archives={path}",
+            "-o",
+            "Debug::NoLocking=false",
+            "-o",
+            "Dir::State::lists=",
+            "-o",
+            "Dir::Cache::pkgcache=",
+            "-o",
+            "Dir::Cache::srcpkgcache=",
+            "clean",
+        ]
     executable = {"npx": "npm"}.get(key, key)
     tool = tool or executable
     names = {executable, "pip3"} if key == "pip" else {executable}

@@ -6,6 +6,15 @@
   "target_threshold": 60,
   "min_free_gib": 3.0,
   "maintenance_interval_minutes": 5,
+  "monitoring": {
+    "capacity_policy": true,
+    "sample_interval_minutes": 180,
+    "retry_initial_minutes": 30,
+    "retry_max_minutes": 240,
+    "workspace_artifacts_mib": 3072,
+    "download_caches_mib": 1536,
+    "growth_alert_mib": 1024
+  },
   "automatic_cleanup": false,
   "lifecycle_dry_run": true,
   "automatic_stages": {
@@ -100,7 +109,8 @@
     "allowed_endpoints": [
       "unix:///var/run/docker.sock",
       "unix:///run/docker.sock"
-    ]
+    ],
+    "recovery_registries": []
   },
   "ownership": {
     "label_prefix": "io.t3code",

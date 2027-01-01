@@ -933,6 +933,7 @@ class Image:
     container_references: list = field(default_factory=list)
     instance_token: str | None = None
     last_tag_time: str | None = None
+    repo_digests: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -940,6 +941,7 @@ class Image:
             "tags": self.tags,
             "created": self.created,
             "last_tag_time": self.last_tag_time,
+            "repo_digests": self.repo_digests,
             "size_bytes": self.size_bytes,
             "labels": self.labels,
             "ownership": self.ownership.to_dict() if self.ownership else None,
@@ -1142,6 +1144,12 @@ def inspect_images(
             labels=labels,
             container_references=list(used.get(raw["Id"], [])),
             last_tag_time=last_tag if isinstance(last_tag, str) and last_tag else None,
+            repo_digests=[
+                digest
+                for digest in (raw.get("RepoDigests") or [])
+                if isinstance(digest, str)
+                and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", digest)
+            ],
         )
         # BuildKit may preserve the base image's config Created timestamp even
         # when the image was just built. The daemon's LastTagTime is the more
@@ -1300,7 +1308,14 @@ def parse_docker_size(value) -> int | None:
 
 def disk_usage(session: DockerSession) -> dict:
     """Informational sizes as Docker reports them; never deletion evidence."""
-    result = {"ok": False, "error": None, "volumes": {}, "build_cache_bytes": None}
+    result = {
+        "ok": False,
+        "error": None,
+        "volumes": {},
+        "build_cache_bytes": None,
+        "build_cache_reclaimable": None,
+        "image_unique_bytes": {},
+    }
     if not session.readable:
         result["error"] = "Docker endpoint is not readable"
         return result
@@ -1313,7 +1328,17 @@ def disk_usage(session: DockerSession) -> dict:
     try:
         raw = json.loads(proc.stdout)
         volumes = raw.get("Volumes") or []
-        cache = raw.get("BuildCache") or []
+        cache = raw.get("BuildCache")
+        if not isinstance(cache, list):
+            raise ValueError("BuildCache is not an array")
+        for image in raw.get("Images") or []:
+            identity = image.get("ID")
+            unique = parse_docker_size(image.get("UniqueSize"))
+            if isinstance(identity, str) and unique is not None:
+                result["image_unique_bytes"][identity.removeprefix("sha256:")] = unique
+        result["build_cache_reclaimable"] = bool(
+            any(str(item.get("InUse")).lower() != "true" for item in cache)
+        )
         for item in volumes:
             size = parse_docker_size(item.get("Size"))
             if size is not None and isinstance(item.get("Name"), str):

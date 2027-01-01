@@ -49,6 +49,8 @@ def failure(proc, limit: int = 600) -> str:
 
 
 def human_kib(kib: float) -> str:
+    if kib < 0:
+        return "-" + human_kib(-kib)
     value = float(kib)
     for unit in ("KiB", "MiB", "GiB", "TiB"):
         if value < 1024 or unit == "TiB":

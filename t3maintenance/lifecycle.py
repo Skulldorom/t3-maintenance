@@ -1528,6 +1528,15 @@ def assess_image(
             evidence = evidence or "verified idle host reconciliation of unused image"
             if disposable is not True:
                 reasons.append("resource is not explicitly proven disposable")
+    recovery_refs = [
+        ref
+        for ref in image.repo_digests
+        if ref.split("/", 1)[0] in cfg["docker"].get("recovery_registries", ())
+    ]
+    if cfg.get("_automatic_image_guard") and not recovery_refs:
+        reasons.append(
+            "automatic image removal requires a digest at an approved recovery registry"
+        )
     age_hours = image.age_hours
     if age_hours is None:
         created_age = age_hours_fallback(image.created, now)
@@ -1542,6 +1551,8 @@ def assess_image(
     if tagged_ts is not None and (created_ts is None or tagged_ts >= created_ts):
         last_activity_at = last_tag_time
     retention_min = retention_minutes(cfg, "images", critical=critical)
+    if cfg.get("_automatic_image_guard"):
+        retention_min = max(retention_min, 7 * 24 * 60)
     if age_hours is None:
         reasons.append("image creation time is unknown")
     elif age_hours * 60 < retention_min:
@@ -1564,6 +1575,7 @@ def assess_image(
             "survive_completion": labels_assoc["survive_completion"],
             "recreatable": labels_assoc["recreatable"],
             "disposable": disposable,
+            "recovery_refs": recovery_refs,
             "role": labels_assoc["role"],
             "size_bytes": image.size_bytes,
             "reclaimable_estimate_bytes": image.size_bytes,
@@ -1721,6 +1733,18 @@ def docker_observations(assessments: dict, inv, *, daemon_id=None) -> list[dict]
                 "unreferenced_since": item.get("unreferenced_since"),
                 "last_user": item.get("last_user") or {},
                 "tags": getattr(live, "tags", None) if kind == "image" else None,
+                "provenance_labels": {
+                    key: value[:256]
+                    for key, value in getattr(live, "labels", {}).items()
+                    if key
+                    in {
+                        "com.docker.compose.project",
+                        "com.docker.compose.service",
+                        "org.opencontainers.image.source",
+                        "org.opencontainers.image.revision",
+                    }
+                },
+                "recovery_refs": item.get("recovery_refs", []),
             }
             observations.append(
                 {

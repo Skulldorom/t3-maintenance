@@ -844,3 +844,5 @@ for details.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+See the [storage management and rollout guide](docs/storage-management.md) for the automatic pressure policy, collector setup and deployment checks.

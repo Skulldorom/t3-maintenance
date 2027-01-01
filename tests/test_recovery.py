@@ -691,6 +691,12 @@ class StoragePressureScenarioTests(_RecoveryCase):
         self.runner.hooks.append(self.model)
 
     def model(self, args):
+        if args[:3] == ["docker", "system", "df"]:
+            self.runner.build_cache = (
+                [{"Size": f"{self.cache_mib}MiB", "InUse": False, "Shared": False}]
+                if self.cache_mib
+                else []
+            )
         if args[:3] == ["docker", "buildx", "prune"] and "--help" not in args:
             budget = 0
             if "--max-used-space" in args:

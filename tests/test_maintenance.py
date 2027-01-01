@@ -866,7 +866,10 @@ class StorageTests(BaseCase):
                 {"filesystem": "/dev/b", "available_kib": 900},
             ]
         }
-        self.assertEqual(storage.reclaimed_kib(before, after), 300)
+        self.assertEqual(storage.reclaimed_kib(before, after), 200)
+        self.assertEqual(
+            storage.available_deltas(before, after), {"/dev/a": 300, "/dev/b": -100}
+        )
 
 
 class RegistryTests(BaseCase):
@@ -2037,10 +2040,8 @@ class CleanupTests(BaseCase):
             ctx=ctx,
             disk_fn=disk_values(make_disk(80), make_disk(80), make_disk(70)),
         )
-        self.assertEqual(
-            [action["stage"] for action in report["actions"]], ["uv-cache"]
-        )
-        self.assertIn(
+        self.assertIn("uv-cache", report["blockers"])
+        self.assertNotIn(
             ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
             self.runner.calls,
         )
@@ -2069,6 +2070,7 @@ class CleanupTests(BaseCase):
         )
 
     def test_lifecycle_dry_run_blocks_host_build_cache(self):
+        self.runner.build_cache = [{"Size": "3GiB", "InUse": False, "Shared": False}]
         cfg = self.write_config(
             automatic_cleanup=True,
             lifecycle_dry_run=True,
@@ -2142,7 +2144,7 @@ class CleanupTests(BaseCase):
         self.assertEqual(env["DOCKER_HOST"], ctx.session.endpoint)
         self.assertNotIn("DOCKER_CONTEXT", env)
 
-    def test_uv_cache_prune_is_native_and_bounded(self):
+    def test_automatic_uv_prune_is_blocked_without_reader_interlock(self):
         cfg = self.write_config(
             automatic_cleanup=True, automatic_stages={"uv-cache": True}
         )
@@ -2157,7 +2159,7 @@ class CleanupTests(BaseCase):
         calls = [
             call for call in self.runner.calls if call[:3] == ["uv", "cache", "prune"]
         ]
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [])
 
     def test_concurrent_cleanup_lock_rejected(self):
         cfg = self.write_config()
@@ -2184,7 +2186,7 @@ class CleanupTests(BaseCase):
         self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(report_file.parent.glob("*.tmp")))
 
-    def test_metadata_only_allows_cache_but_blocks_owned_docker(self):
+    def test_metadata_only_protects_owned_docker_and_uv(self):
         cfg = self.write_config(
             lifecycle_dry_run=False,
             automatic_cleanup=True,
@@ -2218,7 +2220,7 @@ class CleanupTests(BaseCase):
         self.assertFalse(
             any(call[:2] == ["docker", "rm"] for call in self.runner.calls)
         )
-        self.assertIn(
+        self.assertNotIn(
             ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
             self.runner.calls,
         )
@@ -2232,7 +2234,7 @@ class CleanupTests(BaseCase):
             any("metadata-only" in warning for warning in report["warnings"])
         )
 
-    def test_daemon_identity_drift_blocks_remaining_docker_but_not_uv(self):
+    def test_daemon_identity_drift_blocks_remaining_docker_and_uv(self):
         cfg = self.write_config(
             lifecycle_dry_run=False,
             automatic_cleanup=True,
@@ -2262,7 +2264,7 @@ class CleanupTests(BaseCase):
             self.assertNotEqual(call[:3], ["docker", "network", "rm"])
             self.assertNotEqual(call[:3], ["docker", "image", "rm"])
             self.assertNotEqual(call[:3], ["docker", "buildx", "prune"])
-        self.assertIn(
+        self.assertNotIn(
             ["uv", "cache", "prune", "--cache-dir", str(self.runner.uv_cache)],
             self.runner.calls,
         )
@@ -2336,6 +2338,7 @@ class CleanupTests(BaseCase):
             self.assertNotIn(call[:2], (["docker", "restart"], ["docker", "update"]))
 
     def test_only_buildkit_opt_in_uses_force(self):
+        self.runner.build_cache = [{"Size": "3GiB", "InUse": False, "Shared": False}]
         cfg = self.write_config(
             automatic_cleanup=True,
             lifecycle_dry_run=False,
@@ -2389,28 +2392,29 @@ class ReportingTests(BaseCase):
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue(), "")
 
-    def test_monitor_critical_exit_and_cooldown_output(self):
+    def test_monitor_reports_critical_pressure_without_failing_execution(self):
         cfg = self.write_config()
         self.runner.set_disk(90, 100 * 1024)
         first = io.StringIO()
         with redirect_stdout(first):
             code = engine.monitor(cfg, self.runner)
-        self.assertEqual(code, 1)
-        self.assertIn("CRITICAL", first.getvalue())
+        self.assertEqual(code, 0)
+        self.assertIn("critical-space", first.getvalue())
         second = io.StringIO()
         with redirect_stdout(second):
             code = engine.monitor(cfg, self.runner)
-        self.assertEqual(code, 1)
-        self.assertNotIn("CRITICAL", second.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(second.getvalue(), "")
 
-    def test_monitor_fails_when_docker_is_unverified(self):
+    def test_lightweight_monitor_does_not_contact_docker(self):
         cfg = self.write_config()
         self.runner.docker_ok = False
+        self.runner.set_disk(50, 8 * 1024 * 1024)
         output = io.StringIO()
         with redirect_stdout(output):
             code = engine.monitor(cfg, self.runner)
-        self.assertEqual(code, 1)
-        self.assertIn("Docker endpoint is not verified", output.getvalue())
+        self.assertEqual(code, 0)
+        self.assertFalse(any(call[0] == "docker" for call in self.runner.calls))
 
 
 class CacheAndReportingTests(BaseCase):
@@ -4857,10 +4861,13 @@ class CliTests(BaseCase):
         (self.base / "config.json").write_text(json.dumps(cfg))
         handle = reporting.acquire_lock()
         try:
-            for command in ("status", "audit", "resources", "monitor"):
+            for command in ("status", "audit", "resources"):
                 result = self.run_cli(command)
                 self.assertEqual(result.returncode, 2, command)
                 self.assertIn("holds the lock", result.stderr, command)
+            monitor = self.run_cli("monitor")
+            self.assertEqual(monitor.returncode, 1)
+            self.assertIn("holds the lock", monitor.stdout)
         finally:
             reporting.close_lock(handle)
 
@@ -5339,6 +5346,7 @@ class DedicatedHostTests(BaseCase):
         )
 
     def test_buildkit_budget_and_critical_retention_in_dedicated_mode(self):
+        self.runner.build_cache = [{"Size": "3GiB", "InUse": False, "Shared": False}]
         cfg = self.dcfg(["docker-build-cache"], capabilities={"buildkit": True})
         self.cleanup_with(cfg)
         prune_calls = [
@@ -5636,7 +5644,25 @@ class DedicatedHostTests(BaseCase):
         actions = host.plan_cache_actions(data, cfg, self.runner)
         self.assertEqual(
             [(action["action"], action["command"]) for action in actions],
-            [("command", ["apt-get", "clean"])],
+            [
+                (
+                    "command",
+                    [
+                        "apt-get",
+                        "-o",
+                        f"Dir::Cache::archives={caches.APT_CACHE_PATH}",
+                        "-o",
+                        "Debug::NoLocking=false",
+                        "-o",
+                        "Dir::State::lists=",
+                        "-o",
+                        "Dir::Cache::pkgcache=",
+                        "-o",
+                        "Dir::Cache::srcpkgcache=",
+                        "clean",
+                    ],
+                )
+            ],
         )
 
     def test_cache_within_budget_is_kept_whatever_its_entry_age(self):

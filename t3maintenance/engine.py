@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import caches, host, lifecycle, provenance, reporting, storage, worktrees
+from . import (
+    caches,
+    host,
+    lifecycle,
+    provenance,
+    reporting,
+    storage,
+    telemetry,
+    worktrees,
+)
 from . import inventory as inventory_mod
 from .docker import (
     DockerSession,
@@ -453,7 +464,7 @@ def _scan_host_state(
     assessments = None
     observations = []
     if docker_inv is not None and docker_inv.ok:
-        if cfg.get("host_mode") == "dedicated":
+        if cfg.get("host_mode") == "dedicated" or cfg["capabilities"].get("buildkit"):
             usage = disk_usage(ctx.session)
             for volume in docker_inv.volumes:
                 volume.size_bytes = usage["volumes"].get(volume.name)
@@ -466,6 +477,14 @@ def _scan_host_state(
             daemon_id=ctx.session.daemon_id if ctx.session.verified else None,
             activity=events,
         )
+        for image in assessments["images"].values():
+            estimate = usage.get("image_unique_bytes", {}).get(
+                image["id"].removeprefix("sha256:")
+            )
+            image["size_bytes"] = estimate
+            image["reclaimable_estimate_bytes"] = (
+                estimate if image["cleanup_eligible"] else None
+            )
         _protect_volumes_in_host_use(assessments["volumes"], docker_inv.volumes)
         observations.extend(
             lifecycle.docker_observations(
@@ -901,7 +920,14 @@ def _remaining_protected(store) -> list[dict]:
         )
         group["count"] += 1
         size = record.get("size_bytes")
-        if type(size) is int:
+        if type(size) is int and category not in {
+            "worktrees",
+            "scratch",
+            "package-caches",
+            "playwright-browsers",
+            "t3-runtime",
+            "logs",
+        }:
             group["size_bytes"] += size
         else:
             group["unsized"] += 1
@@ -1110,9 +1136,8 @@ def _finish_early_cleanup(
         reasons.append(f"cleanup result is {report.get('result')}")
         report["unreachable_reasons"] = reasons
     report["warnings"] = list(dict.fromkeys(report["warnings"]))
-    reporting.record_maintenance_result(
-        report, successful=False if report.get("dry_run") else None
-    )
+    if not report.get("dry_run"):
+        reporting.record_maintenance_result(report)
     state = reporting.read_maintenance_state()
     report["last_successful_maintenance"] = (
         state.get("last_success") if state.get("ok", True) else None
@@ -1325,7 +1350,16 @@ def _plan_dedicated_stage(
             entry
             for entry in cache_data.get("entries", [])
             if entry.get("cleanup_strategy") == "native"
+            and (not report["automatic"] or entry.get("key") == "apt")
         ]
+        if report["automatic"]:
+            for entry in cache_data.get("entries", []):
+                if entry.get("cleanup_eligible") and entry not in native:
+                    _add_blocker(
+                        report,
+                        stage,
+                        f"{entry.get('resource')}: no install/cleanup interlock",
+                    )
         # Each cache stands alone: one unreadable cache or missing tool never
         # blocks another.
         for entry in cache_data.get("entries", []):
@@ -1346,9 +1380,17 @@ def _plan_dedicated_stage(
                     f"{entry.get('budget_mib')} MiB {entry['budget_enforcement']} "
                     "budget: " + "; ".join(entry["cleanup_reasons"]),
                 )
+        planning_errors = []
         actions = host.plan_cache_actions(
-            {"entries": native}, cfg, ctx.runner, critical=critical_host
+            {"entries": native},
+            cfg,
+            ctx.runner,
+            critical=critical_host,
+            errors=planning_errors,
         )
+        for error in planning_errors:
+            _add_blocker(report, stage, error)
+            report["failures"].append(error)
         actions = [action for action in actions if action.get("action") == "command"]
         actions.sort(
             key=lambda action: (
@@ -1743,6 +1785,18 @@ def _build_cache_passes(cfg: dict, critical: bool) -> list[dict]:
         ]
     escalates = _escalates_build_cache(cfg, critical)
     budget = cfg["dedicated"]["buildkit_budget_mib"]
+    if cfg.get("_automatic_image_guard"):
+        return [
+            {
+                "until_hours": max(
+                    6,
+                    lifecycle.retention_minutes(cfg, "build_cache", critical=escalates)
+                    / 60,
+                ),
+                "budget_mib": max(256, budget // 2) if escalates else budget,
+                "escalate": False,
+            }
+        ]
     passes = [
         {
             "until_hours": lifecycle.retention_minutes(
@@ -1777,6 +1831,12 @@ def _prune_build_cache_passes(
             )
             if not gate:
                 return False, "; ".join(reasons), "; ".join(commands)
+        live_usage = disk_usage(ctx.session)
+        if not live_usage["ok"]:
+            return False, live_usage["error"], "; ".join(commands)
+        if not live_usage["build_cache_reclaimable"]:
+            action["no_eligible_cache_remaining"] = True
+            break
         ok, error, command = prune_build_cache(ctx.session, cfg, **step)
         commands.append(" ".join(command))
         after = measure()
@@ -2248,6 +2308,11 @@ def _finish(
     dry_run: bool,
     recovery_blocked: bool = False,
 ) -> dict:
+    before_ids = storage.filesystem_available(before).keys()
+    after_ids = storage.filesystem_available(after).keys()
+    if before.get("complete") and after.get("complete") and before_ids != after_ids:
+        report["failures"].append("monitored filesystem set changed during cleanup")
+        after = {**after, "complete": False}
     target = storage.target_status(after, cfg)
     report["disk_before"] = _summary(before)
     report["disk_after"] = _summary(after)
@@ -2261,6 +2326,9 @@ def _finish(
     if measurement_complete:
         reclaimed = storage.reclaimed_kib(before, after)
         report["reclaimed_kib"] = reclaimed
+        report["available_delta_by_filesystem_kib"] = storage.available_deltas(
+            before, after
+        )
         report["reclaimed_human"] = human_kib(reclaimed)
     else:
         # A partial post-measurement can silently drop filesystems from the
@@ -2364,7 +2432,9 @@ def _finish(
     report["warnings"] = list(dict.fromkeys(report["warnings"]))
     if not report.get("service_health"):
         report["service_health"] = reporting.service_health()
-    reporting.record_maintenance_result(report, successful=False if dry_run else None)
+    if not dry_run:
+        reporting.record_maintenance_result(report)
+
     state = reporting.read_maintenance_state()
     report["last_successful_maintenance"] = (
         state.get("last_success") if state.get("ok", True) else None
@@ -2377,8 +2447,9 @@ def _persist_cleanup_report(report: dict) -> None:
     try:
         report["report_path"] = str(reporting.report_path("cleanup"))
         reporting.write_report("cleanup", report)
-    except MaintenanceError as exc:
+    except (MaintenanceError, OSError) as exc:
         warning = f"could not persist cleanup report: {exc}"
+        report.setdefault("reporting_errors", []).append(warning)
         if warning not in report["warnings"]:
             report["warnings"].append(warning)
 
@@ -2537,6 +2608,7 @@ def cleanup(
     if automatic:
         cfg = {
             **cfg,
+            "_automatic_image_guard": True,
             "dedicated": {
                 **cfg["dedicated"],
                 "allow_unsynchronized_container_stop": False,
@@ -2637,8 +2709,9 @@ def cleanup(
             selected = list(_stage_order(cfg))
 
         pressure = storage.pressure_status(before, cfg)
-        maintenance_only = bool(dedicated_mode and not pressure["active"] and not force)
-        if not pressure["active"] and not force and not maintenance_only:
+        needs_recovery = pressure["active"] or cfg.get("_recovery_pending")
+        maintenance_only = bool(dedicated_mode and not needs_recovery and not force)
+        if not needs_recovery and not force and not maintenance_only:
             report.update(
                 result="skipped",
                 command_result="success",
@@ -2711,6 +2784,13 @@ def cleanup(
                     {"stage": stage, "status": "skipped", "reasons": [reason]},
                 )
                 continue
+            if stage == "owned-images" and automatic:
+                _add_blocker(
+                    report,
+                    stage,
+                    "automatic images require dedicated disposal and registry verification",
+                )
+                continue
             if stage in DEDICATED_DOCKER_STAGES or stage in DEDICATED_HOST_STAGES:
                 if not dedicated_mode:
                     continue
@@ -2749,6 +2829,17 @@ def cleanup(
                         },
                     )
                     continue
+                usage = scan["docker_usage"]
+                if not usage.get("ok") or not usage.get("build_cache_reclaimable"):
+                    detail = usage.get("error") or "no reclaimable BuildKit cache"
+                    _add_blocker(report, stage, detail)
+                    _append_action(
+                        report,
+                        {"stage": stage, "status": "skipped", "reasons": [detail]},
+                    )
+                    if not usage.get("ok"):
+                        report["failures"].append(f"{stage}: {detail}")
+                    continue
                 first, *escalation = [
                     " ".join(
                         build_prune_command(
@@ -2774,6 +2865,11 @@ def cleanup(
                     },
                 )
             elif stage == "uv-cache":
+                if automatic:
+                    _add_blocker(
+                        report, stage, "UV cache readers may use symlinked environments"
+                    )
+                    continue
                 uv = caches.uv_cache_inventory(ctx.runner, cfg)
                 if not uv.get("ok") or not uv.get("tool"):
                     _append_action(
@@ -3104,6 +3200,25 @@ def cleanup(
                             break
                         continue
                     fresh = post_stop
+                if stage == "unused-images" and automatic:
+                    refs = fresh.get("recovery_refs", [])
+                    verified = any(
+                        ctx.session.call(
+                            ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                            timeout=15,
+                        ).returncode
+                        == 0
+                        for ref in refs
+                    )
+                    if not verified:
+                        action["status"] = "protected"
+                        action["reasons"] = [
+                            "immutable image could not be retrieved from an approved registry"
+                        ]
+                        report["planned"].remove(action)
+                        report["skipped"].append(action)
+                        _add_blocker(report, stage, action["reasons"][0])
+                        continue
                 try:
                     ctx.revalidate_docker()
                 except MaintenanceError as exc:
@@ -3373,6 +3488,16 @@ def cleanup(
                         ctx, cfg, action, critical, measure, current
                     )
                     action["command"] = command or action["command"]
+                    if action.get("no_eligible_cache_remaining") and not action.get(
+                        "passes"
+                    ):
+                        action["status"] = "skipped"
+                        action["reasons"] = [
+                            "no reclaimable BuildKit cache at execution"
+                        ]
+                        report["planned"].remove(action)
+                        report["skipped"].append(action)
+                        continue
                 elif stage == "uv-cache":
                     ok, error, details = host.execute_cache_action(
                         action, cfg, ctx.runner
@@ -3520,120 +3645,289 @@ def cleanup(
 
 
 def monitor(cfg: dict, runner=None, use_lock: bool = True) -> int:
-    handle = reporting.acquire_lock() if use_lock else None
+    handle = None
     try:
+        if use_lock:
+            try:
+                handle = reporting.acquire_lock()
+            except (MaintenanceError, OSError) as exc:
+                return _monitor(cfg, runner, lock_error=str(exc))
         return _monitor(cfg, runner)
     finally:
         if handle is not None:
             reporting.close_lock(handle)
 
 
-def _monitor(cfg: dict, runner=None) -> int:
-    ctx = Context.build(cfg, runner)
-    disk = ctx.measure()
-    inv = (
-        docker_inventory(ctx.session, ctx.registry, cfg)
-        if ctx.session.readable
-        else None
-    )
+def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
+    now = int(utcnow().timestamp())
+    policy = cfg["monitoring"]
+    interval = policy["sample_interval_minutes"] * 60
+    errors = [lock_error] if lock_error else []
+    try:
+        state = telemetry.load_state()
+    except (MaintenanceError, OSError, ValueError) as exc:
+        state = {}
+        errors.append(f"monitor state unreadable: {exc}")
+        # This is derived telemetry only. Rebuild it under the maintenance
+        # lock after emitting the error, then wait for the next tick to sweep.
+        derived_state_error = True
+    else:
+        derived_state_error = False
+
+    try:
+        disk = storage.disk_state(runner=runner)
+    except (MaintenanceError, OSError, ValueError) as exc:
+        disk = {"filesystems": [], "complete": False}
+        errors.append(f"disk measurement failed: {exc}")
+    if not disk.get("complete"):
+        errors.extend(disk.get("measurement_errors") or ["disk measurement incomplete"])
+
+    if policy["capacity_policy"]:
+        # Existing manual cleanup profiles remain explicit. Automatic recovery uses
+        # an achievable target while retaining a gap between trigger and recovery.
+        cfg = {
+            **cfg,
+            "cleanup_threshold": 85,
+            "critical_threshold": 90,
+            "target_threshold": 82,
+            "_capacity_policy": True,
+        }
+
     pressure = storage.pressure_status(disk, cfg)
-    warnings = warnings_for(ctx, disk)
-    state = reporting.read_maintenance_state()
-    output = {
-        "generated_at": iso(),
-        "host_mode": cfg.get("host_mode", "shared"),
-        "disk": _summary(disk),
-        "pressure": pressure,
-        "mode": _mode_label(cfg),
-        "budgets": _budgets(cfg),
-        "service_health": reporting.service_health(),
-        "last_successful_maintenance": (
-            state.get("last_success") if state.get("ok", True) else None
-        ),
-        "t3": _snapshot_summary(ctx.snapshot),
-        "warnings": warnings,
-    }
-    critical = pressure["critical"]
-    if critical:
-        if not reporting.critical_warning_due(cfg):
-            output["warnings"] = [
-                warning for warning in warnings if not warning.startswith("CRITICAL:")
-            ]
-    cleanup_failed = False
-    dedicated_inventory_failed = False
-    post_disk = disk
-    dedicated_mode = cfg.get("host_mode") == "dedicated"
-    should_cleanup = bool(
-        cfg["automatic_cleanup"] and (pressure["active"] or dedicated_mode)
-    )
-    if should_cleanup:
+    previous_attempt = state.get("attempt") or {}
+    last_sample = state.get("allocation") or {}
+    baseline_due = now >= last_sample.get("at", 0) + interval
+    if baseline_due and disk.get("complete"):
         try:
+            telemetry.deliver(
+                {
+                    "event": "storage-heartbeat",
+                    "at": iso(),
+                    "host": os.uname().nodename,
+                    "available_kib": storage.filesystem_available(disk),
+                    "execution": "inventory-starting",
+                    "critical": pressure["critical"],
+                }
+            )
+        except (MaintenanceError, OSError) as exc:
+            errors.append(str(exc))
+    if baseline_due and disk.get("complete") and not lock_error:
+        try:
+            current = telemetry.allocation_sample(
+                telemetry.roots(), os.stat("/").st_dev
+            )
+        except (OSError, MaintenanceError) as exc:
+            errors.append(f"allocation scan failed: {exc}")
+        else:
+            if current["scan_errors"]:
+                errors.append(
+                    f"allocation scan had {current['scan_errors']} unreadable paths"
+                )
+            comparable = not current["scan_errors"] and not last_sample.get(
+                "scan_errors"
+            )
+            current["category_delta_bytes"] = {
+                key: value - last_sample["category_bytes"][key]
+                for key, value in current["category_bytes"].items()
+                if comparable and key in last_sample.get("category_bytes", {})
+            }
+            last_sample = state["allocation"] = {**current, "at": now}
+
+    budgets = {
+        "workspace_artifacts": {
+            "allocated_bytes": last_sample.get("workspace_artifact_bytes"),
+            "limit_bytes": policy["workspace_artifacts_mib"] * telemetry.MIB,
+            "enforcement": "protected without T3 lifecycle interlock",
+        },
+        "download_caches": {
+            "allocated_bytes": last_sample.get("category_bytes", {}).get(
+                "download-caches"
+            ),
+            "limit_bytes": policy["download_caches_mib"] * telemetry.MIB,
+            "enforcement": "native locked caches only",
+        },
+    }
+    for budget in budgets.values():
+        value = budget["allocated_bytes"]
+        budget["over_budget"] = value is not None and value > budget["limit_bytes"]
+    budget_pressure = budgets["download_caches"]["over_budget"]
+    recovery_pending = bool(state.get("recovery_pending") or pressure["active"])
+    if storage.target_status(disk, cfg)["reached"]:
+        recovery_pending = False
+
+    began_under_pressure = recovery_pending
+    severity = (
+        "critical" if pressure["critical"] else "warning" if recovery_pending else "ok"
+    )
+    reason = "backoff" if now < previous_attempt.get("retry_at", 0) else "idle"
+    last_inventory = state.get("last_inventory", 0)
+    on_cadence = now >= last_inventory + interval
+    worsened = severity == "critical" and previous_attempt.get("severity") != "critical"
+    due = recovery_pending or (
+        cfg.get("host_mode") == "dedicated" and (on_cadence or budget_pressure)
+    )
+    execution = "measurement-failed" if not disk.get("complete") else "sampled"
+    if lock_error:
+        execution = "blocked"
+    result = None
+    if (
+        disk.get("complete")
+        and not lock_error
+        and not derived_state_error
+        and cfg["automatic_cleanup"]
+        and any(cfg["automatic_stages"].values())
+        and due
+        and (reason != "backoff" or worsened)
+    ):
+        state["last_inventory"] = now
+        # A failed state write must prevent mutation. Persist the attempted
+        # sweep before starting so crashes and failed writes cannot spin.
+        attempt = {
+            "at": now,
+            "severity": severity,
+            "retry_at": now + policy["retry_initial_minutes"] * 60,
+            "no_progress": previous_attempt.get("no_progress", 0),
+            "outcome": "interrupted",
+            "execution": "in-progress",
+        }
+        state["attempt"] = attempt
+        try:
+            telemetry.save_state(state)
             result = cleanup(
-                cfg,
+                {
+                    **cfg,
+                    "_recovery_pending": recovery_pending,
+                    "_aggregate_cache_pressure": budget_pressure,
+                },
                 automatic=True,
-                runner=ctx.runner,
-                ctx=ctx,
+                runner=runner,
                 use_lock=False,
             )
-        except MaintenanceError as exc:
-            cleanup_failed = True
-            output["cleanup"] = {
-                "result": "failed",
-                "reason": str(exc),
-                "failures": [str(exc)],
-            }
-            output["warnings"].append(f"cleanup failed: {exc}")
-        else:
-            output["cleanup"] = {
-                "result": result.get("result"),
-                "command_result": result.get("command_result"),
-                "recovery_result": result.get("recovery_result"),
-                "reclaimed": result.get("reclaimed_human"),
-                "target_reached": result.get("target_reached"),
-                "maintenance_only": result.get("maintenance_only"),
-                "failures": result.get("failures", []),
-                "report": result.get("report_path"),
-                "blockers": result.get("blockers", {}),
-                "recovery": result.get("recovery"),
-                "unresolved_pressure": result.get("unresolved_pressure"),
-            }
-            for key in ("anonymous_volumes", "cache_budgets", "remaining_protected"):
-                output[key] = result.get(key)
-            output["inventory"] = result.get("inventory")
-            output["reclaimable_by_category"] = result.get(
-                "reclaimable_by_category", {}
-            )
-            cleanup_failed = bool(result.get("failures")) or result.get("result") in {
-                "blocked",
-                "partial",
-            }
-            post_disk = result.get("disk_after", disk)
-            if result.get("result") in {"blocked", "partial"}:
-                output["cleanup"]["actions"] = [
-                    action
-                    for action in result.get("actions", [])
-                    if action.get("status") in {"failed", "protected"}
-                ][:20]
-    elif dedicated_mode:
-        try:
-            store, scan = _scan_and_observe(ctx, cfg, persist=True)
         except (MaintenanceError, OSError, ValueError) as exc:
-            warnings.append(f"inventory maintenance failed: {exc}")
-            output["warnings"] = warnings
-            dedicated_inventory_failed = True
+            errors.append(f"cleanup failed: {exc}")
+            execution = "failed"
         else:
-            output["inventory"] = _inventory_payload(store, scan)
-            output["reclaimable_by_category"] = _reclaimable_by_category(store)
-            output["active_task_protections"] = _active_task_protections(
-                store, ctx.snapshot
+            disk = result.get("disk_after") or disk
+            recovery_pending = recovery_pending and not result.get(
+                "target_reached", False
             )
-            dedicated_inventory_failed = bool(store.load_failed)
-    inventory_failed = (
-        (not ctx.session.readable)
-        or (inv is not None and not inv.ok)
-        or dedicated_inventory_failed
+            execution = (
+                "failed"
+                if result.get("failures") or result.get("reporting_errors")
+                else "completed"
+            )
+            errors.extend(result.get("failures", [])[:3])
+            errors.extend(result.get("reporting_errors", [])[:3])
+            attempt["outcome"] = result.get("recovery_result")
+        attempt["execution"] = execution
+        progress = bool(result and result.get("reclaimed_kib", 0) >= 16 * 1024)
+        misses = 0 if progress else min(attempt["no_progress"] + 1, 16)
+        attempt["no_progress"] = misses
+        attempt["retry_at"] = now + 60 * min(
+            policy["retry_max_minutes"],
+            policy["retry_initial_minutes"] * 2 ** max(0, misses - 1),
+        )
+        reason = "attempted"
+
+    pressure = storage.pressure_status(disk, cfg)
+    recovery_pending = bool(recovery_pending or pressure["active"])
+    available = storage.filesystem_available(disk)
+    # Compare the same worst filesystem over consecutive samples.
+    filesystem = min(available, key=available.get) if available else None
+    free = available.get(filesystem)
+    history = [
+        row
+        for row in state.get("history", [])
+        if row[0] >= now - 6 * 3600 and row[1] == filesystem
+    ][-71:]
+    if free is not None:
+        history.append([now, filesystem, free])
+    growth = (
+        len(history) >= 3
+        and history[0][2] - history[-1][2] >= policy["growth_alert_mib"] * 1024
+        and history[-3][2] > history[-2][2] > history[-1][2]
     )
-    critical = storage.pressure_status(post_disk, cfg)["critical"]
-    if output["warnings"] or output.get("cleanup"):
-        print(__import__("json").dumps(output, indent=2))
-    return 1 if critical or inventory_failed or cleanup_failed else 0
+    state["history"] = history
+    state["recovery_pending"] = recovery_pending
+    state["heartbeat_at"] = now
+    state["execution"] = execution
+    state["recovery"] = (state.get("attempt") or {}).get("outcome")
+
+    conditions = []
+    if pressure["critical"]:
+        conditions.append("critical-space")
+    if recovery_pending:
+        conditions.append("unresolved-pressure")
+    if growth:
+        conditions.append("sustained-growth")
+    if any(budget["over_budget"] for budget in budgets.values()):
+        conditions.append("storage-budget-exceeded")
+    if errors:
+        conditions.append("maintenance-error")
+    alert = state.get("alert") or {}
+    key = ",".join(conditions)
+    recovered = (
+        (bool(alert.get("pressure")) or bool(began_under_pressure and result))
+        and not recovery_pending
+        and disk.get("complete")
+    )
+    transition = key != alert.get("key", "") or recovered
+    reminder = bool(
+        key and now >= alert.get("at", 0) + cfg["critical_cooldown_minutes"] * 60
+    )
+    if recovered:
+        event_name = "storage-recovered"
+    elif alert.get("key") or key:
+        event_name = "storage-alert" if key else "conditions-cleared"
+    else:
+        event_name = "storage-heartbeat"
+    event = {
+        "event": event_name,
+        "at": iso(),
+        "host": os.uname().nodename,
+        "conditions": conditions,
+        "available_kib": available,
+        "execution": execution,
+        "recovery": state["recovery"],
+        "sweep": reason,
+        "net_available_delta_kib": result.get("reclaimed_kib") if result else None,
+        "budgets_over": [
+            name for name, budget in budgets.items() if budget["over_budget"]
+        ],
+        "errors": [str(error)[:240] for error in errors[:4]],
+    }
+    # Always deliver a small heartbeat when a collector is configured so it
+    # can detect a stopped timer independently of local disk and journal state.
+    try:
+        if transition or reminder or alert.get("pending"):
+            event["off_host"] = telemetry.deliver(event)
+            state["alert"] = {"at": now, "key": key, "pressure": recovery_pending}
+        else:
+            telemetry.deliver({**event, "event": "storage-heartbeat"})
+    except (MaintenanceError, OSError) as exc:
+        state["alert"] = {**alert, "pending": True}
+        errors.append(str(exc))
+
+    state["budgets"] = budgets
+    state["policy"] = {
+        "cleanup_percent": cfg["cleanup_threshold"],
+        "critical_percent": cfg["critical_threshold"],
+        "target_percent": cfg["target_threshold"],
+        "capacity_aware": policy["capacity_policy"],
+    }
+    if not lock_error:
+        try:
+            telemetry.save_state(state)
+        except (MaintenanceError, OSError) as exc:
+            errors.append(f"monitor state write failed: {exc}")
+            try:
+                telemetry.deliver({**event, "event": "state-write-failed"})
+            except (MaintenanceError, OSError) as alert_exc:
+                errors.append(str(alert_exc))
+
+    if transition or reminder or reason == "attempted" or errors:
+        event["errors"] = [str(error)[:240] for error in errors[:4]]
+        print(json.dumps(event, separators=(",", ":")), flush=True)
+    return (
+        1 if errors or execution in {"blocked", "measurement-failed", "failed"} else 0
+    )
