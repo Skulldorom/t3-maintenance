@@ -89,7 +89,7 @@ def _state(path: Path) -> dict:
     """These files only save work. A damaged one is as good as none."""
     try:
         value = load_json(path, missing_ok=True)
-    except MaintenanceError:
+    except (MaintenanceError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -141,6 +141,7 @@ def check(tree: Path, lock: Path, fetch=None) -> str | None:
     if fingerprint(tree) != before:
         raise MaintenanceError("contents changed while they were checked")
     proofs = _state(proofs_path())
+    proofs = {key: row for key, row in proofs.items() if isinstance(row, dict)}
     proofs[before] = {"problem": problem, "at": iso()}
     newest = sorted(
         proofs.items(), key=lambda item: str(item[1]["at"] if "at" in item[1] else "")
@@ -192,7 +193,7 @@ SETTINGS = (".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml")
 
 
 LOCKED_HOST = re.compile(
-    r"""(?:tarball|resolved)["']?:?\s*["']?https?://([^/\s"']+)"""
+    r"""(?:tarball|resolved|__archiveUrl)["']?[:=]?\s*["']?https?://([^/\s"']+)"""
     r"""|https?://([^/\s"']+)/\S*?\.tgz"""
 )
 
@@ -211,7 +212,8 @@ def _only_public(tree: Path, lock: Path) -> None:
             raise Unproven(f"{path} names another package registry")
     if any(OTHER_SETTINGS.match(key) for key in os.environ):
         raise Unproven("the environment names another package registry")
-    text = lock.read_text("utf-8", "replace")
+    # Yarn can encode the address of an archive.
+    text = urllib.parse.unquote(lock.read_text("utf-8", "replace"))
     for host in {one or two for one, two in LOCKED_HOST.findall(text)}:
         if host not in {"registry.npmjs.org", "registry.yarnpkg.com"}:
             raise Unproven("the lockfile names another package registry")

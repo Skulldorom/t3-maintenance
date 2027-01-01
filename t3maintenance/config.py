@@ -85,6 +85,8 @@ DEFAULT_CONFIG = {
         "browser-caches": False,
         # Builds of agent tools that nothing starts, and unused uv Pythons.
         "redundant-tools": False,
+        # Containers, networks, volumes, images and build cache of finished tasks.
+        "task-docker": False,
     },
     "allow_host_buildkit_prune": False,
     "retention_hours": {
@@ -159,6 +161,8 @@ DEFAULT_CONFIG = {
         "paths": [],
     },
     "docker": {
+        # How long after its last task settles a resource still waits.
+        "settled_grace_minutes": 60,
         "recovery_registries": [],
         "allowed_endpoints": [
             "unix:///var/run/docker.sock",
@@ -641,6 +645,9 @@ def validate_config(raw) -> tuple[dict, list[str]]:
         raise MaintenanceError(
             "docker.recovery_registries requires explicit registry hostnames"
         )
+    _require_int(
+        docker["settled_grace_minutes"], "docker.settled_grace_minutes", 1, 1000000
+    )
     docker["recovery_registries"] = registries
     docker["allowed_endpoints"] = normalized
     cfg["docker"] = docker

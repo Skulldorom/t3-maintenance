@@ -1578,6 +1578,7 @@ class ProvenanceTests(BaseCase):
         args = ["/usr/bin/docker", "run", "img"]
         env = {"DOCKER_HOST": "unix:///run/docker.sock"}
         plan = {"session": session, "original": args, "original_env": env}
+        plan["argv"] = args[1:]
         with (
             mock.patch.object(provenance, "build_wrapped_command", return_value=plan),
             mock.patch.object(provenance.os, "execvpe") as execute,

@@ -57,7 +57,8 @@
     "logs": false,
     "runtime-versions": false,
     "browser-caches": false,
-    "redundant-tools": false
+    "redundant-tools": false,
+    "task-docker": false
   },
   "allow_host_buildkit_prune": false,
   "retention_hours": {
@@ -132,6 +133,7 @@
     "paths": []
   },
   "docker": {
+    "settled_grace_minutes": 60,
     "recovery_registries": [],
     "allowed_endpoints": [
       "unix:///var/run/docker.sock",

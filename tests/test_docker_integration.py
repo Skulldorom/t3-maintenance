@@ -41,6 +41,7 @@ from t3maintenance import (  # noqa: E402
     engine,
     event_history,
     provenance,
+    taskdocker,
 )
 from t3maintenance import (  # noqa: E402
     docker as docker_module,
@@ -383,8 +384,8 @@ class _DockerIntegrationBase(unittest.TestCase):
             )
         return result
 
-    def _docker(self, *args, check=True, timeout=180):
-        return self._run([DOCKER, *args], check=check, timeout=timeout)
+    def _docker(self, *args, check=True, timeout=180, cwd=None):
+        return self._run([DOCKER, *args], check=check, timeout=timeout, cwd=cwd)
 
     def _docker_ok(self, *args):
         return self._docker(*args, check=False).returncode == 0
@@ -752,6 +753,261 @@ class _DockerIntegrationBase(unittest.TestCase):
                 "docker", args, opencode_session=opencode, check=True
             )
         return self._run_wrapper("docker", args, task_id=task_id, check=True)
+
+
+class TaskLifecycleIntegrationTests(_DockerIntegrationBase):
+    """The whole path with real Docker, Compose, BuildKit and the wrapper."""
+
+    COMPOSE = """
+services:
+  app:
+    build: .
+    command: redis-server --port 7001
+    volumes: [data:/data]
+    depends_on: [db]
+  db:
+    image: redis:7-alpine
+volumes:
+  data:
+"""
+
+    def setUp(self):
+        super().setUp()
+        self._require_image(REDIS)
+        with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+            conn.execute(
+                f"CREATE TABLE {taskdocker.ITEMS} (thread_id TEXT, type TEXT, "
+                "updated_at TEXT, payload_json TEXT)"
+            )
+        conn.close()
+        self.cfg = self._write_config(capabilities={"buildkit": True})
+        self.cfg["exclusions"]["images"] = []
+        self.cfg["docker"]["settled_grace_minutes"] = 0
+        # Docker gives volume times in whole seconds, so start the policy earlier.
+        with taskdocker.lock():
+            state = {
+                **taskdocker.load_state(),
+                "since": iso(utcnow() - timedelta(days=1)),
+            }
+            taskdocker._save(state)
+        self.context = self.tmp / "shop"
+        self.context.mkdir()
+        (self.context / "Dockerfile").write_text(f"FROM {REDIS}\nCOPY . /built\n")
+        (self.context / "docker-compose.yml").write_text(self.COMPOSE)
+
+    def _sweep(self):
+        return taskdocker.sweep(self.cfg, run, apply=True)
+
+    def _removed(self):
+        """BuildKit lets go of the last few KiB of its cache a run later."""
+        rows = self._sweep()["removed"]
+        return [row["path"] for row in rows if row["kind"] != "build-cache"]
+
+    def _settle(self, task, settled=True):
+        """What T3 stores when a task settles or continues."""
+        stamp = iso(utcnow() - timedelta(hours=2 if settled else 0))
+        with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+            conn.execute(
+                "UPDATE orchestration_v2_projection_threads SET updated_at = ?, "
+                "payload_json = json_set(payload_json, '$.settledOverride', ?, "
+                "'$.settledAt', ?) WHERE thread_id = ?",
+                (
+                    stamp,
+                    "settled" if settled else "active",
+                    stamp if settled else None,
+                    task,
+                ),
+            )
+        conn.close()
+        if settled:
+            # The commands of this test ran seconds ago. Let the grace pass.
+            with taskdocker.lock():
+                state = taskdocker.load_state()
+                done = taskdocker._absorb_notes(state)
+                state["active"].pop(task, None)
+                taskdocker._save(state, done)
+
+    def _wrapped(self, *args, task, **options):
+        return self._run_wrapper("docker", list(args), task_id=task, **options)
+
+    def _everything(self):
+        lists = (
+            ("ps", "-aq"),
+            ("volume", "ls", "-q"),
+            ("network", "ls", "-q", "--filter", "type=custom"),
+            ("image", "ls", "-aq"),
+        )
+        return [len(set(self._docker(*args).stdout.split())) for args in lists]
+
+    def test_a_stack_follows_its_task_through_settling_and_resuming(self):
+        self._create_thread("shop")
+        self._settle("shop", settled=False)
+        up = ("compose", "-p", "shop", "up", "-d", "--build")
+        self._wrapped(*up, task="shop", cwd=self.context)
+        full = self._everything()
+        # The redis image declares a volume of its own.
+        self.assertEqual(full, [2, 2, 1, 2])
+        self.assertEqual(self._removed(), [])
+        self.assertEqual(self._everything(), full)
+
+        self._settle("shop")
+        report = self._sweep()
+        self.assertEqual(report["errors"], [])
+        # As empty as before the task, build cache included. This test loaded the
+        # base image itself, so that one is nobody's.
+        self.assertEqual(self._everything(), [0, 0, 0, 1], report)
+        self.assertEqual(self._removed(), [])
+        usage = docker_module.disk_usage(taskdocker.connect(self.cfg))
+        self.assertEqual(usage["build_cache_bytes"], 0)
+
+        # The task continues and brings its own stack back with one command.
+        self._settle("shop", settled=False)
+        self._wrapped(*up, task="shop", cwd=self.context)
+        self.assertEqual(self._everything(), full)
+        self.assertTrue(self._container_running("shop-app-1"))
+        self.assertEqual(self._removed(), [])
+        self._settle("shop")
+        self._sweep()
+        self.assertEqual(self._everything(), [0, 0, 0, 1])
+
+    def test_only_what_finished_tasks_own_alone_is_removed(self):
+        for task in ("done", "open"):
+            self._create_thread(task)
+        self._settle("open", settled=False)
+        server = ("redis-server", "--save", "")
+        # Anonymous volume, started and already stopped.
+        self._wrapped("run", "-d", "--name", "d1", REDIS, *server, task="done")
+        self._wrapped("run", "--name", "d2", REDIS, "true", task="done")
+        self._wrapped("run", "-d", "--name", "o1", REDIS, *server, task="open")
+        self._wrapped("volume", "create", "scratch", task="done")
+        keep = "io.t3code.persistent=true"
+        self._wrapped("volume", "create", "--label", keep, "precious", task="done")
+        self._docker("run", "-d", "--name", "foreign", REDIS, *server)
+        built = self._wrapped("build", "-q", str(self.context), task="done")
+        image = built.stdout.strip()
+        self.assertTrue(self._image_exists(image))
+        self._settle("done")
+
+        report = self._sweep()
+        self.assertEqual(report["errors"], [])
+        for name, exists in (("d1", 0), ("d2", 0), ("o1", 1), ("foreign", 1)):
+            self.assertEqual(self._container_exists(name), bool(exists), (name, report))
+        self.assertFalse(self._volume_exists("scratch"))
+        self.assertTrue(self._volume_exists("precious"))
+        # One volume each for o1 and foreign, and the precious one.
+        self.assertEqual(self._everything()[1], 3)
+        self.assertFalse(self._image_exists(image))
+        self.assertTrue(self._image_exists(REDIS))
+        waiting = {row["path"] for row in report["needs_approval"]}
+        self.assertIn("container:foreign", waiting)
+
+        self._settle("open")
+        self._sweep()
+        self.assertFalse(self._container_exists("o1"))
+        self.assertTrue(self._container_exists("foreign"))
+
+    def test_builds_that_export_files_still_work(self):
+        self._create_thread("done")
+        for option in (["-o", "out"], ["--output=type=tar,dest=out.tar"]):
+            self._wrapped("build", *option, ".", task="done", cwd=self.context)
+        self.assertTrue((self.context / "out" / "built").exists())
+        self.assertTrue((self.context / "out.tar").exists())
+
+    def test_what_a_person_made_survives_a_task_that_used_its_name(self):
+        for task in ("done", "open"):
+            self._create_thread(task)
+        self._settle("open", settled=False)
+        # A volume made by hand, which the task only mounts.
+        self._docker("volume", "create", "precious")
+        # Docker gives volume times in whole seconds.
+        time.sleep(taskdocker.TOGETHER + 2)
+        mount = ("-v", "precious:/d", "-v", "cache:/c")
+        self._wrapped("run", "--name", "d1", *mount, REDIS, "true", task="done")
+        self._wrapped("run", "--rm", "-v", "shared:/c", REDIS, "true", task="done")
+        self._wrapped("run", "--rm", "-v", "shared:/c", REDIS, "true", task="open")
+        # An image saved by hand, and a container that inherits its labels.
+        self._docker("commit", "d1", "saved:1")
+        self._docker("run", "--name", "mine", "saved:1", "true")
+        # The task's project is gone; a person starts one of the same name.
+        up = ("compose", "-p", "shop", "up", "-d", "--build")
+        self._wrapped(*up, task="done", cwd=self.context)
+        self._docker("compose", "-p", "shop", "down", "-v", cwd=self.context)
+        mine = self.tmp / "mine"
+        shutil.copytree(self.context, mine)
+        self._sweep()  # Now the end of the task's command is known.
+        time.sleep(2)
+        self._docker(*up, cwd=mine)
+        self._settle("done")
+
+        report = self._sweep()
+        self.assertEqual(report["errors"], [])
+        for name in ("mine", "shop-app-1", "shop-db-1"):
+            self.assertTrue(self._container_exists(name), (name, report))
+        self.assertFalse(self._container_exists("d1"), report)
+        for name in ("precious", "shared", "shop_data"):
+            self.assertTrue(self._volume_exists(name), (name, report))
+        self.assertFalse(self._volume_exists("cache"), report)
+        self.assertTrue(self._image_exists("saved:1"))
+
+    def test_a_forgotten_foreground_stack_goes_with_its_task(self):
+        self._create_thread("done")
+        self._settle("done", settled=False)
+        command = [str(self.agent_bin / "docker"), "compose", "-p", "shop", "up"]
+        child = subprocess.Popen(
+            [*command, "--build"],
+            env=self._wrapper_env("done", None),
+            cwd=self.context,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(150):
+                if self._docker_ok("container", "inspect", "shop-app-1"):
+                    break
+                time.sleep(0.2)
+            time.sleep(1)
+            self.assertEqual(self._removed(), [])
+            # The agent's task settles, and its client keeps running.
+            with sqlite3.connect(self.t3_userdata / "statev2.sqlite") as conn:
+                conn.execute(
+                    "UPDATE orchestration_v2_projection_threads SET updated_at = ?, "
+                    "payload_json = json_set(payload_json, '$.settledOverride', "
+                    "'settled', '$.settledAt', ?) WHERE thread_id = 'done'",
+                    (iso(), iso()),
+                )
+            conn.close()
+            time.sleep(1)
+            report = self._sweep()
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(self._everything()[:3], [0, 0, 0], report)
+            child.wait(30)
+        finally:
+            child.kill()
+            child.wait(30)
+        self.assertEqual(self._sweep()["errors"], [])
+
+    def test_a_running_command_protects_and_then_releases(self):
+        self._create_thread("done")
+        self._settle("done")
+        script = str(self.agent_bin / "docker")
+        command = [script, "run", "--rm", "--name", "busy", REDIS, "sleep", "300"]
+        child = subprocess.Popen(
+            command, env=self._wrapper_env("done", None), stdout=subprocess.DEVNULL
+        )
+        try:
+            for _ in range(100):
+                if self._container_exists("busy"):
+                    break
+                time.sleep(0.2)
+            report = self._sweep()
+            reasons = {row["path"]: row["reason"] for row in report["protected"]}
+            self.assertIn("command is running", reasons["container:busy"])
+        finally:
+            self._docker("stop", "--time", "1", "busy")
+            child.wait(30)
+        self._settle("done")
+        notes = taskdocker.load_state()["notes"].values()
+        self.assertEqual([row["live"] for row in notes], [False])
 
 
 class DockerIncidentIntegrationTests(_DockerIntegrationBase):

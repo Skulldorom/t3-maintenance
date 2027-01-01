@@ -39,7 +39,8 @@ measurement or daemon locality.
 | `t3maintenance/installs.py` | Checks npm and uv installs against their lockfile. |
 | `t3maintenance/content.py` | Compares an installed package tree with the public npm registry. |
 | `t3maintenance/duplicates.py` | Removes unused builds and copies of agent tools; lists uv Pythons. |
-| `t3maintenance/images.py` | Traces Docker images to the tasks that made them. |
+| `t3maintenance/taskdocker.py` | Ties Docker resources to tasks and removes what finished tasks left. |
+| `t3maintenance/dockercli.py` | Reads Docker command lines: what they make and what they only use. |
 | `t3maintenance/resources.py` | Limits, load checks and orderly stopping. |
 | `t3maintenance/retirement.py` | Retires unused T3 runtimes and Playwright browsers under their installers' locks. |
 | `t3maintenance/engine.py` | Status, audit, planning, validation, staged execution, concurrency rechecks, reporting and monitoring. |
@@ -159,7 +160,8 @@ blocks dedicated lifecycle cleanup rather than being overwritten.
 SQLite session mapping. It handles only known native Docker creation forms.
 Attribution is bound to an allowlisted Unix host argument after verifying the
 local native daemon, and verified again before `exec`. Unsupported CLI globals,
-remote sockets, label files, image builds and Compose pass through unchanged.
+remote sockets and label files pass through unchanged. For Compose and builds the
+wrapper only notes the task, under the lock described in `storage-management.md`.
 No auxiliary resource or temporary Compose file is created. A task-scoped
 `T3_MAINT_DISPOSABLE_TASK` can set the disposal label for container creation
 only. Producer-side labels and adoption remain the paths for other resources.

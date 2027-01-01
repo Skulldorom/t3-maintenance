@@ -858,6 +858,8 @@ class Container:
     size_bytes: int | None = None
     auto_remove: bool = False
     named_volume_mounts: set[str] = field(default_factory=set)
+    # Names and ids. Docker lists only running containers on the network itself.
+    networks: set[str] = field(default_factory=set)
 
     def mounts_complete(self) -> bool:
         """False when any mount cannot be mapped to a volume name or path."""
@@ -1043,6 +1045,12 @@ def inspect_containers(
         if not running and finished:
             item.stopped_hours = age_hours(finished, now)
         item.instance_token = instance_token("container", raw)
+        joined = (raw.get("NetworkSettings") or {}).get("Networks") or {}
+        item.networks = set(joined) | {
+            value["NetworkID"]
+            for value in joined.values()
+            if isinstance(value, dict) and value.get("NetworkID")
+        }
         started = state.get("StartedAt")
         item.started_at = started if isinstance(started, str) else None
         host_config = raw.get("HostConfig") or {}

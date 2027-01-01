@@ -19,6 +19,7 @@ from . import (
     resources,
     retirement,
     storage,
+    taskdocker,
     telemetry,
     workspaces,
     worktrees,
@@ -2612,6 +2613,10 @@ def cleanup(
     use_lock: bool = True,
     ctx: Context | None = None,
 ) -> dict:
+    # What people marked persistent holds for the other Docker stages too.
+    cfg = taskdocker.with_kept(cfg)
+    if ctx is not None:
+        ctx.cfg = taskdocker.with_kept(ctx.cfg)
     if automatic:
         cfg = {
             **cfg,
@@ -3671,6 +3676,8 @@ def monitor(cfg: dict, runner=None, use_lock: bool = True) -> int:
 
 LIFECYCLE_NOTE = "handled by the lifecycle sweep; see `t3-maintenance lifecycle`"
 LIFECYCLE_STAGES = (
+    # First: a container of a finished task can hold its workspace open.
+    "task-docker",
     "workspace-artifacts",
     "runtime-versions",
     "redundant-tools",
@@ -3682,6 +3689,7 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
     """Reclaim what finished work left behind, whatever the disk usage."""
     report = {"generated_at": iso(), "applied": apply, "stages": {}, "errors": []}
     passes = {
+        "task-docker": lambda on: taskdocker.sweep(cfg, runner, apply=on),
         "workspace-artifacts": lambda on: workspaces.sweep(cfg, runner, apply=on),
         "runtime-versions": lambda on: retirement.runtimes(cfg, apply=on),
         "redundant-tools": lambda on: duplicates.sweep(cfg, runner, apply=on),
@@ -3690,6 +3698,11 @@ def lifecycle_sweep(cfg: dict, runner=None, *, apply: bool) -> dict:
     }
     for stage in LIFECYCLE_STAGES:
         if apply and not cfg["automatic_stages"][stage]:
+            if stage == taskdocker.STAGE:
+                try:
+                    taskdocker.tidy()
+                except (MaintenanceError, OSError) as exc:
+                    report["errors"].append(f"{stage}: {exc}")
             continue
         try:
             if apply:
@@ -3722,6 +3735,9 @@ def _run_lifecycle(cfg: dict, runner, disk: dict, errors: list) -> tuple[dict, d
         if result["removed"]
     }
     summary = {"removed": removed, "net_available_delta_kib": 0}
+    if "task-docker" in report["stages"]:
+        waiting = report["stages"]["task-docker"]["needs_approval"]
+        summary["docker_needs_approval"] = len(waiting)
     if removed:
         try:
             after = storage.disk_state(runner=runner)
@@ -4004,6 +4020,10 @@ def _monitor(cfg: dict, runner=None, *, lock_error=None) -> int:
         conditions.append("unexplained-growth")
     if any(budget["over_budget"] for budget in budgets.values()):
         conditions.append("storage-budget-exceeded")
+    if swept and "docker_needs_approval" in swept:
+        state["docker_needs_approval"] = swept["docker_needs_approval"]
+    if cfg["automatic_stages"][taskdocker.STAGE] and state.get("docker_needs_approval"):
+        conditions.append("docker-leftovers-need-approval")
     if memory.get("tmpfs_high"):
         conditions.append("memory-held-by-tmpfs")
     if errors:

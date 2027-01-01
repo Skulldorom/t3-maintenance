@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -24,11 +23,10 @@ from t3maintenance import (
     duplicates,
     engine,
     host,
-    images,
     resources,
     workspaces,
 )
-from t3maintenance.util import MaintenanceError, iso, load_json, utcnow
+from t3maintenance.util import MaintenanceError, load_json
 
 SHIM = (
     # Written by pnpm 9.
@@ -890,137 +888,6 @@ class UnusedPythonTests(WorkspaceCase):
         report = self.sweep()
         self.assertEqual(self.uninstalled, [])
         self.assertTrue(report["errors"])
-
-
-class ImageTests(WorkspaceCase):
-    def setUp(self):
-        super().setUp()
-        self.sql(
-            "CREATE TABLE orchestration_v2_projection_turn_items "
-            "(thread_id TEXT, payload_json TEXT)"
-        )
-        self.removed = []
-        self.container_image = "sha256:used"
-        self.labels = {}
-        self.created = iso(utcnow() - timedelta(hours=100))
-
-    def command(self, thread, text):
-        self.sql(
-            "INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?)",
-            thread,
-            json.dumps({"type": "command_execution", "input": text}),
-        )
-
-    def docker(self, args, timeout=60, env=None, cwd=None):
-        rows = {
-            "sha256:app": ["app:test"],
-            "sha256:used": ["used:1"],
-            "sha256:other": ["app:test-2"],
-        }
-        if args[1:3] == ["image", "ls"]:
-            return proc(args, 0, "\n".join(rows))
-        if args[1] == "ps":
-            return proc(args, 0, "c1")
-        if args[1:3] == ["container", "inspect"]:
-            return proc(
-                args, 0, json.dumps([{"Image": self.container_image, "Name": "/db"}])
-            )
-        if args[1:3] == ["image", "inspect"]:
-            return proc(
-                args,
-                0,
-                json.dumps(
-                    [
-                        {
-                            "Id": key,
-                            "RepoTags": tags,
-                            "Created": self.created,
-                            "Config": {"Labels": self.labels},
-                        }
-                        for key, tags in rows.items()
-                    ]
-                ),
-            )
-        if args[1:3] == ["image", "rm"]:
-            self.removed.append(args[3:])
-            return proc(args, 0)
-        return proc(args, 1)
-
-    def test_images_are_traced_to_tasks_and_retired_only_when_finished(self):
-        self.thread("done", None)
-        self.command("done", "SECRET=hunter2 docker build -t app:test .")
-        self.command("done", "docker images | grep used:1")
-        rows = {
-            row["tags"][0]: row
-            for row in images.report(self.cfg, self.docker)["images"]
-        }
-        self.assertEqual(rows["app:test"]["named_by"][0]["task_id"], "done")
-        self.assertNotIn("hunter2", json.dumps(rows))
-        self.assertTrue(rows["app:test"]["retirable"])
-        self.assertIn("used by container", rows["used:1"]["reason"])
-        # A longer tag is another image.
-        self.assertIn("no recorded task", rows["app:test-2"]["reason"])
-        images.retire(self.cfg, "app:test", self.docker, apply=False)
-        self.assertEqual(self.removed, [])
-        images.retire(self.cfg, "app:test", self.docker, apply=True)
-        self.assertEqual(self.removed, [["--no-prune", "app:test"]])
-        for name in ("used:1", "app:test-2", "missing:1"):
-            with self.assertRaises(MaintenanceError):
-                images.retire(self.cfg, name, self.docker, apply=True)
-
-    def assertImageKept(self, reason):
-        with self.assertRaisesRegex(MaintenanceError, reason):
-            images.retire(self.cfg, "app:test", self.docker, apply=True)
-        self.assertEqual(self.removed, [])
-
-    def test_configuration_and_labels_protect_images(self):
-        self.thread("done", None)
-        self.command("done", "docker build . \\\n  --tag=app:test")
-        prefix = self.cfg["ownership"]["label_prefix"]
-        for label, value in (("role", "keep"), ("disposable", "false"), ("pinned", "")):
-            with self.subTest(label):
-                self.labels = {f"{prefix}.{label}": value}
-                self.assertImageKept("protect")
-        self.labels = {}
-        with mock.patch.dict(self.cfg["exclusions"], {"images": ["app:*"]}):
-            self.assertImageKept("excluded")
-        images.retire(self.cfg, "app:test", self.docker, apply=True)
-
-    def test_only_a_build_or_tag_argument_makes_an_author(self):
-        self.thread("done", None)
-        for text in (
-            "docker build -t new . && docker run app:test",
-            "docker compose up # app:test",
-            "docker tag app:test other:1",
-        ):
-            self.command("done", text)
-        self.assertImageKept("no recorded task")
-        self.command("done", "docker tag other:1 app:test")
-        images.retire(self.cfg, "app:test", self.docker, apply=True)
-
-    def test_open_tasks_from_the_time_of_the_build_protect_images(self):
-        self.thread("done", None)
-        self.command("done", "docker build -t app:test .")
-        self.thread("open", None, settled=None, created=150)
-        self.assertImageKept("was open when")
-        self.created = None
-        self.assertImageKept("no creation time")
-        self.created = "1970-01-01T00:00:00Z"
-        self.assertImageKept("older than")
-
-    def test_open_task_that_only_mentions_the_image_protects_it(self):
-        self.thread("done", None)
-        self.command("done", "docker build -t app:test .")
-        self.thread("open", None, settled=None, created=1)
-        self.command("open", "docker run app:test")
-        self.assertImageKept("task open")
-
-    def test_image_of_an_unfinished_task_is_kept(self):
-        self.thread("open", None, settled=None)
-        self.command("open", "docker build -t app:test .")
-        with self.assertRaises(MaintenanceError):
-            images.retire(self.cfg, "app:test", self.docker, apply=True)
-        self.assertEqual(self.removed, [])
 
 
 class ResourceTests(BaseCase):

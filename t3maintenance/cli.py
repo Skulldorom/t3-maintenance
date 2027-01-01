@@ -13,10 +13,10 @@ from . import (
     adoption,
     config,
     engine,
-    images,
     provenance,
     reporting,
     resources,
+    taskdocker,
     workspaces,
 )
 from .docker import DockerSession
@@ -53,14 +53,22 @@ def _parser() -> argparse.ArgumentParser:
     restore_parser.add_argument(
         "--apply", action="store_true", help="run the commands; default is a preview"
     )
-    images_parser = sub.add_parser(
-        "images", help="show which task made each Docker image"
+    docker_parser = sub.add_parser(
+        "docker", help="show whose each Docker resource is and what happens to it"
     )
-    images_parser.add_argument(
-        "--retire", metavar="TAG", help="remove one image of finished tasks"
+    choice = docker_parser.add_mutually_exclusive_group()
+    name = "KIND:NAME, project:NAME or task:ID"
+    choice.add_argument(
+        "--approve", nargs="+", metavar="NAME", help=f"let it go: {name}"
     )
-    images_parser.add_argument(
-        "--apply", action="store_true", help="remove it; default is a preview"
+    choice.add_argument("--keep", nargs="+", metavar="NAME", help="mark it persistent")
+    choice.add_argument("--unkeep", nargs="+", metavar="NAME", help="undo --keep")
+    choice.add_argument(
+        "--removed", nargs="?", const="", metavar="TASK", help="list what was removed"
+    )
+    docker_parser.add_argument("--reason", default="", help="why it is kept")
+    docker_parser.add_argument(
+        "--apply", action="store_true", help="store the choice; default is a preview"
     )
     stages_parser = sub.add_parser(
         "stages", help="show or change which stages run automatically"
@@ -122,7 +130,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 # These can read or write a lot. They run under the limits the service has.
-CONFINED_COMMANDS = {"audit", "cleanup", "images", "lifecycle", "monitor", "restore"}
+CONFINED_COMMANDS = {"audit", "cleanup", "docker", "lifecycle", "monitor", "restore"}
 
 
 def _locked_release(args, cfg) -> dict:
@@ -181,15 +189,25 @@ def main(argv=None) -> int:
                 cfg, [sys.executable, os.path.abspath(sys.argv[0]), *sys.argv[1:]]
             )
             resources.handle_stop_signals()
-        if args.command == "images":
-            if args.apply and not args.retire:
-                raise MaintenanceError("--apply needs --retire TAG")
+        if args.command == "docker":
+            action = next(
+                (name for name in ("approve", "keep", "unkeep") if getattr(args, name)),
+                None,
+            )
+            if args.apply and not action:
+                raise MaintenanceError("--apply needs --approve, --keep or --unkeep")
+            if args.removed is not None:
+                _print(taskdocker.removed(args.removed or None))
+                return 0
             with reporting.maintenance_lock():
-                _print(
-                    images.retire(cfg, args.retire, apply=args.apply)
-                    if args.retire
-                    else images.report(cfg)
-                )
+                if action:
+                    names = getattr(args, action)
+                    report = taskdocker.choose(
+                        cfg, action, names, args.reason, apply=args.apply
+                    )
+                else:
+                    report = taskdocker.sweep(cfg, apply=False)
+            _print(report)
             return 0
         if args.command == "status":
             with reporting.maintenance_lock():

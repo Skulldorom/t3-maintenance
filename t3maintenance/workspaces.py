@@ -811,6 +811,12 @@ def _record(rows: list[dict]) -> str | None:
             previous = []
         replaced = {row["path"] for row in rows}
         kept = [row for row in previous if row.get("path") not in replaced]
+        # A record that is still here belongs to an environment nobody restored
+        # in full. What stands there now may be half an installation.
+        older = {row.get("path"): row.get("versions") for row in previous}
+        for row in rows:
+            if row.get("versions") and isinstance(older.get(row["path"]), dict):
+                row["versions"] = {**older[row["path"]], **row["versions"]}
         atomic_write_json(records_path(), (kept + rows)[-500:])
     except (MaintenanceError, OSError) as exc:
         return f"could not record evictions: {exc}"
